@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import logging
+import os
 
 
 HERMES_REVISION = "2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19"
@@ -35,7 +36,15 @@ def register(context):
 
     register_memory_provider = getattr(context, "register_memory_provider", None)
     if callable(register_memory_provider):
-        register_memory_provider(ReliquaryMemoryProvider())
+        provider = ReliquaryMemoryProvider()
+        register_middleware = getattr(context, "register_middleware", None)
+        if os.environ.get("RELIQUARY_HERMES_MEMORY_CONTEXT") == "1" and callable(register_middleware):
+            from .memory_context import ContextRecall
+
+            recall = ContextRecall(provider)
+            if register_middleware("llm_execution", recall.execute) is not None:
+                provider._context_recall = recall
+        register_memory_provider(provider)
     if Path(__file__).with_name("host-pin.json").is_file():
         from .source_observer import register as register_observer
 

@@ -21,6 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "memory_context.rs"]
+mod memory_context;
+pub(crate) use memory_context::ContextAction;
+use memory_context::ContextService;
+
 const MAX_TURNS: usize = 64;
 const TURN_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -40,13 +45,15 @@ struct TurnState {
 pub(crate) struct RetrievalService {
     runtime: Option<Arc<ConfiguredRuntime>>,
     turns: BTreeMap<TurnKey, TurnState>,
+    context: ContextService,
 }
 
 impl RetrievalService {
-    pub(crate) fn open(_state_dir: &Path) -> Result<Self, &'static str> {
+    pub(crate) fn open(state_dir: &Path) -> Result<Self, &'static str> {
         Ok(Self {
             runtime: None,
             turns: BTreeMap::new(),
+            context: ContextService::open(state_dir),
         })
     }
 
@@ -56,17 +63,20 @@ impl RetrievalService {
 
     pub(crate) fn invalidate_owner_bindings(&mut self) {
         self.turns.clear();
+        self.context.clear();
     }
 
     pub(crate) fn take_for_work(&mut self) -> Self {
         Self {
             runtime: self.runtime.clone(),
             turns: std::mem::take(&mut self.turns),
+            context: self.context.take_for_work(),
         }
     }
 
     pub(crate) fn restore_work(&mut self, mut work: Self) {
         self.turns.append(&mut work.turns);
+        self.context.restore(work.context);
     }
 
     pub(crate) fn dashboard_recall(&self, session: &str) -> Value {
@@ -92,6 +102,7 @@ impl RetrievalService {
     }
 
     pub(crate) fn invalidate_session(&mut self, session_id: &str, instance: &Instance) {
+        self.context.invalidate_session(session_id);
         self.turns.retain(|key, state| {
             if key.2 == session_id {
                 if state.staged.is_some() {
@@ -183,6 +194,29 @@ impl RetrievalService {
         let runtime = self.runtime.clone().ok_or(UNAVAILABLE)?;
         let key = turn_key(request);
         self.prune(instance);
+        if request.operation == Operation::MemoryContext {
+            let action = ContextAction::parse(&request.arguments)?;
+            if !matches!(action, ContextAction::Complete { .. })
+                && runtimes_mutex
+                    .lock()
+                    .map_err(|_| UNAVAILABLE)?
+                    .has_fence("hermes", &request.session_id)
+                    .map_err(|_| UNAVAILABLE)?
+            {
+                return Err(HttpError::new(409, "source_removal_pending", true));
+            }
+            let result = self.context.request(
+                key,
+                action,
+                instance,
+                registry_mutex,
+                owner,
+                phy,
+                &runtime,
+                deadline,
+            )?;
+            return Ok(request.response("ok", result));
+        }
         let state = self.turn_mut(&key, instance, owner, &phy)?;
         state.touched = Instant::now();
         let fingerprint = fingerprint(raw);

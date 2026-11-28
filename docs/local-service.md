@@ -210,6 +210,12 @@ In the Inspector, open Ego to manage Identities and Pins and inspect the current
 Use `/identity <replacement text>` to preview a change to the active Identity. The command returns a short-lived approval bound to the exact draft, current revision, PHY, and session. Use the displayed `/identity approve <ticket>` command to save it once. Create and select the initial Identity in the Inspector.
 
 
+## Memory context retrieval
+
+Enable `RELIQUARY_HERMES_MEMORY_CONTEXT=1` for a stock Hermes profile using Chat Completions. The provider's prefetch supplies a short availability notice. The agent asks general questions through `memory_context_retrieval` and receives an attributed package in the outgoing model request. The package can provide exact Archive, Echo, Memory and Graph follow-ups for that turn. An earlier package ID is an optional input to a later Context request in the same conversation.
+
+The plugin uses the stock `llm_execution` middleware and the selected MemoryProvider. It retains the model handoff status under the profile's Reliquary state so Core can replay the accepted-use receipt after a restart. The existing direct mode is selected by the absence of the opt-in. [Protocol](protocol.md#context-retrieval)
+
 ## Related docs
 
 - [Protocol and authority](protocol.md)

@@ -644,6 +644,12 @@ class HostClient:
         path, budget = "/v1/request", _REQUEST_SECONDS
         if request.operation in {"memory_query", "refine_query", "traverse_graph"}:
             path, budget = ("/v1/retrieval/tool", _RETRIEVAL_SECONDS) if recall_tool else (path, _PREFETCH_SECONDS)
+        elif request.operation == "memory_context":
+            action = decode(request.arguments_json)["action"]
+            if action == "retrieve":
+                path, budget = "/v1/retrieval/tool", _RETRIEVAL_SECONDS
+            elif action == "notice":
+                budget = _PREFETCH_SECONDS
         reply = self._exchange(discovery, path, raw,
                                time.monotonic() + _CONNECT_SECONDS + budget,
                                response_seconds=budget)

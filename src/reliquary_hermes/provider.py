@@ -57,6 +57,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
         self._prefetch = None
         self._recall_status = None
         self._recall_generation = 0
+        self._context_recall = None
 
     @property
     def binding(self):
@@ -352,6 +353,8 @@ class ReliquaryMemoryProvider(MemoryProvider):
                                             pending["turn_id"] != turn_id or pending["epoch"] != self._scope_epoch):
                     self._prefetch = None
                     pending = None
+            if self._context_recall is not None:
+                return self._context_recall.notice(query, session_id, turn_id)
             context, _ = self._run_recall(query, session_id, turn_id, recall_generation, pending)
             return context
         except (ContractError, HostUnavailable, OSError):
@@ -362,6 +365,8 @@ class ReliquaryMemoryProvider(MemoryProvider):
             return ""
 
     def queue_prefetch(self, query, *, session_id=""):
+        if self._context_recall is not None:
+            return
         try:
             query = text(query)
             with self._lock:
@@ -431,9 +436,20 @@ class ReliquaryMemoryProvider(MemoryProvider):
 
     def get_tool_schemas(self):
         with self._lock:
-            return tool_schemas() if self._status != "non_primary" else []
+            if self._status == "non_primary":
+                return []
+            if self._context_recall is not None:
+                from .memory_context import schemas
+
+                return schemas()
+            return tool_schemas()
 
     def handle_tool_call(self, tool_name, args, **kwargs):
+        if self._context_recall is not None:
+            with self._lock:
+                session = kwargs.get("session_id") or self._session_id
+                turn = self._turn_id
+            return self._context_recall.invoke(tool_name, args, session, turn)
         operation = {"memory_query": "memory_query", "refine_query": "refine_query",
                      "traverse_graph": "traverse_graph"}.get(tool_name)
         if operation is None:

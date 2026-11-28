@@ -75,7 +75,7 @@ fn synced_temporary(
     Ok(temporary)
 }
 
-pub(super) fn replace(path: &Path, value: &impl Serialize) -> Result<(), RegistryError> {
+pub(crate) fn replace(path: &Path, value: &impl Serialize) -> Result<(), RegistryError> {
     synced_temporary(path, value)?
         .persist(path)
         .map_err(|_| UNAVAILABLE)?;

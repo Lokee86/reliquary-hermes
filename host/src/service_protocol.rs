@@ -169,6 +169,7 @@ pub(crate) enum Operation {
     MemoryQuery,
     RefineQuery,
     TraverseGraph,
+    MemoryContext,
     OwnerStatus,
     InspectMemory,
     EditMemory,
@@ -239,6 +240,7 @@ impl ProviderRequest {
         let query = || is_text(&value["query"], 4096, false) && bounded(&value["limit"], 1, 50);
         match self.operation {
             Operation::OwnerStatus => has(&[][..]),
+            Operation::MemoryContext => crate::retrieval::ContextAction::parse(value).is_ok(),
             Operation::MemoryQuery => has(&["query", "limit"]) && query(),
             Operation::RefineQuery => {
                 has(&["query", "limit", "search_id", "selected_ids"])

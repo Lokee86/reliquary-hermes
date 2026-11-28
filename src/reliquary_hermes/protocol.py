@@ -9,7 +9,7 @@ from .validation import (canonical, choice, decode, digest, identifier,
                          integer, obj, require, sequence, text)
 
 MUTATIONS = frozenset({"snapshot_submit", "edit_memory"})
-OPERATIONS = MUTATIONS | {"memory_query", "refine_query", "traverse_graph", "owner_status", "inspect_memory"}
+OPERATIONS = MUTATIONS | {"memory_query", "refine_query", "traverse_graph", "memory_context", "owner_status", "inspect_memory"}
 MAX_RETRIEVAL_RESULTS = 50
 
 
@@ -130,6 +130,32 @@ def _arguments(operation: str, value: Any) -> None:
         integer(v["depth"], 1, 3)
         integer(v["limit"], 1, MAX_RETRIEVAL_RESULTS)
         identifier(v["cut"])
+    elif operation == "memory_context":
+        require(type(value) is dict, "invalid_context_arguments")
+        action = choice(value.get("action"), {"notice", "retrieve", "exact", "stage", "complete"})
+        keys = {
+            "notice": {"query"},
+            "retrieve": {"question", "package_ids", "request_time_ns", "calendar_zone"},
+            "exact": {"tool", "reference"},
+            "stage": {"result_ids"},
+            "complete": {"delivery_id", "received"},
+        }
+        v = obj(value, {"action"} | keys[action])
+        if action == "notice":
+            text(v["query"])
+        elif action == "retrieve":
+            text(v["question"])
+            _ids(v["package_ids"])
+            integer(v["request_time_ns"], -(2**63), 2**63 - 1)
+            text(v["calendar_zone"], 128)
+        elif action == "exact":
+            choice(v["tool"], {"archive", "echo", "memory", "traverse"})
+            identifier(v["reference"])
+        elif action == "stage":
+            _ids(v["result_ids"])
+        else:
+            identifier(v["delivery_id"])
+            require(type(v["received"]) is bool, "invalid_context_delivery")
     elif operation == "owner_status":
         obj(value, set())
     elif operation == "inspect_memory":
@@ -235,6 +261,8 @@ class Response:
                     (ranked_memories is None or qualified == ranked_memories),
                     "provenance_mismatch")
             require(v["cut"] is not None, "missing_cut")
+        elif op == "memory_context":
+            require(type(result) is dict, "invalid_context_result")
         elif op == "snapshot_submit":
             r = obj(result, {"import_receipt", "snapshot_digest", "durable"})
             identifier(r["import_receipt"])
@@ -274,6 +302,28 @@ class Response:
             require(self.cut == arguments["cut"], "response_cut_mismatch")
         if self.operation in {"inspect_memory", "edit_memory"}:
             require(result["memory_id"] == arguments["memory_id"], "response_target_mismatch")
+        if self.operation == "memory_context":
+            action = arguments["action"]
+            if action == "notice":
+                fields = obj(result, {"notice"})
+                if fields["notice"] is not None:
+                    text(fields["notice"], 128)
+            elif action in {"retrieve", "exact"}:
+                identifier(obj(result, {"result_id"})["result_id"])
+            elif action == "stage":
+                fields = obj(result, {"projections", "exact_tools", "delivery_id"})
+                require(type(fields["exact_tools"]) is bool, "invalid_context_tools")
+                if fields["delivery_id"] is not None:
+                    identifier(fields["delivery_id"])
+                returned = []
+                for item in sequence(fields["projections"], MAX_RETRIEVAL_RESULTS):
+                    item = obj(item, {"result_id", "content"})
+                    returned.append(identifier(item["result_id"]))
+                    text(item["content"], 131072)
+                require(len(set(returned)) == len(returned)
+                        and set(returned) <= set(arguments["result_ids"]), "context_projection_mismatch")
+            else:
+                require(type(obj(result, {"exact_tools"})["exact_tools"]) is bool, "invalid_context_tools")
         if self.operation == "snapshot_submit":
             require(result["snapshot_digest"] == arguments["snapshot_digest"], "response_source_mismatch")
         return self

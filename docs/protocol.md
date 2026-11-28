@@ -218,6 +218,10 @@ Same-origin writes use the Origin against Hermes' admitted Host and scheme. Host
 The signed `/v1/ego` request follows the existing profile and principal binding. The Context Engine sends the bound session, a bounded turn query, a budget and the `utf8-bytes-v1` counter identity. The service resolves the session REL and active PHY, then returns Identity, standing context and Core's revision bindings. Opted-in profiles use the same endpoint for scoped Pin lookup and edits. Inspector requests pass through Hermes authentication first and mutations additionally require the existing dashboard write admission. The browser supplies neither profile nor principal authority.
 
 
+## Context retrieval
+
+The signed version-one provider operation `memory_context` accepts notice, retrieve, exact, stage and complete actions. Retrieve and exact return opaque result IDs. Stage prepares only the exact results present in the outgoing request and returns the sealed delivery identity and allowable tool list. Complete reports receipt after the supported model transport returns. The host persists the delivery status before asking Core to record Freshness and unlock follow-ups. The operator, active owners, conversation and receiving turn are bound through the existing provider admission. [Local service](local-service.md#memory-context-retrieval)
+
 ## Related docs
 
 - [Documentation policy and ownership](documentation-policy.md)

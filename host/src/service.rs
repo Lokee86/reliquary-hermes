@@ -881,7 +881,10 @@ impl Service {
                 Operation::SnapshotSubmit => {
                     request.error("unavailable", "source_ingest_unavailable", false)
                 }
-                Operation::MemoryQuery | Operation::RefineQuery | Operation::TraverseGraph => {
+                Operation::MemoryQuery
+                | Operation::RefineQuery
+                | Operation::TraverseGraph
+                | Operation::MemoryContext => {
                     let owner = match registry.source_owner(&request.session_id, true) {
                         Ok(owner) => owner,
                         Err(error) => {
@@ -894,12 +897,19 @@ impl Service {
                     };
                     let phy = registry.active_phy_recall();
                     drop(registry);
-                    if let Err(error) = self.ensure_embedding_owner(instance, owner) {
-                        return Ok(HttpResponse::ok(request.error(
-                            "unavailable",
-                            error.code(),
-                            error.retryable(),
-                        )));
+                    let context_access = request.operation == Operation::MemoryContext
+                        && matches!(
+                            request.arguments["action"].as_str(),
+                            Some("exact" | "stage" | "complete")
+                        );
+                    if !context_access {
+                        if let Err(error) = self.ensure_embedding_owner(instance, owner) {
+                            return Ok(HttpResponse::ok(request.error(
+                                "unavailable",
+                                error.code(),
+                                error.retryable(),
+                            )));
+                        }
                     }
                     let (retrieval_deadline, retrieval) = if explicit_recall {
                         let deadline = accepted_at + RETRIEVAL_TOOL_BUDGET;

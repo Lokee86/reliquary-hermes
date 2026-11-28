@@ -9,7 +9,8 @@ python_dependencies:
 provides_tools: []
 provides_hooks:
   - on_session_delete
-provides_middleware: []
+provides_middleware:
+  - llm_execution
 requires_env: []
 config_schema:
   RELIQUARY_HERMES_TOKEN:

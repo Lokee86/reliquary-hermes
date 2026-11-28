@@ -806,6 +806,12 @@ The previous eight-request client could saturate the host's two ordinary request
 The focused stock fixture runs the normal agent against a loopback Chat Completions stub. It checks directory-plugin and MemoryProvider discovery, leading Identity replacement, the preserved prompt suffix and user message, single insertion of Pins and summaries, legacy notes exclusion, and prefix-mismatch fallback. Set `EGO_STOCK_HERMES_CHECKOUT` to a clean v0.23.4 or v0.23.5 checkout. The native case uses `EGO_HOST_BINARY`, `HP03_RELIQUARY_CLI`, and copies of `EGO_FIXTURE_REL` and `EGO_FIXTURE_PHY`. It processes a separate synthetic source through stock Hermes completions and a dedicated native Switchboard embedding endpoint, then checks ordinary recall alongside Ego. It also checks the capture hold when the stock release lacks the trusted history and exact-turn capabilities. Passing probes save their original messages and outgoing requests in `ego-wire-capture.json` inside the disposable profile. The registry test exercises revision-bound Identity approval, priority-only Pin changes and writable-PHY switch admission.
 
 
+## Stock Memory Context turn
+
+Run `tests/test_memory_context.py` with the stock v0.23.4 checkout, the locked native host in `MEMORY_CONTEXT_HOST_BINARY`, and the CLI in `MEMORY_CONTEXT_CLI`. Set `MEMORY_CONTEXT_FIXTURE` to the pair produced by the Core Context fixture's optional export. The stock agent uses a loopback Chat Completions endpoint. It checks the initial notice and tool list, then the package and exact tool schemas in the next outgoing request, followed by an exact Memory read. The profile retains the two confirmed delivery records. The Python direct-provider and transport checks cover the existing mode. [Fixture](../tests/test_memory_context.py)
+
+The Windows run against stock v0.23.4 captured three provider requests and two confirmed deliveries. The isolated profile exercised a delivery-record path longer than 260 characters after the native host switched to Windows verbatim paths.
+
 ## Related docs
 
 - [HU09 native file-dialog specification](hu09-native-file-dialogs-onboarding-spec-2026-11-09.md)
