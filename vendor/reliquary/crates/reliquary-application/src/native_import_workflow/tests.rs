@@ -153,7 +153,7 @@ fn import_restarts_then_finishes_scoped_work_and_settlement_once() {
             .accept_turn_and_advance_branch(live_turn, live_branch)
             .unwrap();
         let staged = stage_native_import(&mut writer, input.clone()).unwrap();
-        let timeline = import_timeline(&writer).unwrap();
+        let timeline = freshness::import_timeline(&writer).unwrap();
         assert_eq!(timeline.activity_order[0].node_id, "live-turn");
         assert_eq!(timeline.activity_order[1].node_id, "imported-turn");
         id = staged.import_id;

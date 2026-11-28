@@ -263,11 +263,24 @@ mod tests {
         let mut archived = draft.clone();
         archived.archived = true;
         archived.mutation_id = "freshness-archived-test".into();
-        writer
+        let archived = writer
             .session
             .common
             .memories
             .publish_versioned_creation(&mut writer.container, archived, 3)
+            .unwrap()
+            .revision
+            .record
+            .id;
+        writer
+            .session
+            .freshness
+            .create_birth(
+                &mut writer.container,
+                FreshnessMemoryId(archived.0),
+                0,
+                false,
+            )
             .unwrap();
         writer
             .session
@@ -292,6 +305,21 @@ mod tests {
         );
         let again = writer.read_session().retrieval_snapshot(None).unwrap();
         assert_eq!(before, again);
+        let inspect = writer.read_session().management_read();
+        assert_eq!(inspect.active_memory_freshness(archived).unwrap(), None);
+        assert_eq!(
+            inspect.active_memory_freshness(MemoryId(source.0)).unwrap(),
+            None
+        );
+        assert_eq!(
+            writer
+                .read_session()
+                .freshness_record(FreshnessMemoryId(archived.0))
+                .unwrap()
+                .unwrap()
+                .score,
+            100
+        );
         assert!(
             writer
                 .read_session()

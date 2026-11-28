@@ -282,7 +282,7 @@ impl RelSession {
             .collect())
     }
 
-    fn native_import_completed_outputs(
+    pub(super) fn native_import_completed_outputs(
         &self,
         import_id: &str,
     ) -> Result<Vec<&StoredGroupedCompletion>, OwnerSessionError> {

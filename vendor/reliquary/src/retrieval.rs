@@ -12,6 +12,8 @@ mod archive;
 mod archive_publication;
 mod chat;
 mod embedding;
+mod memory_context;
+pub use memory_context::*;
 mod outcome;
 pub use archive::ArchiveSearchOptions;
 use archive::{validate_archive_limit, validate_archive_vector};

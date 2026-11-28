@@ -1,0 +1,481 @@
+use super::*;
+use crate::{
+    EarlierMemoryContextPackage, MemoryAssociationAction, MemoryAssociationRequest,
+    MemoryContextClock, MemoryContextDeliveryOutcome as Delivery, MemoryContextFollowUp,
+    MemoryDeliveryStatus, OwnerKind, Phylactery,
+};
+use reliquary_freshness_store::{FreshnessMemoryId, FreshnessStore};
+use reliquary_owner_session::{
+    PhyWriter, RelSession, RelWriter,
+    model::{Branch, TurnInput},
+};
+use std::{collections::BTreeMap, fs, path::Path, sync::Mutex};
+
+const EARLY: i64 = 1_795_089_600_000_000_000;
+const LATE: i64 = 1_795_521_600_000_000_000;
+const NOW: i64 = 1_795_867_200_000_000_000;
+const TOKEN: &str = "synthetic-memory-context-retrieval-credential-12345";
+
+struct Script {
+    rel: String,
+    rounds: Mutex<BTreeMap<String, usize>>,
+}
+
+impl GeneralEndpoint for Script {
+    fn model(&self) -> &str {
+        "context-fixture"
+    }
+
+    fn complete_json(
+        &self,
+        _: &str,
+        payload: &str,
+        schema: &str,
+        _: &Value,
+    ) -> Result<Value, GeneralEndpointError> {
+        let input: Value = serde_json::from_str(payload).unwrap();
+        if schema == "decision_response" {
+            let candidates = input["state"]["candidates"].as_array().unwrap();
+            return Ok(
+                json!({"version": 1, "approved": candidates.iter().map(|row| row["memory"].clone()).collect::<Vec<_>>()}),
+            );
+        }
+        let question = input["question"].as_str().unwrap();
+        let mut rounds = self.rounds.lock().unwrap();
+        let last = rounds.entry(question.to_owned()).or_default();
+        let round = *last;
+        *last += 1;
+        let history = input["lookups"].as_array().unwrap();
+        let last_status = || history.last().unwrap()["status"].as_str().unwrap();
+        let evidence = || {
+            history
+                .iter()
+                .filter_map(|lookup| lookup["evidence"].as_array())
+                .flatten()
+        };
+        let reference = |kind: &str, text: &str| {
+            evidence()
+                .find(|item| item["kind"] == kind && item["data"].to_string().contains(text))
+                .unwrap()["reference"]
+                .clone()
+        };
+        let primary = || reference("memory", &self.rel);
+        let heads = |refs: Value| {
+            json!({
+                "action": "declare", "query": null, "reference": null, "time_basis": null, "memories": refs
+            })
+        };
+        let action = |name: &str, query: Value, reference: Value, basis: Value| {
+            json!({
+                "action": name, "query": query, "reference": reference, "time_basis": basis, "memories": []
+            })
+        };
+        let value = match (question, round) {
+            ("main", 0) => action("search_memories", json!("quasar"), Value::Null, Value::Null),
+            ("main", 1) => {
+                assert_eq!(
+                    evidence().filter(|item| item["kind"] == "memory").count(),
+                    2
+                );
+                action(
+                    "search_memories",
+                    json!("  QUASAR "),
+                    Value::Null,
+                    Value::Null,
+                )
+            }
+            ("main", 2) => {
+                assert_eq!(last_status(), "no_new_evidence");
+                heads(json!(["unoffered"]))
+            }
+            ("main", 3) => {
+                assert_eq!(last_status(), "invalid_declaration");
+                action("traverse", Value::Null, primary(), Value::Null)
+            }
+            ("main", 4) => {
+                assert!(
+                    history.last().unwrap()["details"]["edges"]
+                        .as_array()
+                        .is_some_and(|edges| edges.len() == 1)
+                );
+                assert!(evidence().any(|item| item["data"]["title"] == "Side note"));
+                action(
+                    "search_archive",
+                    json!("quasar after 2026-11-22"),
+                    Value::Null,
+                    json!("source"),
+                )
+            }
+            ("main", 5) => {
+                let mut names = evidence()
+                    .filter(|item| item["kind"] == "memory")
+                    .map(|item| item["reference"].clone())
+                    .collect::<Vec<_>>();
+                names.sort_by_key(Value::to_string);
+                names.dedup();
+                assert_eq!(names.len(), 3);
+                assert!(
+                    evidence()
+                        .any(|item| item["data"].to_string().contains("accepted release rule"))
+                );
+                assert!(!evidence().any(|item| {
+                    item["data"]
+                        .to_string()
+                        .contains("older recorded discussion")
+                }));
+                heads(json!(names))
+            }
+            ("main", 6) => {
+                assert_eq!(schema, "memory_context_response");
+                let other = evidence()
+                    .find(|item| {
+                        item["data"]["title"] == "Quasar flag"
+                            && item["data"]["memory"]["owner_id"] != self.rel
+                    })
+                    .unwrap()["reference"]
+                    .clone();
+                json!({
+                    "claims": [{
+                        "text": "The marker belongs on the outbound packet.",
+                        "references": [primary(), other, reference("archive", "accepted release rule")],
+                    }],
+                    "gaps": [],
+                    "follow_up": [reference("memory", "Side note")],
+                })
+            }
+            ("earlier", 0) => {
+                assert!(evidence().any(|item| item["data"]["title"] == "Quasar flag"));
+                heads(json!([]))
+            }
+            ("earlier", 1) => {
+                json!({"claims": [], "gaps": ["No further source for the new question."], "follow_up": []})
+            }
+            _ => panic!("unexpected Context round {question} {round}: {input}"),
+        };
+        Ok(value)
+    }
+}
+
+fn mount(rel: &Rel, phy: &Phylactery) -> (Gateway, crate::HostAdmissionAdapter, Instance) {
+    let gateway = Gateway::new();
+    let owner = gateway.mount_rel(rel, true).unwrap();
+    let private = gateway.mount_phylactery(phy, false).unwrap();
+    let (admission, _) = TrustedHostAdmission::new([HostCredentialBinding::new(
+        "context-fixture",
+        TOKEN,
+        [
+            OwnerGrant::OperateRel(owner),
+            OwnerGrant::ManageRel(owner),
+            OwnerGrant::ViewPhylactery(private),
+        ],
+    )])
+    .install(&gateway)
+    .unwrap();
+    let instance = admission.authenticate(TOKEN).unwrap();
+    (gateway, admission, instance)
+}
+
+fn seed(rel_path: &Path, phy_path: &Path) -> (Rel, Phylactery, MemoryId, MemoryId) {
+    let rel = Rel::create(rel_path).unwrap();
+    let phy = Phylactery::create(phy_path).unwrap();
+    let (gateway, admission, instance) = mount(&rel, &phy);
+    let owner = rel.owner_id();
+    let work = instance.workspace_management(owner).unwrap();
+    let primary = work
+        .create_memory(
+            "Quasar flag".into(),
+            "Quasar sets the packet bit for outgoing updates.".into(),
+            "fact".into(),
+            "note".into(),
+            EARLY,
+        )
+        .unwrap();
+    let secondary = work
+        .create_memory(
+            "Side note".into(),
+            "A supporting link for later inspection.".into(),
+            "fact".into(),
+            "note".into(),
+            EARLY,
+        )
+        .unwrap();
+    let decode = |id: &str| {
+        MemoryId(std::array::from_fn(|i| {
+            u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()
+        }))
+    };
+    let (first, link) = (decode(&primary.id), decode(&secondary.id));
+    work.change_memory_association(
+        instance
+            .semantic_graph_inspection_cut(owner, OwnerKind::Rel)
+            .unwrap(),
+        MemoryAssociationRequest {
+            request_id: "link-context-fixture".into(),
+            source_id: first,
+            target_id: link,
+            source_revision: primary.revision,
+            target_revision: secondary.revision,
+            expected_edge_id: None,
+            expected_edge_revision: None,
+            action: MemoryAssociationAction::Link,
+        },
+    )
+    .unwrap();
+    drop((work, instance, admission, gateway));
+    {
+        let mut file = reliquary_container::Container::open_writer_as(
+            rel_path,
+            reliquary_container::FileKind::Reliquary,
+        )
+        .unwrap();
+        let mut store = FreshnessStore::open(&file).unwrap();
+        for id in [first, link] {
+            store
+                .create_birth(&mut file, FreshnessMemoryId(id.0), 0, true)
+                .unwrap();
+        }
+    }
+    {
+        let mut writer = RelWriter::open_path_current(rel_path).unwrap();
+        for index in 0..11 {
+            let id = format!("source-{index}");
+            let previous = (index > 0).then(|| format!("source-{}", index - 1));
+            let (created, text) = if index == 10 {
+                (
+                    LATE,
+                    "The accepted release rule is to set the Quasar bit on outgoing packets.",
+                )
+            } else {
+                (
+                    EARLY + index,
+                    "An older recorded discussion about the Quasar launch.",
+                )
+            };
+            writer
+                .accept_turn_and_advance_branch(
+                    TurnInput {
+                        id: id.clone(),
+                        conversation_id: "history".into(),
+                        parent_id: previous,
+                        role: "user".into(),
+                        principal_id: None,
+                        timestamp_ns: created,
+                        content: text.into(),
+                        attachments: vec![],
+                        project_attachments: vec![],
+                    },
+                    Branch {
+                        id: "main".into(),
+                        conversation_id: "history".into(),
+                        leaf_node_id: id,
+                        canonical: true,
+                    },
+                )
+                .unwrap();
+        }
+        let memory = writer
+            .read_session()
+            .memory_history(first)
+            .unwrap()
+            .unwrap()
+            .revisions
+            .pop()
+            .unwrap();
+        let mut private = PhyWriter::open_path_current(phy_path).unwrap();
+        private
+            .import_accepted_memory_revision(1, EARLY, &memory)
+            .unwrap();
+    }
+    (rel, phy, first, link)
+}
+
+#[test]
+fn context_package_gates_followups_and_recovers_one_rel_award() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".test-tmp")
+        .join(format!("memory-context-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let rel_path = dir.join("test.rel");
+    let phy_path = dir.join("test.phy");
+    let (rel, phy, first, link) = seed(&rel_path, &phy_path);
+    if let Some(fixture) = std::env::var_os("RELIQUARY_TEST_MEMORY_CONTEXT_FIXTURE_DIR") {
+        let fixture = std::path::PathBuf::from(fixture);
+        fs::create_dir(&fixture).unwrap();
+        fs::copy(&rel_path, fixture.join("fixture.rel")).unwrap();
+        fs::copy(&phy_path, fixture.join("fixture.phy")).unwrap();
+    }
+    let owner = rel.owner_id();
+    let active = ActivePhyRecall::new(phy.owner_id());
+    let before_phy = fs::read(&phy_path).unwrap();
+    let (gateway, admission, instance) = mount(&rel, &phy);
+    let runtime = ConfiguredRuntime::hosted(
+        Arc::new(Script {
+            rel: owner.to_string(),
+            rounds: Mutex::new(BTreeMap::new()),
+        }),
+        Arc::new(TestEmbedding),
+        HostedInferenceIdentity::new(
+            "test",
+            "context-fixture",
+            "test",
+            "embedding-test",
+            2,
+            HostedEmbeddingInputSemantics::Shared,
+            EmbeddingNormalization::L2,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    instance
+        .publish_archive_vectors(owner, &runtime, None)
+        .unwrap()
+        .unwrap();
+    let status = Arc::new(Mutex::new(BTreeMap::new()));
+    let connect = |admission: &crate::HostAdmissionAdapter| {
+        let status = status.clone();
+        admission.connect_memory_context_host(move |operation| {
+            Ok(status
+                .lock()
+                .unwrap()
+                .get(operation)
+                .cloned()
+                .unwrap_or(MemoryDeliveryStatus::Unknown))
+        })
+    };
+    let router = connect(&admission);
+    let mut turn = instance
+        .begin_memory_context_turn(Some(owner), Some(active.clone()), "conversation", "first")
+        .unwrap();
+    let before = fs::metadata(&rel_path).unwrap().len();
+    let score = |id| {
+        instance
+            .workspace_management(owner)
+            .unwrap()
+            .memory(id)
+            .unwrap()
+            .freshness
+            .unwrap()
+    };
+    assert_eq!(score(first), 99);
+    let clock = || MemoryContextClock {
+        request_time_ns: NOW,
+        calendar_zone: "UTC",
+    };
+    let id = turn
+        .retrieve("main", &[], clock(), &runtime, &router, || true)
+        .unwrap();
+    let projection = turn.projection(&id).unwrap();
+    let package: Value = serde_json::from_str(&projection.content).unwrap();
+    let reference = package["claims"][0]["references"][0].as_str().unwrap();
+    assert_eq!(
+        turn.exact(MemoryContextFollowUp::Memory, reference)
+            .unwrap_err()
+            .kind(),
+        ProductErrorKind::Unauthorized
+    );
+    let first_delivery = turn.prepare_delivery(&[projection], &router).unwrap();
+    let operation = first_delivery.operation;
+    assert!(first_delivery.opens_exact_tools);
+    assert_eq!(
+        turn.resolve_delivery(&operation.stable_id, &router)
+            .unwrap(),
+        Delivery::Pending
+    );
+    assert!(!turn.has_exact_tools());
+    assert_eq!(score(first), 99);
+    assert_eq!(fs::metadata(&rel_path).unwrap().len(), before);
+    status.lock().unwrap().insert(
+        operation.stable_id.clone(),
+        MemoryDeliveryStatus::Confirmed(operation.clone()),
+    );
+    assert_eq!(
+        turn.resolve_delivery(&operation.stable_id, &router)
+            .unwrap(),
+        Delivery::Confirmed {
+            recorded_memory_use: true
+        }
+    );
+    assert!(turn.has_exact_tools());
+    assert_eq!(score(first), 100);
+    assert_eq!(score(link), 99);
+    let exact = turn
+        .exact(MemoryContextFollowUp::Memory, reference)
+        .unwrap();
+    let exact = turn
+        .prepare_delivery(&[turn.projection(&exact).unwrap()], &router)
+        .unwrap()
+        .operation;
+    status.lock().unwrap().insert(
+        exact.stable_id.clone(),
+        MemoryDeliveryStatus::Confirmed(exact.clone()),
+    );
+    assert_eq!(
+        turn.resolve_delivery(&exact.stable_id, &router).unwrap(),
+        Delivery::Confirmed {
+            recorded_memory_use: false
+        }
+    );
+
+    let mut next = instance
+        .begin_memory_context_turn(Some(owner), Some(active.clone()), "conversation", "next")
+        .unwrap();
+    assert_eq!(
+        next.exact(MemoryContextFollowUp::Memory, reference)
+            .unwrap_err()
+            .kind(),
+        ProductErrorKind::Unauthorized
+    );
+    let earlier = EarlierMemoryContextPackage {
+        package_id: id,
+        delivery_id: operation.stable_id.clone(),
+    };
+    let later = next
+        .retrieve("earlier", &[earlier], clock(), &runtime, &router, || true)
+        .unwrap();
+    let rejected = next
+        .prepare_delivery(&[next.projection(&later).unwrap()], &router)
+        .unwrap()
+        .operation;
+    status
+        .lock()
+        .unwrap()
+        .insert(rejected.stable_id.clone(), MemoryDeliveryStatus::Rejected);
+    assert_eq!(
+        next.resolve_delivery(&rejected.stable_id, &router).unwrap(),
+        Delivery::Rejected
+    );
+    assert!(!next.has_exact_tools());
+
+    drop((turn, next, instance, admission, gateway));
+    let stopped = fs::read(&rel_path).unwrap();
+    assert_eq!(fs::read(&phy_path).unwrap(), before_phy);
+    {
+        let (gateway, admission, instance) = mount(&rel, &phy);
+        let router = connect(&admission);
+        let mut resumed = instance
+            .begin_memory_context_turn(Some(owner), Some(active), "conversation", "first")
+            .unwrap();
+        assert_eq!(
+            resumed
+                .resolve_delivery(&operation.stable_id, &router)
+                .unwrap(),
+            Delivery::Confirmed {
+                recorded_memory_use: false
+            }
+        );
+        assert!(resumed.has_exact_tools());
+        drop((resumed, instance, admission, gateway));
+    }
+    assert_eq!(fs::read(&rel_path).unwrap(), stopped);
+    let session = RelSession::open_path_current(&rel_path).unwrap();
+    assert_eq!(
+        session
+            .accepted_external_use(&operation.stable_id)
+            .unwrap()
+            .sources,
+        vec![FreshnessMemoryId(first.0)]
+    );
+    assert!(session.accepted_external_use(&exact.stable_id).is_none());
+    drop(session);
+    fs::remove_dir_all(dir).unwrap();
+}

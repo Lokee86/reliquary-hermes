@@ -44,6 +44,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use self::fresh_history_rewrite::owner_history_generation_from_container;
@@ -346,7 +347,7 @@ pub struct NativeImportHistoricalEvent {
     pub source: MemoryId,
     pub position: u64,
     pub roots: BTreeMap<MemoryId, i16>,
-    pub credit_excluded: BTreeSet<MemoryId>,
+    pub credit_excluded: Arc<BTreeSet<MemoryId>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

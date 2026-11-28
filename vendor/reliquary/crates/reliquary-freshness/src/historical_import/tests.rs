@@ -40,7 +40,7 @@ fn scores_older_recipients_and_preserves_future_and_excluded_memory() {
             kind: HistoricalPropagationKind::FirstCycleDream,
             position: 10,
             roots: [(root, policy.linkage_principal)].into_iter().collect(),
-            credit_excluded: [excluded].into_iter().collect(),
+            credit_excluded: BTreeSet::from([excluded]).into(),
         },
     );
     let retained = [HistoricalScoreEvent {

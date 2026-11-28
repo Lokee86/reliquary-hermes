@@ -80,6 +80,7 @@ mod tests {
             journal_entries_included: 3,
             evidence_digest: Sha256::digest(proof).into(),
             records: Default::default(),
+            archive_timeline: false,
         };
         let encoded = snapshot.encode(&policy).unwrap();
         let mut frame = RETAINED_FRESHNESS_AUTHORITY_MARKER.to_vec();

@@ -226,7 +226,7 @@ pub fn plan_historical_dream_events(
                     kind: HistoricalPropagationKind::FirstCycleDream,
                     position,
                     roots: canonical_roots,
-                    credit_excluded: excluded,
+                    credit_excluded: excluded.into(),
                 },
             });
         }

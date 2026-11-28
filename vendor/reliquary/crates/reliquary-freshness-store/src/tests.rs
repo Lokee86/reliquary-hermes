@@ -95,6 +95,98 @@ fn event(owner: [u8; 16], memory: FreshnessMemoryId, turn: u64, amount: i16) -> 
 }
 
 #[test]
+fn archive_snapshot_supersedes_the_legacy_cut_once_and_keeps_decay_remainder() {
+    let temp = TempDir::new();
+    let path = temp.0.join("owner.rel");
+    let owner = [7; 16];
+    let admitted = FreshnessMemoryId([3; 32]);
+    let unadmitted = FreshnessMemoryId([4; 32]);
+    let mut container = Container::create(
+        &path,
+        ContainerIdentity::reliquary(ReliquaryScope::Project),
+        owner,
+    )
+    .unwrap();
+    let mut store = FreshnessStore::new(Some(owner));
+    store.initialize(&mut container).unwrap();
+    store
+        .create_birth(&mut container, admitted, 25, true)
+        .unwrap();
+    store
+        .create_birth(&mut container, unadmitted, 25, false)
+        .unwrap();
+    let legacy = HistoricalFreshnessSnapshot {
+        owner_uuid: owner,
+        import_id: "import".into(),
+        base_cut: 0,
+        settlement_cut: 25,
+        journal_entries_included: 0,
+        evidence_digest: [1; 32],
+        records: store.records_through_turn(25).unwrap(),
+        archive_timeline: false,
+    };
+    store
+        .append_historical_snapshot(&mut container, legacy.clone())
+        .unwrap();
+
+    let mut corrected = legacy.clone();
+    corrected.archive_timeline = true;
+    corrected.evidence_digest = [2; 32];
+    corrected.records.insert(
+        admitted,
+        FreshnessRecord {
+            score: 98,
+            admitted_at_turn: Some(2),
+            accounted_turn: Some(22),
+        },
+    );
+    let before = container.read_frames().unwrap().len();
+    let mut invalid = corrected.clone();
+    invalid
+        .records
+        .insert(unadmitted, corrected.records[&admitted]);
+    assert!(
+        store
+            .append_historical_snapshot(&mut container, invalid)
+            .is_err()
+    );
+    assert_eq!(container.read_frames().unwrap().len(), before);
+    assert!(
+        store
+            .append_historical_snapshot(&mut container, corrected.clone())
+            .unwrap()
+    );
+    assert!(
+        !store
+            .append_historical_snapshot(&mut container, corrected)
+            .unwrap()
+    );
+    assert!(
+        store
+            .append_historical_snapshot(&mut container, legacy)
+            .is_err()
+    );
+    drop(container);
+
+    let reopened = FreshnessStore::open(&Container::open_read_only(&path).unwrap()).unwrap();
+    assert!(
+        reopened
+            .historical_snapshot("import")
+            .unwrap()
+            .archive_timeline
+    );
+    assert_eq!(
+        reopened.records_through_turn(25).unwrap()[&admitted].score,
+        98
+    );
+    assert_eq!(reopened.record_at(admitted, 32).unwrap().unwrap().score, 97);
+    assert_eq!(
+        reopened.records().unwrap()[&unadmitted],
+        FreshnessRecord::created()
+    );
+}
+
+#[test]
 fn births_admissions_uses_and_settled_cuts_survive_reopen() {
     let temp = TempDir::new();
     let path = temp.0.join("owner.rel");

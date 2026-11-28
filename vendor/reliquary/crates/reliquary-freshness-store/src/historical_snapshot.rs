@@ -14,6 +14,7 @@ pub struct HistoricalFreshnessSnapshot {
     pub journal_entries_included: u64,
     pub evidence_digest: [u8; 32],
     pub records: BTreeMap<FreshnessMemoryId, FreshnessRecord>,
+    pub archive_timeline: bool,
 }
 
 impl HistoricalFreshnessSnapshot {
@@ -59,6 +60,11 @@ impl HistoricalFreshnessSnapshot {
             put_optional_u64(&mut out, record.admitted_at_turn);
             put_optional_u64(&mut out, record.accounted_turn);
         }
+        // A legacy reader rejects the trailing byte rather than silently
+        // ignoring a snapshot with different admission coordinates.
+        if self.archive_timeline {
+            out.push(1);
+        }
         Ok(out)
     }
 
@@ -89,7 +95,11 @@ impl HistoricalFreshnessSnapshot {
                 return Err("duplicate historical Freshness record".into());
             }
         }
-        reader.finish()?;
+        let archive_timeline = match &reader.bytes[reader.at..] {
+            [] => false,
+            [1] => true,
+            _ => return Err("unsupported historical Freshness snapshot clock".into()),
+        };
         let snapshot = Self {
             owner_uuid,
             import_id,
@@ -98,6 +108,7 @@ impl HistoricalFreshnessSnapshot {
             journal_entries_included,
             evidence_digest,
             records,
+            archive_timeline,
         };
         snapshot.validate(policy)?;
         Ok(Some(snapshot))
@@ -170,12 +181,5 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(self.take(count)?)
             .map(str::to_owned)
             .map_err(|_| "historical Freshness string is not UTF-8".into())
-    }
-    fn finish(self) -> Result<(), String> {
-        if self.at == self.bytes.len() {
-            Ok(())
-        } else {
-            Err("trailing historical Freshness snapshot bytes".into())
-        }
     }
 }

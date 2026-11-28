@@ -1,0 +1,482 @@
+//! Scoped Context investigations and receiving-turn delivery.
+
+use super::{ActivePhyRecall, ChatRetrieval, RetrievalMemoryReference, unavailable, validate_text};
+use crate::{
+    CapabilityRouter, ConfiguredRuntime, Instance, MemoryDeliveryOperation, OwnerGrant, OwnerId,
+    ProductError, ProductErrorKind,
+};
+use reliquary_application::memory_context::{
+    ContextAnswer, ContextInvestigationError, ContextLookupResult, investigate_memory_context,
+};
+pub use reliquary_application::memory_context::{ContextClaim, ContextEvidenceKind};
+use reliquary_runtime_gateway::ContextDeliveryStatus;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+mod evidence;
+mod host;
+use evidence::{Binding, ContextInvestigation};
+
+pub const MEMORY_CONTEXT_TOOL: &str = "memory_context_retrieval";
+pub const MEMORY_CONTEXT_NOTICE: &str =
+    "Information relevant to this prompt may be available in memory.";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryContextFollowUp {
+    Archive,
+    Echo,
+    Memory,
+    Traverse,
+}
+
+/// A requested package resolved by the host from the conversation's delivery history.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EarlierMemoryContextPackage {
+    pub package_id: String,
+    pub delivery_id: String,
+}
+
+pub struct MemoryContextClock<'a> {
+    pub request_time_ns: i64,
+    pub calendar_zone: &'a str,
+}
+
+/// Exact canonical projection offered for one outgoing model request.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct MemoryContextProjection {
+    pub result_id: String,
+    pub content: String,
+}
+
+pub struct PreparedMemoryContextDelivery {
+    pub operation: MemoryDeliveryOperation,
+    pub opens_exact_tools: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryContextDeliveryOutcome {
+    Confirmed { recorded_memory_use: bool },
+    Pending,
+    Rejected,
+}
+
+/// A single controller for one receiving turn. Hosts reconstruct it from their
+/// confirmed operation history before resuming that turn.
+pub struct MemoryContextTurn {
+    instance: Instance,
+    chat: ChatRetrieval,
+    conversation: String,
+    disclosed: BTreeMap<String, Binding>,
+    credited: BTreeSet<(String, String)>,
+    exact_tools: bool,
+    results: BTreeMap<String, ContextResult>,
+    delivered: BTreeMap<String, ContextResult>,
+    pending: Option<MemoryDeliveryOperation>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ContextResult {
+    projection: MemoryContextProjection,
+    package: bool,
+    bindings: BTreeMap<String, Binding>,
+    used_memories: BTreeSet<String>,
+}
+
+impl Instance {
+    pub fn begin_memory_context_turn(
+        &self,
+        rel: Option<OwnerId>,
+        phy: Option<ActivePhyRecall>,
+        conversation: &str,
+        turn: &str,
+    ) -> Result<MemoryContextTurn, ProductError> {
+        if conversation.trim().is_empty() || conversation.len() > 1024 {
+            return Err(ProductError::invalid(
+                "invalid Context conversation binding",
+            ));
+        }
+        let chat = match phy {
+            Some(phy) => self.begin_scoped_chat_retrieval(rel, phy, turn)?,
+            None => self.begin_chat_retrieval(
+                rel.ok_or_else(|| ProductError::invalid("Context requires a mounted owner"))?,
+                turn,
+            )?,
+        };
+        Ok(MemoryContextTurn {
+            instance: self.clone(),
+            chat,
+            conversation: conversation.to_owned(),
+            disclosed: BTreeMap::new(),
+            credited: BTreeSet::new(),
+            exact_tools: false,
+            results: BTreeMap::new(),
+            delivered: BTreeMap::new(),
+            pending: None,
+        })
+    }
+}
+
+impl MemoryContextTurn {
+    pub fn has_exact_tools(&self) -> bool {
+        self.exact_tools
+    }
+
+    /// Hosted RAG probe. It returns a fixed notice and does not prepare delivery.
+    pub fn availability_notice(
+        &mut self,
+        prompt: &str,
+        runtime: &ConfiguredRuntime,
+    ) -> Result<Option<&'static str>, ProductError> {
+        let result = self.chat.query_memory(prompt, runtime)?;
+        Ok(result
+            .preview
+            .is_some_and(|preview| !preview.memories.is_empty() || !preview.observations.is_empty())
+            .then_some(MEMORY_CONTEXT_NOTICE))
+    }
+
+    /// Investigate a question. The returned ID can travel through a tool result
+    /// without putting unconfirmed source content into replayable history.
+    pub fn retrieve(
+        &mut self,
+        question: &str,
+        earlier: &[EarlierMemoryContextPackage],
+        clock: MemoryContextClock<'_>,
+        runtime: &ConfiguredRuntime,
+        router: &CapabilityRouter,
+        continue_work: impl Fn() -> bool,
+    ) -> Result<String, ProductError> {
+        validate_text(question)?;
+        if earlier.len() > crate::MAX_MANAGEMENT_PAGE_ITEMS {
+            return Err(ProductError::invalid("too many earlier Context packages"));
+        }
+        self.instance.validate_retrieval(self.chat.session())?;
+        let endpoint = runtime
+            .general_endpoint()
+            .ok_or_else(|| unavailable("Context requires a configured General endpoint"))?;
+        let mut previous = Vec::new();
+        let mut missing = 0;
+        for locator in earlier {
+            let retained = match self.context_status(&locator.delivery_id, router, false) {
+                Ok(retained) => retained,
+                Err(error) if error.kind() == ProductErrorKind::Revoked => return Err(error),
+                Err(_) => {
+                    missing += 1;
+                    continue;
+                }
+            };
+            let ContextDeliveryStatus::Confirmed(retained) = retained else {
+                missing += 1;
+                continue;
+            };
+            let retained: Vec<ContextResult> =
+                serde_json::from_value(retained.projection().clone())
+                    .map_err(|_| invalid_handoff())?;
+            if let Some(result) = retained
+                .into_iter()
+                .find(|item| item.package && item.projection.result_id == locator.package_id)
+            {
+                previous.extend(result.bindings);
+            } else {
+                missing += 1;
+            }
+        }
+        let mut investigation =
+            ContextInvestigation::new(&self.instance, &mut self.chat, runtime, clock);
+        let mut earlier_evidence = ContextLookupResult::default();
+        for (reference, binding) in previous {
+            match investigation.reopen(reference, binding) {
+                Ok(item) => earlier_evidence.evidence.push(item),
+                Err(error) if error.kind() == ProductErrorKind::Revoked => return Err(error),
+                Err(_) => missing += 1,
+            }
+        }
+        if missing != 0 {
+            earlier_evidence.details = Some(json!({ "unavailable_earlier_evidence": missing }));
+        }
+        let mut authorization_failure = None;
+        let answer = investigate_memory_context(
+            endpoint.as_ref(),
+            question,
+            earlier_evidence,
+            |request| {
+                investigation
+                    .lookup(request)
+                    .map_err(|error| match error.kind() {
+                        ProductErrorKind::Stale => "stale_evidence",
+                        ProductErrorKind::InvalidInput => "invalid_lookup",
+                        ProductErrorKind::TemporalQueryRequired => "date_window_required",
+                        ProductErrorKind::Unauthorized | ProductErrorKind::Revoked => {
+                            authorization_failure = Some(error);
+                            "unauthorized"
+                        }
+                        _ => "lookup_unavailable",
+                    })
+            },
+            continue_work,
+        )
+        .map_err(|error| match error {
+            ContextInvestigationError::Interrupted => {
+                unavailable("Context investigation was interrupted")
+            }
+            ContextInvestigationError::Inference(error) => unavailable(&error.to_string()),
+        })?;
+        if let Some(error) = authorization_failure {
+            return Err(error);
+        }
+        let (bindings, used_memories) = investigation.answer_bindings(&answer)?;
+        let id = new_reference();
+        let evidence = bindings
+            .iter()
+            .map(|(reference, binding)| binding.descriptor(reference))
+            .collect::<Vec<_>>();
+        let projection = projection(
+            id.clone(),
+            json!({
+                "package_id": id, "claims": answer.claims, "gaps": answer.gaps, "evidence": evidence,
+            }),
+        );
+        self.results.insert(
+            id.clone(),
+            ContextResult {
+                projection,
+                package: true,
+                bindings,
+                used_memories,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn exact(
+        &mut self,
+        follow_up: MemoryContextFollowUp,
+        reference: &str,
+    ) -> Result<String, ProductError> {
+        if !self.exact_tools {
+            return Err(locked());
+        }
+        let binding = self.disclosed.get(reference).ok_or_else(locked)?.clone();
+        let exact = evidence::ExactEvidence::new(&self.instance, self.chat.session());
+        let (content, mut bindings, used_memories) =
+            exact.follow_up(follow_up, reference, binding.clone())?;
+        bindings.insert(reference.to_owned(), binding);
+        let id = new_reference();
+        self.results.insert(
+            id.clone(),
+            ContextResult {
+                projection: projection(id.clone(), content),
+                package: false,
+                bindings,
+                used_memories,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn projection(&self, result_id: &str) -> Result<MemoryContextProjection, ProductError> {
+        let result = self
+            .results
+            .get(result_id)
+            .or_else(|| self.delivered.get(result_id))
+            .ok_or_else(stale)?;
+        self.check_evidence(result)?;
+        Ok(result.projection.clone())
+    }
+
+    /// A replay of an already confirmed same-turn result needs source
+    /// revalidation through projection, without a new delivery operation.
+    pub fn already_delivered(&self, result_id: &str) -> bool {
+        self.delivered.contains_key(result_id)
+    }
+
+    /// Seal only the exact projections retained in the outgoing request.
+    pub fn prepare_delivery(
+        &mut self,
+        projections: &[MemoryContextProjection],
+        router: &CapabilityRouter,
+    ) -> Result<PreparedMemoryContextDelivery, ProductError> {
+        if projections.is_empty() {
+            return Err(ProductError::invalid(
+                "delivery requires at least one result",
+            ));
+        }
+        let mut included = BTreeSet::new();
+        let mut batch = Vec::new();
+        let mut award = BTreeMap::new();
+        let can_record = self
+            .chat
+            .session()
+            .rel_owner()
+            .is_some_and(|owner| self.instance.require(OwnerGrant::OperateRel(owner)).is_ok());
+        for offered in projections {
+            let result = self.results.get(&offered.result_id).ok_or_else(stale)?;
+            if result.projection != *offered || !included.insert(&offered.result_id) {
+                return Err(invalid_handoff());
+            }
+            self.check_evidence(result)?;
+            if can_record {
+                for key in &result.used_memories {
+                    if let Some(Binding::Memory { exact, .. }) = result.bindings.get(key) {
+                        let key = memory_key(exact);
+                        if self
+                            .chat
+                            .session()
+                            .rel_owner()
+                            .is_some_and(|owner| owner.to_string() == exact.owner_id)
+                            && !self.credited.contains(&key)
+                        {
+                            award.entry(key).or_insert_with(|| exact.clone());
+                        }
+                    }
+                }
+            }
+            batch.push(result);
+        }
+        let opens_exact_tools = batch.iter().any(|item| item.package);
+        let sealed = serde_json::to_value(batch).map_err(|_| invalid_handoff())?;
+        let operation = self
+            .instance
+            .inner
+            .prepare_context_delivery(
+                &self.chat.session().inner,
+                &self.conversation,
+                sealed,
+                award.into_values().collect(),
+                router,
+            )
+            .map_err(super::retrieval_error)?;
+        if let Some(pending) = &self.pending
+            && *pending != operation
+        {
+            return Err(ProductError::new(
+                ProductErrorKind::Conflict,
+                "Context delivery requires reconciliation",
+            ));
+        }
+        self.pending = Some(operation.clone());
+        Ok(PreparedMemoryContextDelivery {
+            operation,
+            opens_exact_tools,
+        })
+    }
+
+    /// Resolve an in-flight or retained operation through the same trusted host.
+    /// Call this on confirmed operations before preparing new work on a resumed turn.
+    pub fn resolve_delivery(
+        &mut self,
+        stable_id: &str,
+        router: &CapabilityRouter,
+    ) -> Result<MemoryContextDeliveryOutcome, ProductError> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|operation| operation.stable_id != stable_id)
+        {
+            return Err(ProductError::new(
+                ProductErrorKind::Conflict,
+                "Context delivery requires reconciliation",
+            ));
+        }
+        let confirmed = match self.context_status(stable_id, router, true)? {
+            ContextDeliveryStatus::Confirmed(confirmed) => confirmed,
+            ContextDeliveryStatus::Rejected => {
+                self.pending = None;
+                return Ok(MemoryContextDeliveryOutcome::Rejected);
+            }
+            ContextDeliveryStatus::Pending | ContextDeliveryStatus::NotFound => {
+                return Ok(MemoryContextDeliveryOutcome::Pending);
+            }
+        };
+        let batch: Vec<ContextResult> = serde_json::from_value(confirmed.projection().clone())
+            .map_err(|_| invalid_handoff())?;
+        if !confirmed.award().is_empty() {
+            let owner = self
+                .chat
+                .session()
+                .rel_owner()
+                .ok_or_else(invalid_handoff)?;
+            self.instance.require(OwnerGrant::OperateRel(owner))?;
+        }
+        let recorded_memory_use = self
+            .instance
+            .inner
+            .commit_context_use(&self.chat.session().inner, &confirmed)
+            .map_err(super::retrieval_error)?;
+        self.credited
+            .extend(confirmed.award().iter().map(memory_key));
+        for result in batch {
+            self.exact_tools |= result.package;
+            self.disclosed.extend(result.bindings.clone());
+            self.results.remove(&result.projection.result_id);
+            self.delivered
+                .insert(result.projection.result_id.clone(), result);
+        }
+        self.pending = None;
+        Ok(MemoryContextDeliveryOutcome::Confirmed {
+            recorded_memory_use,
+        })
+    }
+
+    fn context_status(
+        &self,
+        stable_id: &str,
+        router: &CapabilityRouter,
+        current_turn: bool,
+    ) -> Result<ContextDeliveryStatus, ProductError> {
+        self.instance
+            .inner
+            .context_delivery_status(
+                &self.chat.session().inner,
+                &self.conversation,
+                stable_id,
+                router,
+                current_turn,
+            )
+            .map_err(super::retrieval_error)
+    }
+
+    fn check_evidence(&self, result: &ContextResult) -> Result<(), ProductError> {
+        self.instance.validate_retrieval(self.chat.session())?;
+        let exact = evidence::ExactEvidence::new(&self.instance, self.chat.session());
+        for binding in result.bindings.values() {
+            exact.read(binding, false)?;
+        }
+        Ok(())
+    }
+}
+
+fn memory_key(reference: &RetrievalMemoryReference) -> (String, String) {
+    (reference.owner_id.clone(), reference.memory_id.clone())
+}
+
+fn projection(result_id: String, contents: Value) -> MemoryContextProjection {
+    MemoryContextProjection {
+        result_id,
+        content: contents.to_string(),
+    }
+}
+
+fn new_reference() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+fn stale() -> ProductError {
+    ProductError::new(
+        ProductErrorKind::Stale,
+        "Context evidence is stale or unavailable",
+    )
+}
+
+fn locked() -> ProductError {
+    ProductError::new(
+        ProductErrorKind::Unauthorized,
+        "The exact reference has not reached this turn",
+    )
+}
+
+fn invalid_handoff() -> ProductError {
+    ProductError::invalid("Context delivery does not match the prepared result")
+}

@@ -60,7 +60,7 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
             }],
         }],
     };
-    let batch = NativeImportBatch {
+    let mut batch = NativeImportBatch {
         source,
         started_at_ns: 10,
         turns: vec![(
@@ -89,10 +89,63 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
             finalized_at_ns: 11,
         }],
     };
+    for position in 2..=25 {
+        let (mut turn, mut branch) = batch.turns.last().unwrap().clone();
+        let parent = turn.id;
+        turn.id = format!("n-{position}");
+        turn.parent_id = Some(parent.clone());
+        turn.timestamp_ns = position;
+        branch.leaf_node_id = turn.id.clone();
+        batch.source.conversations[0]
+            .messages
+            .push(ImportedMessage {
+                source_author: None,
+                source_id: turn.id.clone(),
+                revision: "1".into(),
+                source_parent_id: Some(parent),
+                replaces: None,
+                deleted: false,
+                node_id: Some(turn.id.clone()),
+                fingerprint: [position as u8; 32],
+                artifacts: vec![],
+            });
+        batch.turns.push((turn, branch));
+    }
+    batch.source.conversations[0].branches[0].leaf_node_id = Some("n-25".into());
+    batch.episodes[0].end_node_id = "n-2".into();
+    batch.episodes[0].finalized_at_ns = 26;
+    batch.episodes.push(NativeImportEpisode {
+        conversation_id: "c".into(),
+        start_node_id: "n-3".into(),
+        end_node_id: "n-25".into(),
+        finalized_at_ns: 26,
+    });
     let staged = stage_native_import(&mut writer, batch).unwrap();
     let episode = staged.episodes[0];
+    let tail_claim = writer
+        .claim_native_import_episode(&staged.import_id, staged.episodes[1], "worker", 30, 1000)
+        .unwrap();
+    let tail = prepare_native_ingest_from_claim(
+        &tail_claim,
+        InsomniaExtraction {
+            candidates: vec![],
+            rejected: vec![],
+        },
+    )
+    .unwrap();
+    commit_prepared_native_import_with_routed_receipts(
+        &mut writer,
+        &staged.import_id,
+        &tail,
+        &tail_claim.work,
+        "test",
+        "v1",
+        31,
+        &[],
+    )
+    .unwrap();
     let claim = writer
-        .claim_native_import_episode(&staged.import_id, episode, "worker", 20, 1000)
+        .claim_native_import_episode(&staged.import_id, episode, "worker", 30, 1000)
         .unwrap();
     let prepared = prepare_native_ingest_from_claim(
         &claim,
@@ -134,7 +187,7 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
             &claim.work,
             "test",
             "v1",
-            21,
+            31,
             &[]
         )
         .is_err()
@@ -150,7 +203,7 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
             &claim.work,
             "test",
             "v1",
-            21,
+            31,
             &[]
         )
         .unwrap(),
@@ -167,7 +220,7 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
             &claim.work,
             "test",
             "v1",
-            21,
+            31,
             &[]
         )
         .is_err()
@@ -183,7 +236,7 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
             &claim.work,
             "test",
             "v1",
-            21,
+            31,
             &[]
         )
         .unwrap(),
@@ -195,7 +248,8 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
     let ids = writer.native_import_memory_ids(&staged.import_id).unwrap();
     assert_eq!(ids.len(), 2);
     let turn = writer.read_session().rel_turn_count();
-    for id in ids {
+    assert_eq!(turn, 25);
+    for &id in &ids {
         let record = writer.read_session().current_memory(id).unwrap().record;
         let cut = reliquary_owner_session::DreamMemoryCut {
             id: record.id,
@@ -223,9 +277,20 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
                 .unwrap()
         );
     }
+    let input = writer
+        .native_import_freshness_input(&staged.import_id)
+        .unwrap();
+    assert_eq!(
+        input
+            .historical_events
+            .iter()
+            .map(|event| event.position)
+            .collect::<Vec<_>>(),
+        vec![2, 2]
+    );
     settle_native_import(&mut writer, &staged.import_id).unwrap();
     writer
-        .complete_native_import(&staged.import_id, 22)
+        .complete_native_import(&staged.import_id, 32)
         .unwrap();
     drop(writer);
     let grant = GraphAdmission::for_replay(owner, [], [], [], [], []);
@@ -238,6 +303,16 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
         reopened.import_status(&staged.import_id),
         Some(reliquary_owner_session::records::ImportEpochStatus::Completed { .. })
     ));
+    assert!(reopened.has_archive_timeline_freshness(&staged.import_id));
+    for id in ids {
+        let record = reopened
+            .freshness_record_through_turn(reliquary_owner_session::FreshnessMemoryId(id.0), turn)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.admitted_at_turn, Some(2));
+        assert_eq!(record.accounted_turn, Some(22));
+        assert_eq!(record.score, 98);
+    }
     drop(reopened);
     fs::remove_file(path).unwrap();
 }

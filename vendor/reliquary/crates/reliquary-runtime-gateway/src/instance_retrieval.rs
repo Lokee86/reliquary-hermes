@@ -250,6 +250,9 @@ pub use preview::{
 mod scoped;
 pub use scoped::ActivePhyRecall;
 
+#[path = "instance_context_delivery.rs"]
+mod context;
+pub use context::{ConfirmedContextDelivery, ContextDeliveryStatus};
 #[path = "instance_retrieval_delivery.rs"]
 mod delivery;
 #[path = "instance_retrieval_prepare.rs"]

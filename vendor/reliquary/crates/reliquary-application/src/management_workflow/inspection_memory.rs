@@ -30,7 +30,7 @@ pub(super) fn inspect(
             page.extend(ids.into_iter().chain(extra), |id| {
                 match read.memory_terminal(id, head) {
                     Some(tombstone) => Ok(terminal_item(id, tombstone)),
-                    None => project_memory(exact(read, id, None)?),
+                    None => project_memory(exact(read, id, None)?, None),
                 }
             })
         }
@@ -40,7 +40,14 @@ pub(super) fn inspect(
                     return page.single(terminal_item(id, tombstone));
                 }
             }
-            page.single(project_memory(exact(read, id, revision)?)?)
+            let memory = exact(read, id, revision)?;
+            let freshness = if revision.is_none() {
+                read.active_memory_freshness(id)
+                    .map_err(|error| ManagementError::Owner(error.to_string()))?
+            } else {
+                None
+            };
+            page.single(project_memory(memory, freshness)?)
         }
         InspectionQuery::MemoryHistory { id, memory_cut } => {
             let cut = memory_cut.unwrap_or(head);
@@ -54,7 +61,7 @@ pub(super) fn inspect(
             let tombstone = read.memory_terminal(id, cut);
             let items = revisions.chain(tombstone.map(|_| None)).skip(page.offset);
             page.extend(items, |revision| match revision {
-                Some(revision) => project_memory(exact(read, id, Some(revision))?),
+                Some(revision) => project_memory(exact(read, id, Some(revision))?, None),
                 None => Ok(terminal_item(id, tombstone.expect("selected tombstone"))),
             })
         }
@@ -93,6 +100,7 @@ fn terminal_item(id: MemoryId, tombstone: TerminalTombstone) -> InspectionItem {
 
 fn project_memory(
     (record, body): (&MemoryRecord, Option<Cow<'_, MemoryBody>>),
+    freshness: Option<i16>,
 ) -> Result<InspectionItem, ManagementError> {
     let (title, content) = body.as_deref().map_or(("", ""), |body| {
         (body.title.as_str(), body.content.as_str())
@@ -117,5 +125,6 @@ fn project_memory(
         lifecycle_state: record.lifecycle_state.clone(),
         archived: record.archived,
         payload_available: body.is_some(),
+        freshness,
     }))
 }

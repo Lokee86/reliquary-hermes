@@ -1271,10 +1271,19 @@ mod tests {
         for version in [0, 1, 2, 2, 3, 4, 5, 1, 5] {
             let snapshot = graph.snapshot_at(version).unwrap();
             for seeds in [&[a][..], &[c, a], &[]] {
+                let (reachable, edges) = snapshot.duplicate_context(seeds, 4).unwrap();
                 assert_eq!(
                     history.context_at(version, seeds, 4).unwrap(),
-                    snapshot.duplicate_context(seeds, 4).unwrap()
+                    (reachable.clone(), edges)
                 );
+                for recipient in [a, b, c, d] {
+                    assert_eq!(
+                        history
+                            .covers_at(version, seeds.iter().copied(), [recipient])
+                            .unwrap(),
+                        reachable.contains(&recipient)
+                    );
+                }
             }
         }
         assert!(matches!(
@@ -1285,6 +1294,42 @@ mod tests {
             history.context_at(6, &[], 4),
             Err(GraphError::CorruptRecord("Graph snapshot ahead of owner"))
         ));
+    }
+
+    #[test]
+    fn duplicate_history_checks_explicit_recipients_in_large_components() {
+        let path = Temp::new();
+        let container = container(&path.0, 12);
+        let members: Vec<_> = (0..130).map(|byte| [byte; 32]).collect();
+        let outside = [130; 32];
+        let admission = GraphAdmission::for_changes(
+            container.owner_id(),
+            members.iter().copied().chain([outside]),
+            [],
+        );
+        let mut graph = GraphStore::open(&container, &admission).unwrap();
+        for (version, pair) in (1..).zip(members.windows(2)) {
+            graph
+                .apply_relation(Relation {
+                    source: NodeRef::Memory(pair[0]),
+                    target: NodeRef::Memory(pair[1]),
+                    kind: RelationKind::DuplicateOf,
+                    active: true,
+                    origin: RelationOrigin::Dream,
+                    graph_version: version,
+                })
+                .unwrap();
+        }
+        let first = members[0];
+        let last = members[129];
+        let mut history = graph.duplicate_history();
+        assert!(matches!(
+            history.context_at(129, &[first], 128),
+            Err(GraphError::InvalidClosure("duplicate component limit"))
+        ));
+        assert!(history.covers_at(129, [first], [last]).unwrap());
+        assert!(!history.covers_at(129, [first], [last, outside]).unwrap());
+        assert!(!history.covers_at(128, [first], [last]).unwrap());
     }
 
     #[test]
@@ -1921,5 +1966,6 @@ pub use dream_batch::dream_relation_in_frame;
 
 #[path = "duplicate_context.rs"]
 mod duplicate_context;
+mod duplicate_membership;
 pub use duplicate_context::DuplicateHistory;
 mod checkpoint;

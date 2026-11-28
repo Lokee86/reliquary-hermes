@@ -1,4 +1,5 @@
 use reliquary_container::{Container, FileKind};
+use reliquary_freshness_store::{FreshnessMemoryId, FreshnessStore};
 use reliquary_graph::{
     Community, CommunitySnapshot, CommunityStore, GraphAdmission, GraphStore, NodeRef,
     RelationChange, RelationKind, RelationOrigin, community_id,
@@ -117,6 +118,16 @@ fn community_recompute_excludes_archived_graph_members_and_reopens() {
     let path = fixture.rel();
     let (_, members) = seed(&path);
     let archived_id = members[0];
+    {
+        let mut file = Container::open_writer_as(&path, FileKind::Reliquary).unwrap();
+        let mut freshness = FreshnessStore::open(&file).unwrap();
+        freshness
+            .create_birth(&mut file, FreshnessMemoryId(archived_id), 0, true)
+            .unwrap();
+        freshness
+            .create_birth(&mut file, FreshnessMemoryId(members[1]), 0, false)
+            .unwrap();
+    }
     let decode_id = |value: &str| {
         std::array::from_fn(|i| u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).unwrap())
     };
@@ -140,6 +151,8 @@ fn community_recompute_excludes_archived_graph_members_and_reopens() {
         let [InspectionItem::Memory(memory)] = original.items.as_slice() else {
             panic!("expected active Memory");
         };
+        assert_eq!(memory.freshness, Some(100));
+        assert_eq!(write.memory(MemoryId(members[1])).unwrap().freshness, None);
         let correction = write
             .correct_memory_at_cut(
                 original.cut,
@@ -154,6 +167,26 @@ fn community_recompute_excludes_archived_graph_members_and_reopens() {
                 },
             )
             .unwrap();
+        let archived = write.memory(MemoryId(archived_id)).unwrap();
+        assert!(archived.archived);
+        assert_eq!(archived.freshness, None);
+        assert!(
+            serde_json::to_value(&archived)
+                .unwrap()
+                .get("freshness")
+                .is_none()
+        );
+        let page = write
+            .inspect(
+                &InspectionQuery::Memory {
+                    id: MemoryId(archived_id),
+                    revision: None,
+                },
+                None,
+                1,
+            )
+            .unwrap();
+        assert_eq!(page.items, vec![InspectionItem::Memory(archived)]);
         decode_id(&correction.replacement.id)
     };
 

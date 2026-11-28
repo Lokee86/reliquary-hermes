@@ -149,6 +149,32 @@ impl<'a> ManagementRead<'a> {
         self.common.memories.revision_record(id, revision)
     }
 
+    /// Read the current score for an admitted, unarchived REL Memory.
+    pub fn active_memory_freshness(&self, id: MemoryId) -> Result<Option<i16>, OwnerSessionError> {
+        let Some(rel) = self.rel else {
+            return Ok(None);
+        };
+        let Some(record) = self.common.memories.record_at_cut(id, rel.memory_version()) else {
+            return Ok(None);
+        };
+        if record.archived
+            || record.superseded_by.is_some()
+            || !rel.source_eligibility().allows(record)
+        {
+            return Ok(None);
+        }
+        let id = FreshnessMemoryId(id.0);
+        let cut = rel.freshness.cut_through_turn(rel.rel_turn_count());
+        let records = rel
+            .freshness
+            .records_for_memories_at(&cut, [id])
+            .map_err(OwnerSessionError::Record)?;
+        Ok(records
+            .get(&id)
+            .filter(|record| record.admitted_at_turn.is_some())
+            .map(|record| record.score))
+    }
+
     pub fn memory_terminal(&self, id: MemoryId, cut: u64) -> Option<TerminalTombstone> {
         self.common.memories.terminal_at_cut(id, cut).or_else(|| {
             let record = self.common.memories.record_at_cut(id, cut)?;

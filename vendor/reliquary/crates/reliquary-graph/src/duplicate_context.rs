@@ -1,5 +1,7 @@
-//! Bounded reads of active duplicate edges at current and replay cuts.
+//! Read active duplicate edges and verify membership at replay cuts.
 use super::*;
+
+use crate::duplicate_membership::{DuplicateMembership, duplicate_endpoints, duplicate_neighbor};
 
 impl GraphStore {
     pub fn duplicate_context(
@@ -32,6 +34,7 @@ impl GraphStore {
             position: 0,
             version: 0,
             incident: BTreeMap::new(),
+            membership: DuplicateMembership::default(),
         }
     }
 }
@@ -43,6 +46,7 @@ pub struct DuplicateHistory<'a> {
     position: usize,
     version: u64,
     incident: BTreeMap<NodeRef, BTreeMap<Key, &'a Relation>>,
+    membership: DuplicateMembership,
 }
 
 impl DuplicateHistory<'_> {
@@ -67,10 +71,31 @@ impl DuplicateHistory<'_> {
         })
     }
 
+    /// Check explicit credit recipients against the roots at this historical cut.
+    pub fn covers_at(
+        &mut self,
+        version: u64,
+        roots: impl IntoIterator<Item = Id>,
+        recipients: impl IntoIterator<Item = Id>,
+    ) -> Result<bool, GraphError> {
+        if version > self.graph.graph_version {
+            return Err(GraphError::CorruptRecord("Graph snapshot ahead of owner"));
+        }
+        self.advance_to(version);
+        let groups: BTreeSet<_> = roots
+            .into_iter()
+            .map(|id| self.membership.root(id))
+            .collect();
+        Ok(recipients
+            .into_iter()
+            .all(|id| groups.contains(&self.membership.root(id))))
+    }
+
     fn advance_to(&mut self, version: u64) {
         if version < self.version {
             self.position = 0;
             self.incident.clear();
+            self.membership = DuplicateMembership::default();
         }
         while let Some(relation) = self.graph.history.get(self.position) {
             if relation.graph_version > version {
@@ -85,6 +110,10 @@ impl DuplicateHistory<'_> {
                 target: relation.target,
                 kind: relation.kind,
             };
+            let existed = self
+                .incident
+                .get(&relation.source)
+                .is_some_and(|edges| edges.contains_key(&key));
             for node in [relation.source, relation.target] {
                 if relation.active {
                     self.incident.entry(node).or_default().insert(key, relation);
@@ -94,6 +123,19 @@ impl DuplicateHistory<'_> {
                         self.incident.remove(&node);
                     }
                 }
+            }
+            let (a, b) = duplicate_endpoints(key);
+            if relation.active {
+                self.membership.link(a, b);
+            } else if existed {
+                let incident = &self.incident;
+                self.membership.unlink(a, b, |member| {
+                    incident
+                        .get(&NodeRef::Memory(member))
+                        .into_iter()
+                        .flat_map(|edges| edges.keys())
+                        .map(move |key| duplicate_neighbor(*key, member))
+                });
             }
         }
         self.version = version;

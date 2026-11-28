@@ -388,11 +388,6 @@ pub(super) fn validate(
             let archival_origin = archivals
                 .get(&record.source)
                 .is_some_and(|version| *version >= begin.graph_version_before);
-            let (reachable, _) = duplicate_history.context_at(
-                record.graph_version,
-                &record.roots.iter().map(|id| id.0).collect::<Vec<_>>(),
-                128,
-            )?;
             if record.admit == source.archived
                 || (source.archived && !archival_origin)
                 || (source.archived && !duplicate_origin && !record.credit_roots.is_empty())
@@ -400,10 +395,12 @@ pub(super) fn validate(
                     .credit_roots
                     .iter()
                     .any(|id| !admission.preexisting_contains(id))
-                || record
-                    .credit_roots
-                    .iter()
-                    .any(|id| !reachable.contains(&id.0))
+                || (!record.credit_roots.is_empty()
+                    && !duplicate_history.covers_at(
+                        record.graph_version,
+                        record.roots.iter().map(|id| id.0),
+                        record.credit_roots.iter().map(|id| id.0),
+                    )?)
             {
                 return Err(OwnerSessionError::StaleDreamCut);
             }

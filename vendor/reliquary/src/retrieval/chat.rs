@@ -101,6 +101,9 @@ impl Instance {
 }
 
 impl ChatRetrieval {
+    pub(super) fn session(&self) -> &RetrievalSession {
+        &self.session
+    }
     /// Search the bound REL. The host confirms the results it discloses.
     pub fn search_chat_archive(
         &mut self,

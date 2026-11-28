@@ -573,33 +573,9 @@ impl FreshnessStore {
         mut snapshot: HistoricalFreshnessSnapshot,
     ) -> Result<bool, String> {
         self.ensure_ready_for(container)?;
-        let owner = self
-            .owner_uuid
-            .ok_or("Freshness owner identity is required")?;
-        if snapshot.owner_uuid != owner {
-            return Err("historical Freshness snapshot owner mismatch".into());
-        }
-        if let Some(existing) = self
-            .historical_snapshots
-            .iter()
-            .find(|known| known.import_id == snapshot.import_id)
-        {
-            return if existing == &snapshot {
-                Ok(false)
-            } else {
-                Err("conflicting historical Freshness snapshot retry".into())
-            };
-        }
         snapshot.journal_entries_included = self.journal.entries.len() as u64;
-        let current = self.project(None)?;
-        if snapshot.records.len() != current.len()
-            || snapshot.records.iter().any(|(id, record)| {
-                current
-                    .get(id)
-                    .is_none_or(|known| known.admitted_at_turn != record.admitted_at_turn)
-            })
-        {
-            return Err("historical Freshness snapshot changes owner enrollment".into());
+        if !self.validate_historical_snapshot_update(&snapshot, false)? {
+            return Ok(false);
         }
         let payload = snapshot.encode(&self.policy)?;
         self.append_then_ingest(container, payload)?;
@@ -613,6 +589,7 @@ impl FreshnessStore {
     pub fn historical_snapshot(&self, import_id: &str) -> Option<&HistoricalFreshnessSnapshot> {
         self.historical_snapshots
             .iter()
+            .rev()
             .find(|snapshot| snapshot.import_id == import_id)
     }
 
@@ -1007,38 +984,8 @@ impl FreshnessStore {
         snapshot: HistoricalFreshnessSnapshot,
         retained: bool,
     ) -> Result<(), String> {
-        let owner = self
-            .owner_uuid
-            .ok_or("historical Freshness snapshot precedes owner policy")?;
-        if snapshot.owner_uuid != owner
-            || snapshot.journal_entries_included != self.journal.entries.len() as u64
-            || self
-                .historical_snapshots
-                .last()
-                .is_some_and(|previous| previous.settlement_cut > snapshot.settlement_cut)
-        {
-            return Err("historical Freshness snapshot owner or journal boundary mismatch".into());
-        }
-        if let Some(existing) = self
-            .historical_snapshots
-            .iter()
-            .find(|known| known.import_id == snapshot.import_id)
-        {
-            return if existing == &snapshot {
-                Ok(())
-            } else {
-                Err("conflicting historical Freshness snapshot in owner history".into())
-            };
-        }
-        let current = self.project(None)?;
-        if snapshot.records.len() != current.len()
-            || snapshot.records.iter().any(|(id, record)| {
-                current.get(id).is_none_or(|known| {
-                    !retained && known.admitted_at_turn != record.admitted_at_turn
-                })
-            })
-        {
-            return Err("historical Freshness snapshot changes owner enrollment".into());
+        if !self.validate_historical_snapshot_update(&snapshot, retained)? {
+            return Ok(());
         }
         if retained {
             self.admissions = snapshot
@@ -1054,6 +1001,57 @@ impl FreshnessStore {
         }
         self.historical_snapshots.push(snapshot);
         Ok(())
+    }
+
+    fn validate_historical_snapshot_update(
+        &self,
+        snapshot: &HistoricalFreshnessSnapshot,
+        retained: bool,
+    ) -> Result<bool, String> {
+        let owner = self
+            .owner_uuid
+            .ok_or("historical Freshness snapshot precedes owner policy")?;
+        if snapshot.owner_uuid != owner
+            || snapshot.journal_entries_included != self.journal.entries.len() as u64
+            || self
+                .historical_snapshots
+                .last()
+                .is_some_and(|previous| previous.settlement_cut > snapshot.settlement_cut)
+        {
+            return Err("historical Freshness snapshot owner or journal boundary mismatch".into());
+        }
+        if let Some(existing) = self.historical_snapshot(&snapshot.import_id) {
+            if existing == snapshot {
+                return Ok(false);
+            }
+            if existing.archive_timeline
+                || !snapshot.archive_timeline
+                || self.historical_snapshots.last() != Some(existing)
+                || existing.base_cut != snapshot.base_cut
+                || existing.settlement_cut != snapshot.settlement_cut
+                || existing.journal_entries_included != snapshot.journal_entries_included
+            {
+                return Err("conflicting historical Freshness snapshot in owner history".into());
+            }
+        }
+        let current = self.project(None)?;
+        if snapshot.records.len() != current.len()
+            || snapshot.records.iter().any(|(id, record)| {
+                current.get(id).is_none_or(|known| {
+                    !retained
+                        && known.admitted_at_turn != record.admitted_at_turn
+                        && !(snapshot.archive_timeline
+                            && matches!(
+                                (record.admitted_at_turn, known.admitted_at_turn),
+                                (Some(anchor), Some(previous))
+                                    if snapshot.base_cut < anchor && anchor < previous
+                            ))
+                })
+            })
+        {
+            return Err("historical Freshness snapshot changes owner enrollment".into());
+        }
+        Ok(true)
     }
 
     fn project(
@@ -1079,6 +1077,10 @@ impl FreshnessStore {
                 snapshot.settlement_cut < cut.rel_turn
                     || (snapshot.settlement_cut == cut.rel_turn
                         && (cut.event_id_inclusive.is_some()
+                            // A settled Archive projection is visible at a turn
+                            // with no events to provide an inclusive event ID.
+                            || (snapshot.archive_timeline
+                                && !self.last_event_by_turn.contains_key(&cut.rel_turn))
                             || self.retained_authority.as_ref().is_some_and(|authority| {
                                 authority.import_id == snapshot.import_id
                             })))

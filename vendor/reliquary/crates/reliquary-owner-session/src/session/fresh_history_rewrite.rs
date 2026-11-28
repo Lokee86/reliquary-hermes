@@ -710,6 +710,7 @@ fn copy_freshness_state(
                     journal_entries_included: 0,
                     evidence_digest: request.plan_digest,
                     records,
+                    archive_timeline: false,
                 },
             )?;
         }

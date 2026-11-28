@@ -88,6 +88,9 @@ pub struct MemorySummary {
     pub lifecycle_state: String,
     pub archived: bool,
     pub payload_available: bool,
+    /// Active score for a current, admitted REL Memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<i16>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -400,11 +403,16 @@ pub fn management_memory(
     owner: &RelSession,
     memory_id: MemoryId,
 ) -> Result<MemorySummary, ManagementError> {
-    summary(
+    let mut memory = summary(
         owner
             .current_memory(memory_id)
             .map_err(|error| ManagementError::Owner(error.to_string()))?,
-    )
+    )?;
+    memory.freshness = owner
+        .management_read()
+        .active_memory_freshness(memory_id)
+        .map_err(|error| ManagementError::Owner(error.to_string()))?;
+    Ok(memory)
 }
 
 pub fn management_memories(
@@ -507,6 +515,7 @@ fn summary(
         lifecycle_state: revision.record.lifecycle_state,
         archived: revision.record.archived,
         payload_available,
+        freshness: None,
     })
 }
 

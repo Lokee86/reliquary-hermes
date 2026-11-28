@@ -8,6 +8,7 @@ use super::{
 };
 use reliquary_memory_core::MemoryId;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoricalPropagationKind {
@@ -21,7 +22,7 @@ pub struct HistoricalPropagationEvent {
     pub position: u64,
     /// One strongest bonus per root for the entire originating source event.
     pub roots: BTreeMap<MemoryId, i16>,
-    pub credit_excluded: BTreeSet<MemoryId>,
+    pub credit_excluded: Arc<BTreeSet<MemoryId>>,
 }
 
 impl HistoricalPropagationEvent {
@@ -54,7 +55,7 @@ impl HistoricalPropagationEvent {
             kind: HistoricalPropagationKind::Semantic,
             position: event.source_position,
             roots,
-            credit_excluded: event.credit_excluded.clone(),
+            credit_excluded: event.credit_excluded.clone().into(),
         })
     }
 }

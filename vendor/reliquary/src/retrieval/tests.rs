@@ -1,3 +1,6 @@
+#[path = "memory_context/tests.rs"]
+mod memory_context;
+
 use super::*;
 use crate::{
     ConfiguredRuntime, EmbeddingEndpoint, EmbeddingEndpointError, EmbeddingNormalization, Gateway,

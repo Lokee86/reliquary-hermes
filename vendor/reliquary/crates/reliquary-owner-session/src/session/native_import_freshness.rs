@@ -1,7 +1,10 @@
 //! Owner-authenticated inputs and durable publication for historical Freshness.
 
+use super::grouped_completion::StoredGroupedCompletion;
 use super::*;
+use crate::records::ImportStart;
 use crate::records::import_settlement::source_prefix_digest;
+use reliquary_archive::EpisodeId;
 use reliquary_freshness_store::{FreshnessReplayEntry, HistoricalFreshnessSnapshot};
 use reliquary_graph::NodeRef;
 use sha2::{Digest, Sha256};
@@ -11,6 +14,12 @@ impl RelSession {
     pub fn has_native_import_historical_freshness(&self, import_id: &str) -> bool {
         self.freshness.historical_snapshot(import_id).is_some()
     }
+
+    pub fn has_archive_timeline_freshness(&self, import_id: &str) -> bool {
+        self.freshness
+            .historical_snapshot(import_id)
+            .is_some_and(|snapshot| snapshot.archive_timeline)
+    }
 }
 
 impl RelWriter {
@@ -18,15 +27,7 @@ impl RelWriter {
         &self,
         import_id: &str,
     ) -> Result<NativeImportFreshnessInput, OwnerSessionError> {
-        self.ensure_import_scope(import_id)?;
-        let start = self
-            .session
-            .imports
-            .open_epoch()
-            .filter(|start| start.import_id == import_id)
-            .ok_or_else(|| {
-                OwnerSessionError::Record("native import epoch is unavailable".into())
-            })?;
+        let start = self.freshness_import_start(import_id)?;
         let import_digest = super::decode_import_key(&start.import_key)
             .ok_or_else(|| OwnerSessionError::Record("invalid native import key".into()))?;
         let mapped = self
@@ -35,40 +36,26 @@ impl RelWriter {
             .ok_or_else(|| {
                 OwnerSessionError::Record("native import receipt is unavailable".into())
             })?;
-        let positions: BTreeMap<_, _> = self
-            .session
-            .archive
-            .accepted_turn_sources()
-            .into_iter()
-            .filter_map(|source| {
-                Some((
-                    (source.conversation_id, source.node_id),
-                    source.activity_position?,
-                ))
-            })
-            .collect();
-        let source_positions: Vec<_> = mapped
+        let archive = &self.session.archive;
+        let base_cut = mapped
             .iter()
             .filter_map(|(conversation, node)| {
-                positions
-                    .get(&(conversation.to_string(), node.to_string()))
-                    .copied()
+                archive.activity_position_for_turn(conversation, node)
             })
-            .collect();
-        let base_cut = source_positions
-            .iter()
             .min()
-            .copied()
             .and_then(|position| position.checked_sub(1))
             .ok_or_else(|| {
                 OwnerSessionError::Record("native import has no accepted source activity".into())
             })?;
-        let settlement_cut = self.session.archive.rel_turn_count();
-
-        let cohort: BTreeSet<_> = self
-            .native_import_memory_ids(import_id)?
-            .into_iter()
-            .collect();
+        let settlement_cut = archive.rel_turn_count();
+        let outputs = self.session.native_import_completed_outputs(import_id)?;
+        let cohort = Arc::new(
+            outputs
+                .iter()
+                .flat_map(|completion| completion.memory_ids.iter().copied().map(MemoryId))
+                .collect::<BTreeSet<_>>(),
+        );
+        let archive_births = self.archive_freshness_births(&outputs)?;
 
         let replay = self.session.freshness.replay_entries();
         let mut births = BTreeMap::new();
@@ -91,6 +78,18 @@ impl RelWriter {
                 _ => {}
             }
         }
+        for (id, position) in &archive_births {
+            if births
+                .get(&FreshnessMemoryId(id.0))
+                .is_none_or(|(birth, _)| {
+                    *position <= base_cut || *position > *birth || *birth > settlement_cut
+                })
+            {
+                return Err(OwnerSessionError::Record(
+                    "import Archive position disagrees with the durable Freshness birth".into(),
+                ));
+            }
+        }
 
         let mut initial_records = self
             .session
@@ -107,7 +106,12 @@ impl RelWriter {
             let mut record = FreshnessRecord::created();
             if *admitted_at_birth {
                 record
-                    .admit(*birth)
+                    .admit(
+                        archive_births
+                            .get(&MemoryId(id.0))
+                            .copied()
+                            .unwrap_or(*birth),
+                    )
                     .map_err(|error| OwnerSessionError::Record(error.to_string()))?;
             }
             initial_records.insert(MemoryId(id.0), record);
@@ -121,7 +125,12 @@ impl RelWriter {
                             "historical Freshness admission lacks its birth".into(),
                         )
                     })?
-                    .admit(*admission)
+                    .admit(
+                        archive_births
+                            .get(&MemoryId(id.0))
+                            .copied()
+                            .unwrap_or(*admission),
+                    )
                     .map_err(|error| OwnerSessionError::Record(error.to_string()))?;
             }
         }
@@ -168,14 +177,17 @@ impl RelWriter {
             .initial_settlements()
             .filter(|settlement| cohort.contains(&settlement.source))
         {
-            let position = births
+            let (birth, _) = births
                 .get(&FreshnessMemoryId(settlement.source.0))
-                .map(|(turn, _)| *turn)
                 .ok_or_else(|| {
                     OwnerSessionError::Record(
                         "import Dream source lacks its durable Freshness birth".into(),
                     )
                 })?;
+            let position = archive_births
+                .get(&settlement.source)
+                .copied()
+                .unwrap_or(*birth);
             historical_events.push(NativeImportHistoricalEvent {
                 source: settlement.source,
                 position,
@@ -199,7 +211,10 @@ impl RelWriter {
         let authorized: BTreeSet<_> = births.keys().map(|id| MemoryId(id.0)).collect();
         let mut availability = BTreeMap::new();
         for id in &authorized {
-            let birth = births[&FreshnessMemoryId(id.0)].0;
+            let birth = archive_births
+                .get(id)
+                .copied()
+                .unwrap_or(births[&FreshnessMemoryId(id.0)].0);
             let value = match self.session.common.memories.history(*id) {
                 Ok(history)
                     if history.tombstone.is_none()
@@ -213,7 +228,13 @@ impl RelWriter {
                         })
                         && birth > 0 =>
                 {
-                    NativeImportMemoryAvailability::Supported { position: birth }
+                    let accounted = initial_records
+                        .get(id)
+                        .and_then(|record| record.accounted_turn)
+                        .unwrap_or(0);
+                    NativeImportMemoryAvailability::Supported {
+                        position: birth.max(accounted),
+                    }
                 }
                 Ok(_) => NativeImportMemoryAvailability::CreditExcluded,
                 Err(_) => NativeImportMemoryAvailability::Unsupported,
@@ -251,7 +272,7 @@ impl RelWriter {
 
         let prefix = source_prefix_digest(&self.container).map_err(OwnerSessionError::Record)?;
         let mut digest = Sha256::new();
-        digest.update(b"reliquary:native-import-freshness-input:v1\0");
+        digest.update(b"reliquary:native-import-freshness-input:v2\0");
         digest.update(self.session.owner_id);
         digest.update((import_id.len() as u64).to_le_bytes());
         digest.update(import_id.as_bytes());
@@ -280,7 +301,12 @@ impl RelWriter {
         evidence_digest: [u8; 32],
         records: BTreeMap<MemoryId, FreshnessRecord>,
     ) -> Result<bool, OwnerSessionError> {
-        if let Some(existing) = self.session.freshness.historical_snapshot(import_id) {
+        if let Some(existing) = self
+            .session
+            .freshness
+            .historical_snapshot(import_id)
+            .filter(|snapshot| snapshot.archive_timeline)
+        {
             let expected: BTreeMap<_, _> = existing
                 .records
                 .iter()
@@ -300,6 +326,19 @@ impl RelWriter {
                 "historical Freshness owner evidence changed before publication".into(),
             ));
         }
+        if records.len() != input.initial_records.len()
+            || records.iter().any(|(id, record)| {
+                input
+                    .initial_records
+                    .get(id)
+                    .is_none_or(|initial| initial.admitted_at_turn != record.admitted_at_turn)
+            })
+        {
+            return Err(OwnerSessionError::Record(
+                "historical Freshness publication differs from the Archive-derived admissions"
+                    .into(),
+            ));
+        }
         let snapshot = HistoricalFreshnessSnapshot {
             owner_uuid: self.session.owner_id,
             import_id: import_id.to_owned(),
@@ -311,6 +350,7 @@ impl RelWriter {
                 .into_iter()
                 .map(|(id, record)| (FreshnessMemoryId(id.0), record))
                 .collect(),
+            archive_timeline: true,
         };
         let result = self
             .session
@@ -327,6 +367,113 @@ impl RelWriter {
                 Err(error)
             }
         }
+    }
+
+    fn freshness_import_start(&self, import_id: &str) -> Result<ImportStart, OwnerSessionError> {
+        match self.session.imports.status(import_id) {
+            Some(ImportEpochStatus::Open(start)) => {
+                self.ensure_import_scope(import_id)?;
+                Ok(start)
+            }
+            Some(ImportEpochStatus::Completed { start, complete }) if start.format_version == 2 => {
+                self.ensure_write_ready()?;
+                let settlement = self.session.imports.settlement(import_id);
+                let lease = self.container.writer_lease_proof();
+                if lease.is_none()
+                    || lease != self.session.writer_lease_proof
+                    || complete.post.global_version != self.container.latest_version()
+                    || !self
+                        .session
+                        .has_native_import_historical_freshness(import_id)
+                    || settlement.is_none_or(|settlement| {
+                        settlement.rel_turn != self.session.archive.rel_turn_count()
+                            || complete.post.archive_version
+                                != Some(self.session.archive.archive_version())
+                            || settlement.memory_version
+                                != self.session.common.memories.memory_version()
+                            || settlement.graph_version != self.session.common.graph.graph_version()
+                    })
+                {
+                    return Err(OwnerSessionError::Record(
+                        "historical Freshness correction requires the completed import's owner cut"
+                            .into(),
+                    ));
+                }
+                Ok(start)
+            }
+            _ => Err(OwnerSessionError::Record(
+                "native import epoch is unavailable".into(),
+            )),
+        }
+    }
+
+    fn archive_freshness_births(
+        &self,
+        outputs: &[&StoredGroupedCompletion],
+    ) -> Result<BTreeMap<MemoryId, u64>, OwnerSessionError> {
+        let archive = &self.session.archive;
+        let memories = &self.session.common.memories;
+        let mut births = BTreeMap::new();
+        let mut episode_positions = BTreeMap::new();
+        for completion in outputs {
+            let Some((first, last)) = completion.memory_versions else {
+                continue;
+            };
+            let episode_id = EpisodeId(completion.episode_id);
+            let episode_position = match episode_positions.entry(episode_id) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let missing_activity = || {
+                        OwnerSessionError::Record(
+                            "import Memory birth lacks accepted Archive Episode activity".into(),
+                        )
+                    };
+                    let episode = archive.episode(episode_id).ok_or_else(missing_activity)?;
+                    let nodes = archive
+                        .episode_node_ids(episode_id)?
+                        .ok_or_else(missing_activity)?;
+                    let position = nodes
+                        .into_iter()
+                        .filter_map(|node| {
+                            archive.activity_position_for_turn(&episode.conversation_id, node)
+                        })
+                        .max()
+                        .ok_or_else(missing_activity)?;
+                    *entry.insert(position)
+                }
+            };
+            for id in completion.memory_ids.iter().copied().map(MemoryId) {
+                let Some(version) = memories.first_memory_version(id) else {
+                    continue;
+                };
+                // The same receipt can also reference an earlier Memory.
+                if !(first..=last).contains(&version) {
+                    continue;
+                }
+                let record = memories.record_at_cut(id, version).ok_or_else(|| {
+                    OwnerSessionError::Record("import Memory birth revision is unavailable".into())
+                })?;
+                let evidence = [
+                    record
+                        .content_source_conversation_id
+                        .as_deref()
+                        .zip(record.content_source_node_id.as_deref()),
+                    record
+                        .grounding_source_conversation_id
+                        .as_deref()
+                        .zip(record.grounding_source_node_id.as_deref()),
+                ];
+                let position = evidence
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(conversation, node)| {
+                        archive.activity_position_for_turn(conversation, node)
+                    })
+                    .fold(episode_position, u64::max);
+                births.insert(id, position);
+            }
+        }
+        Ok(births)
     }
 }
 

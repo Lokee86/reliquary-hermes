@@ -20,7 +20,7 @@ fn event(kind: HistoricalPropagationKind, roots: &[(u8, i16)]) -> HistoricalProp
         kind,
         position: 10,
         roots: roots.iter().map(|&(n, b)| (id(n), b)).collect(),
-        credit_excluded: BTreeSet::new(),
+        credit_excluded: Default::default(),
     }
 }
 fn run(
@@ -57,7 +57,7 @@ fn historical_future_and_excluded_bridges_receive_no_credit_but_expand() {
     let authorized = a.keys().copied().collect();
     let m = (1..=4).map(|n| (id(n), community(1))).collect();
     let mut e = event(HistoricalPropagationKind::FirstCycleDream, &[(1, 50)]);
-    e.credit_excluded.insert(id(3));
+    Arc::make_mut(&mut e.credit_excluded).insert(id(3));
     let out = run(&[e.clone()], &g, &m, &authorized, &a, 1).remove(0);
     assert_eq!(
         out.candidates,
@@ -91,7 +91,7 @@ fn historical_variable_roots_merge_by_max_with_isolated_roots_and_worker_equalit
             .collect()
     );
     let mut e = events[0].clone();
-    e.credit_excluded.insert(id(3));
+    Arc::make_mut(&mut e.credit_excluded).insert(id(3));
     assert!(
         !run(&[e], &g, &m, &auth, &a, 1)[0]
             .candidates
@@ -225,7 +225,7 @@ fn historical_semantic_handoff_keeps_one_fragment_and_strongest_duplicate_root()
             conversation_id: "c".into(),
             node_id: "n".into(),
         }]),
-        credit_excluded: BTreeSet::from([id(3)]),
+        credit_excluded: BTreeSet::from([id(3)]).into(),
         source_key: SourceKey {
             conversation_id: "c".into(),
             node_id: "n".into(),

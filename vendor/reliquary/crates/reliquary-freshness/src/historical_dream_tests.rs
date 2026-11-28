@@ -129,8 +129,8 @@ fn historical_dream_duplicate_authority_archived_source_and_cohort_exclusions() 
     assert_eq!(e.source_id, id(1));
     assert_eq!(e.propagation.roots, [(id(3), 50)].into_iter().collect());
     assert_eq!(
-        e.propagation.credit_excluded,
-        [id(1), id(4)].into_iter().collect()
+        e.propagation.credit_excluded.as_ref(),
+        &BTreeSet::from([id(1), id(4)])
     );
     assert!(
         !plan(&m, &BTreeMap::new(), &[link(1, 3)], &r)
