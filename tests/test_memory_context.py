@@ -19,6 +19,7 @@ def _stock_context_turn():
     import sys
     from threading import Event, Thread
     from time import monotonic, sleep
+    from unittest.mock import patch
 
     import reliquary_hermes
     from reliquary_hermes.client import HostClient
@@ -32,6 +33,7 @@ def _stock_context_turn():
     sys.path.insert(0, str(package / "tests"))
     import hosted_hermes_worker as worker
 
+    api_mode = os.environ["MEMORY_CONTEXT_API_MODE"]
     home = Path(os.environ["HERMES_HOME"])
     state = home / "reliquary"
     state.mkdir()
@@ -64,6 +66,40 @@ def _stock_context_turn():
         return {"role": "assistant", "content": None,
                 "tool_calls": [{"id": f"ctx-{index}", "type": "function",
                                 "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+    def latest_result(request):
+        if api_mode == "codex_responses":
+            return next(row["output"] for row in reversed(request["input"])
+                        if row.get("type") == "function_call_output")
+        content = request["messages"][-1]["content"]
+        if api_mode == "anthropic_messages":
+            return next(block["content"] for block in content if block.get("type") == "tool_result")
+        if api_mode == "bedrock_converse":
+            return next(block["toolResult"]["content"][0]["text"] for block in content if "toolResult" in block)
+        return content
+
+    def next_reply(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return tool(context, {"question": "Which Quasar packet flag is set?"}, 1), "tool_calls"
+        if len(calls) == 2:
+            try:
+                reference = json.loads(latest_result(request))["claims"][0]["references"][0]
+            except (KeyError, ValueError, TypeError, StopIteration):
+                return {"role": "assistant", "content": "Package unavailable."}, "stop"
+            return tool("memory_read", {"reference": reference}, 2), "tool_calls"
+        return {"role": "assistant", "content": answer}, "stop"
+
+    class BedrockClient:
+        def converse(self, **request):
+            message, finish = next_reply(request)
+            content = [{
+                "toolUse": {"toolUseId": call["id"], "name": call["function"]["name"],
+                            "input": json.loads(call["function"]["arguments"])},
+            } for call in message.get("tool_calls", [])]
+            return {"output": {"message": {"role": "assistant", "content": content or [{"text": message["content"]}]}},
+                    "stopReason": "tool_use" if finish == "tool_calls" else "end_turn",
+                    "usage": {"inputTokens": 100, "outputTokens": 10, "totalTokens": 110}}
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -104,19 +140,34 @@ def _stock_context_turn():
                                   "gaps": [], "follow_up": []}
                 self.reply(request, {"role": "assistant", "content": json.dumps(result)}, "stop")
                 return
-            calls.append(request)
-            latest = request["messages"][-1]
-            if len(calls) == 1:
-                self.reply(request, tool(context, {"question": "Which Quasar packet flag is set?"}, 1), "tool_calls")
-            elif len(calls) == 2:
-                try:
-                    reference = json.loads(latest["content"])["claims"][0]["references"][0]
-                except (KeyError, ValueError, TypeError):
-                    self.reply(request, {"role": "assistant", "content": "Package unavailable."}, "stop")
-                else:
-                    self.reply(request, tool("memory_read", {"reference": reference}, 2), "tool_calls")
+            message, finish = next_reply(request)
+            if self.path.endswith("/responses"):
+                self.responses_reply(request, message)
+            elif self.path.endswith("/messages"):
+                content = [{"type": "tool_use", "id": call["id"], "name": call["function"]["name"],
+                            "input": json.loads(call["function"]["arguments"])}
+                           for call in message.get("tool_calls", [])]
+                self.write_json({"id": "msg_fixture", "type": "message", "role": "assistant",
+                                 "model": request["model"],
+                                 "content": content or [{"type": "text", "text": message["content"]}],
+                                 "stop_reason": "tool_use" if finish == "tool_calls" else "end_turn",
+                                 "stop_sequence": None, "usage": {"input_tokens": 100, "output_tokens": 10}})
             else:
-                self.reply(request, {"role": "assistant", "content": answer}, "stop")
+                self.reply(request, message, finish)
+
+        def responses_reply(self, request, message):
+            calls = message.get("tool_calls", [])
+            item = ({"type": "function_call", "id": "fc_" + calls[0]["id"], "call_id": calls[0]["id"],
+                     "status": "completed", **calls[0]["function"]} if calls else
+                    {"type": "message", "id": "msg_fixture", "role": "assistant", "status": "completed",
+                     "content": [{"type": "output_text", "text": message["content"], "annotations": []}]})
+            response = {"id": "resp_fixture", "object": "response", "created_at": 1, "model": request["model"],
+                        "status": "completed", "output": [item],
+                        "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}}
+            events = [{"type": "response.output_item.done", "output_index": 0, "item": item},
+                      {"type": "response.completed", "response": response}]
+            self.write("".join(f"data: {json.dumps(dict(event, sequence_number=i))}\n\n"
+                               for i, event in enumerate(events)).encode(), "text/event-stream")
 
         def reply(self, request, message, finish):
             common = {"id": "fixture-chat", "created": 1, "model": request["model"]}
@@ -168,9 +219,14 @@ def _stock_context_turn():
         discover_plugins(force=True)
         cleanup.callback(get_plugin_manager().unload, "reliquary")
         assert readiness.wait(20), "The stock completion worker never probed its route"
-        agent = AIAgent(provider="custom", base_url=base + "/v1",
+        if api_mode == "bedrock_converse":
+            cleanup.enter_context(patch("agent.bedrock_adapter._get_bedrock_runtime_client",
+                                        return_value=BedrockClient()))
+        agent = AIAgent(provider="custom", base_url=base + "/v1", api_mode=api_mode,
                         api_key="synthetic-hosted-inference-key", model="fixture-chat",
                         session_id=session_id, quiet_mode=True, max_iterations=4, skip_memory=False)
+        if api_mode in {"anthropic_messages", "bedrock_converse"}:
+            agent._disable_streaming = True
         cleanup.callback(agent.close)
         provider = agent._memory_manager.get_provider("reliquary")
         assert provider is not None and provider._context_recall is not None
@@ -191,17 +247,22 @@ def _stock_context_turn():
         first = agent.run_conversation("How do we flag the outgoing Quasar release packet?")
         agent.run_conversation("Got it. Please restate the rule.", conversation_history=first["messages"])
         (home / "memory-context-wire.json").write_text(json.dumps(calls, indent=2), encoding="utf-8")
-        assert len(calls) == 4, (failures, [row["messages"][-1] for row in calls])
-        names = lambda call: {entry["function"]["name"] for entry in call["tools"] if "function" in entry}
+        assert len(calls) == 4, (failures, [list(row) for row in calls])
+
+        def names(call):
+            if "toolConfig" in call:
+                return {entry["toolSpec"]["name"] for entry in call["toolConfig"]["tools"] if "toolSpec" in entry}
+            return {entry.get("function", entry).get("name") for entry in call["tools"]}
+
         direct = {"memory_query", "refine_query", "traverse_graph"}
         assert names(calls[0]) & (exact | {context}) == {context}
         assert all(direct.isdisjoint(names(call)) for call in calls)
         assert names(calls[3]) & (exact | {context}) == {context}
-        assert "Information relevant to this prompt may be available in memory." in json.dumps(calls[0]["messages"])
-        assert memory not in json.dumps(calls[0]["messages"])
+        assert "Information relevant to this prompt may be available in memory." in json.dumps(calls[0])
+        assert memory not in json.dumps(calls[0])
         assert exact | {context} <= names(calls[1])
-        assert answer in calls[1]["messages"][-1]["content"]
-        assert memory in calls[2]["messages"][-1]["content"]
+        assert answer in latest_result(calls[1])
+        assert memory in latest_result(calls[2])
         operations = list((state / "memory-context" / "operations").iterdir())
         confirmed = [json.loads(path.read_bytes()) for path in operations]
         assert len(confirmed) == 2 and all(record["status"] == "confirmed" for record in confirmed)
@@ -217,7 +278,7 @@ def test_unsupported_request_keeps_direct_tools_for_its_turn():
     provider = SimpleNamespace(_lock=Lock(), _session_id="chat", _turn_id="first")
     recall = ContextRecall(provider)
     tools = schemas() + tool_schemas() + [{"name": "unrelated_tool"}]
-    response = recall.execute({"tools": tools, "input": []}, lambda request: request, "chat", "codex_responses")
+    response = recall.execute({"tools": tools, "input": []}, lambda request: request, "chat", "custom_transport")
     assert [tool["name"] for tool in response["tools"]] == [
         "memory_query", "refine_query", "traverse_graph", "unrelated_tool",
     ]
@@ -225,9 +286,48 @@ def test_unsupported_request_keeps_direct_tools_for_its_turn():
     assert not recall.is_direct_turn("chat", "next")
 
 
-def test_stock_hermes_context_package_and_exact_followup(stock_release_checkout, tmp_path):
+def _responses_retry_cannot_confirm_prunable_context():
+    import json
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from reliquary_hermes.memory_context import ContextRecall, schemas
+    from tools.budget_config import DEFAULT_BUDGET
+
+    reference = "a" * 32
+    marker = json.dumps({"reliquary_context_pending": reference})
+    large = "evidence " * (DEFAULT_BUDGET.default_result_size // 9 + 1)
+    actions = []
+    recall = ContextRecall(SimpleNamespace(_lock=Lock(), _session_id="chat", _turn_id="first"))
+
+    def call(_session, _turn, action):
+        actions.append(action)
+        if action["action"] == "stage":
+            return {"delivery_id": "first", "exact_tools": True,
+                    "projections": [{"result_id": reference, "content": large}]}
+        return {"exact_tools": False}
+
+    recall.call = call
+    request = {"tools": schemas(), "input": [
+        {"type": "message", "role": "user", "content": "x" * DEFAULT_BUDGET.turn_budget},
+        {"type": "function_call_output", "call_id": "looked-up", "output": marker},
+    ]}
+    wire = recall.execute(request, lambda payload: payload, "chat", "codex_responses")
+    assert actions[-1] == {"action": "complete", "delivery_id": "first", "received": False}
+    assert json.loads(wire["input"][-1]["output"])["status"] == "unavailable"
+    assert [entry["name"] for entry in wire["tools"]] == ["memory_context_retrieval"]
+    assert request["input"][-1]["output"] == marker
+
+
+def test_responses_retry_cannot_confirm_prunable_context(stock_release_checkout, tmp_path):
+    _run_probe(_responses_retry_cannot_confirm_prunable_context, stock_release_checkout, tmp_path)
+
+
+@pytest.mark.parametrize("api_mode", ["chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"])
+def test_stock_hermes_context_package_and_exact_followup(stock_release_checkout, tmp_path, api_mode):
     names = ("MEMORY_CONTEXT_HOST_BINARY", "MEMORY_CONTEXT_CLI", "MEMORY_CONTEXT_FIXTURE")
     if not all(os.environ.get(name) for name in names):
         pytest.skip("Set the Context host, CLI and disposable owner fixture paths")
     fixtures = {name: Path(os.environ[name]).resolve(strict=True) for name in names}
+    fixtures["MEMORY_CONTEXT_API_MODE"] = api_mode
     _run_probe(_stock_context_turn, stock_release_checkout, tmp_path, fixture_paths=fixtures)

@@ -1,8 +1,10 @@
 """Stock Hermes request middleware for a scoped Reliquary Context turn."""
 
+from copy import deepcopy
 import json
 import os
 import time
+from types import SimpleNamespace
 
 from .client import HostUnavailable
 from .validation import ContractError, canonical, decode
@@ -12,6 +14,8 @@ EXACT = {"archive_read": "archive", "echo_read": "echo",
          "memory_read": "memory", "memory_traverse": "traverse"}
 TOOL_NAMES = {CONTEXT, *EXACT}
 DIRECT_TOOLS = {"memory_query", "refine_query", "traverse_graph"}
+_RESULT_ROWS = {"chat_completions": "messages", "codex_responses": "input",
+                "anthropic_messages": "messages", "bedrock_converse": "messages"}
 _MARKER = "reliquary_context_pending"
 _NOTICE = "Information relevant to this prompt may be available in memory."
 
@@ -83,12 +87,13 @@ class ContextRecall:
         except (ContractError, HostUnavailable, KeyError, OSError):
             return _unavailable()
 
-    def execute(self, request, next_call, session_id, api_mode, **_):
+    def execute(self, request, next_call, session_id, api_mode, provider=None, base_url=None, **_):
         tool_config = request.get("toolConfig")
         tools = (tool_config if isinstance(tool_config, dict) else request).get("tools")
         if not isinstance(tools, list) or not (TOOL_NAMES | DIRECT_TOOLS).intersection(map(_tool_name, tools)):
             return next_call(request)
-        supports_context = api_mode == "chat_completions" and isinstance(request.get("messages"), list)
+        result_key = _RESULT_ROWS.get(api_mode)
+        supports_context = result_key is not None and isinstance(request.get(result_key), list)
         with self.provider._lock:
             own_session, turn = self.provider._session_id, self.provider._turn_id
             if session_id and session_id == own_session:
@@ -104,48 +109,70 @@ class ContextRecall:
             return next_call(_with_tools(request, set()))
 
         safe = _with_tools(request, {CONTEXT})
-        messages = safe["messages"]
-        indices = {index: pending for index, row in enumerate(messages)
-                   if (pending := _pending(row)) is not None}
+        rows = request[result_key]
+        pending = {path: reference for path, text in _tool_result_fields(rows, api_mode)
+                   if (reference := _pending(text)) is not None}
         delivery_id = None
         try:
-            stage = self.call(session_id, turn, {"action": "stage", "result_ids": list(dict.fromkeys(indices.values()))})
+            stage = self.call(session_id, turn, {"action": "stage", "result_ids": list(dict.fromkeys(pending.values()))})
             delivery_id = stage.get("delivery_id")
             projections = {item["result_id"]: item["content"] for item in stage["projections"]}
             exact_tools = stage["exact_tools"]
-            if any(not _permitted_egress(content) for content in projections.values()):
+            outgoing = _project(rows, pending, projections)
+            if not _permitted_egress(projections.values(), api_mode, outgoing, provider, base_url):
                 if delivery_id:
                     settled = self.call(session_id, turn, {"action": "complete", "delivery_id": delivery_id,
                                                           "received": False})
                     exact_tools = settled["exact_tools"]
                 delivery_id = None
-                projections = {}
+                outgoing = _project(rows, pending, {})
             safe = _with_tools(request, TOOL_NAMES if exact_tools else {CONTEXT})
-            if indices:
-                safe["messages"] = [
-                    dict(row, content=projections.get(indices[index], _unavailable())) if index in indices else row
-                    for index, row in enumerate(messages)
-                ]
+            safe[result_key] = outgoing
         except (ContractError, HostUnavailable, OSError, KeyError, TypeError, ValueError, ImportError):
             # The request can still run with the general tool, with opaque
             # results and no newly advertised exact access.
             safe = _with_tools(request, {CONTEXT})
             delivery_id = None
         response = next_call(safe)
-        if delivery_id and getattr(response, "choices", None):
+        if delivery_id:
             try:
-                self.call(session_id, turn, {"action": "complete", "delivery_id": delivery_id, "received": True})
-            except (ContractError, HostUnavailable, OSError):
+                if _received(api_mode, response):
+                    self.call(session_id, turn, {"action": "complete", "delivery_id": delivery_id, "received": True})
+            except (ContractError, HostUnavailable, OSError, ImportError, AttributeError):
                 # The persisted status remains the recovery authority. An
                 # exact tool call is checked again at Core dispatch.
                 pass
         return response
 
 
-def _permitted_egress(content):
+def _received(api_mode, response):
+    from agent.transports import get_transport
+
+    if getattr(response, "status", None) in ("failed", "cancelled", "queued", "in_progress"):
+        return False
+    if api_mode == "codex_responses" and not getattr(response, "output", None):
+        return False
+    transport = get_transport(api_mode)
+    return transport is not None and transport.validate_response(response)
+
+
+def _permitted_egress(contents, api_mode, rows, provider, base_url):
     from agent.redact import redact_for_egress
 
-    return redact_for_egress(content, urls=True) == content
+    if any(redact_for_egress(content, urls=True) != content for content in contents):
+        return False
+    if api_mode != "codex_responses" or not contents:
+        return True
+
+    from agent.codex_responses_adapter import _neutralize_harmony_tokens, classify_responses_route
+    from tools.budget_config import DEFAULT_BUDGET
+
+    route = classify_responses_route(SimpleNamespace(provider=provider, base_url=base_url))
+    if route.is_codex_backend and any(_neutralize_harmony_tokens(content) != content for content in contents):
+        return False
+    # Hermes can spill large inline outputs during a zero-event Responses retry.
+    return (all(len(content) <= DEFAULT_BUDGET.default_result_size for content in contents)
+            or len(json.dumps(rows, default=str).encode("utf-8")) <= DEFAULT_BUDGET.turn_budget)
 
 
 def _tool_name(tool):
@@ -171,11 +198,48 @@ def _with_tools(request, allowed):
     return {key: value for key, value in request.items() if key not in {"tools", "tool_choice"}}
 
 
-def _pending(row):
-    if not isinstance(row, dict) or row.get("role") != "tool" or not isinstance(row.get("content"), str):
+def _tool_result_fields(rows, api_mode):
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        if api_mode == "chat_completions" and row.get("role") == "tool":
+            yield (index, "content"), row.get("content")
+        elif api_mode == "codex_responses" and row.get("type") == "function_call_output":
+            yield (index, "output"), row.get("output")
+        elif api_mode in {"anthropic_messages", "bedrock_converse"} and row.get("role") == "user":
+            blocks = row.get("content")
+            if not isinstance(blocks, list):
+                continue
+            for position, block in enumerate(blocks):
+                if not isinstance(block, dict):
+                    continue
+                path = (index, "content", position)
+                if api_mode == "anthropic_messages" and block.get("type") == "tool_result":
+                    yield (*path, "content"), block.get("content")
+                elif api_mode == "bedrock_converse":
+                    result = block.get("toolResult")
+                    parts = result.get("content") if isinstance(result, dict) else None
+                    if isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict):
+                        yield (*path, "toolResult", "content", 0, "text"), parts[0].get("text")
+
+
+def _project(rows, pending, projections):
+    if not pending:
+        return rows
+    outgoing = deepcopy(rows)
+    for path, reference in pending.items():
+        parent = outgoing
+        for key in path[:-1]:
+            parent = parent[key]
+        parent[path[-1]] = projections.get(reference, _unavailable())
+    return outgoing
+
+
+def _pending(text):
+    if not isinstance(text, str):
         return None
     try:
-        payload = json.loads(row["content"])
+        payload = json.loads(text)
     except (ValueError, TypeError):
         return None
     if not isinstance(payload, dict) or set(payload) != {_MARKER}:
