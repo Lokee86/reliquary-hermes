@@ -352,7 +352,7 @@ def _stock_app_server_turn_disables_reliquary():
         assert provider.prefetch(query) == "A selected Memory"
 
         captured = []
-        provider._set_source_scope = lambda session_id: session_id == session
+        provider._set_source_scope = lambda session_id, *, source_turn=None: session_id == session
         provider._source.submit = captured.append
         provider.sync_turn(query, "answer", session_id=session, messages=[
             {"message_uid": "question", "role": "user", "timestamp": 101, "content": query},
