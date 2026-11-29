@@ -1,36 +1,8 @@
 # Reliquary integration roadmap
 
-## Deferred service lifecycle features
+## Host shutdown and queue recovery
 
-### Configurable queued-work keepalive
-
-**Status:** future feature; explicitly not required for HP04/HP05/hackathon acceptance.
-
-Current milestone behavior is integration-agnostic:
-
-- unclean integration-runtime crash -> Rust Reliquary host stays alive for that integration's recovery/reconnect;
-- clean runtime detach -> host remains alive while any other runtime lease exists;
-- after the **last clean integration runtime exits**, the host exits gracefully unless an unclean runtime fence still requires reconciliation;
-- durable pending Reliquary work may resume on the next start.
-
-Future configuration should allow operators to choose a keepalive policy after the **last clean integration runtime exits** while Reliquary still has queued or running work.
-
-Candidate policy shape:
-
-- `shutdown_with_last_runtime` — current/default behavior;
-- `drain_then_exit` — keep host alive only until eligible queued work drains or reaches a terminal/held state;
-- potentially `stay_running` for operator-managed deployments.
-
-Before implementation, define:
-
-- which Reliquary queues/processors count as active work;
-- maximum drain/idle bounds;
-- behavior for held/failed/provider-dependent jobs;
-- interaction with writer leases and restart;
-- dashboard/status representation;
-- operator shutdown override.
-
-Do not add this policy opportunistically during HP04. It belongs to a later service lifecycle/configuration phase.
+The native host exits gracefully after the last clean integration-runtime detach when no crash-reconciliation fence is outstanding. An active runtime lease or an outstanding recovery fence keeps the host available. Durable pending work resumes on the next authorized startup and owner reopen. [Runtime lease and recovery](local-service.md#lifecycle-and-recovery) · [HP04 recovery contract](hp04-crash-reconnect-lifecycle-2026-11-08.md#implementation-decisions)
 
 ## REL homogeneity
 
@@ -48,11 +20,11 @@ The current dashboard uses the shared React interface and Warlock graph renderer
 
 ## Purpose
 
-Record pending service lifecycle features and the status of owner setup and the dashboard rebuild.
+Record the service lifecycle decision and the status of owner setup and the dashboard rebuild.
 
 ## Overview
 
-Configurable queued-work keepalive remains a proposed service feature. The local service and verification guides describe the behavior available today.
+Restart and owner reopen recover durable queued work. The local service and verification guides describe owner setup and the dashboard capabilities.
 
 ## Related docs
 

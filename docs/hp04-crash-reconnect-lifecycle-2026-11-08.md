@@ -185,9 +185,9 @@ Prove:
 
 If Hermes commits an event and dies before the corresponding provider callback, Reliquary may not know the exact missing event. The crash marker prevents silent continuity claims. Reconciliation recovers whatever the next supported full provider transcript can prove. Events no longer representable through that source view remain an explicit recovery limitation.
 
-## Future Roadmap Dependency
+## Queue lifecycle decision
 
-A future service-lifecycle feature may optionally keep the Rust host alive after the **last clean integration runtime exits** while Reliquary still has queued/running work. That policy is explicitly deferred and must be configurable; it is not part of HP04 acceptance.
+The [integration roadmap](roadmap.md#host-shutdown-and-queue-recovery) adopts graceful shutdown after the last clean detach and recovery of durable pending work at restart.
 
 ## Completion Gates
 

@@ -26,6 +26,6 @@
 - [Warlock v1 graph preferences for Reliquary — adaptation spec](warlock-v1-graph-preferences-reliquary-adaptation-spec-2026-11-10.md): restore the original Display and Animation controls on the bounded Memory/Relation/Community renderer, with Hermes theming, scoped saved views and explicit acceptance gates.
 - [Live owner switching in Hermes](hermes-live-owner-switching-spec-2026-11-18.md) covers General and dedicated project RELs, the active PHY, and session binding across a live change.
 - [Verification and later gates](verification.md): exact commands, evidence, ownership impact and unimplemented capabilities.
-- [Roadmap](roadmap.md): deferred service-lifecycle work that remains intentionally outside the current acceptance scope.
+- [Roadmap](roadmap.md): host shutdown and queue recovery, owner switching, and current integration status.
 - [Documentation policy and procedure](documentation-policy.md): service profile, canonical owners and required checks.
 - [Repository entry point](../README.md): status, usage and maintenance.
