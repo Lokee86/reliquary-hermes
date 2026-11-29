@@ -104,9 +104,6 @@ def capture_eligibility(home, session_id, cutoff):
         # can carry earlier messages. The branch/delegate markers survive detachment.
         config = json.loads(row["model_config"]) if row["model_config"] is not None else {}
         require(type(config) is dict, _SESSION_UNAVAILABLE)
-        # A later supported turn can include earlier App Server turns in its snapshot.
-        if config.get("codex_thread_id"):
-            return _SESSION_UNAVAILABLE
         if {"_branched_from", "_delegate_from"} & config.keys():
             return _HISTORICAL
         parent = row["parent_session_id"]

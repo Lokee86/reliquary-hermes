@@ -351,6 +351,16 @@ def _stock_app_server_turn_disables_reliquary():
         provider._run_recall = lambda *args: ("A selected Memory", None)
         assert provider.prefetch(query) == "A selected Memory"
 
+        captured = []
+        provider._set_source_scope = lambda session_id: session_id == session
+        provider._source.submit = captured.append
+        provider.sync_turn(query, "answer", session_id=session, messages=[
+            {"message_uid": "question", "role": "user", "timestamp": 101, "content": query},
+            {"message_uid": "reply", "role": "assistant", "timestamp": 102, "content": "answer"},
+        ])
+        assert len(captured) == 1
+        assert captured[0].session_id == session
+
 
 def test_stock_app_server_turn_disables_reliquary(stock_release_checkout, tmp_path):
     _run_probe(_stock_app_server_turn_disables_reliquary, stock_release_checkout, tmp_path)

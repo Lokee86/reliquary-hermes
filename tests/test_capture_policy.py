@@ -125,7 +125,7 @@ def test_new_reset_root_is_eligible_but_old_branch_and_compression_child_are_not
         db.close()
 
 
-def test_auto_capture_rejects_history_with_an_app_server_binding(monkeypatch):
+def test_auto_capture_allows_an_eligible_session_with_an_app_server_binding(monkeypatch):
     row = {
         "id": "session", "profile_name": "owner", "hidden": False, "archived": False,
         "source": "cli", "started_at": 101, "provenance_created_at": 101,
@@ -137,7 +137,7 @@ def test_auto_capture_rejects_history_with_an_app_server_binding(monkeypatch):
 
     assert capture_eligibility(None, "session", 100) is None
     row["model_config"] = json.dumps({"codex_thread_id": "app-server-thread"})
-    assert capture_eligibility(None, "session", 100) == "source_capture_session_unavailable"
+    assert capture_eligibility(None, "session", 100) is None
 
 
 def test_archive_hidden_foreign_profile_and_missing_rows_are_unavailable(
