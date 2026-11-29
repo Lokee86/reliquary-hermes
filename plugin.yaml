@@ -1,5 +1,5 @@
 name: reliquary
-version: "0.3.5"
+version: "0.3.6"
 description: "Local Reliquary memory and source provenance with Hermes completions, Reliquary embeddings, and an interactive relationship graph."
 author: Lokee86
 kind: standalone
