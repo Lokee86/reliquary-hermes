@@ -62,6 +62,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
         self._recall_generation = 0
         self._context_recall = None
         self._retention_enabled = False
+        self._retention_turn = None
 
     @property
     def binding(self):
@@ -159,6 +160,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
         self._generation += 1
         changed_scope = self._session_id != session_id
         if changed_scope:
+            self._retention_turn = None
             self._scope_epoch += 1
             self._recall_generation += 1
             self._prefetch = None
@@ -254,6 +256,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
             self._prefetch = self._recall_status = None
             self._turn_sequence = 0
             self._turn_id = self._make_turn_id()
+            self._retention_turn = None
             self._binding = None
             if fence:
                 source.pause(prior)
@@ -273,9 +276,11 @@ class ReliquaryMemoryProvider(MemoryProvider):
             self._recall_generation += 1
             self._turn_id = self._make_turn_id()
             self._recall_status = None
+            self._retention_turn = None
             if _app_server_turn():
                 self._prefetch = None
                 return
+            self._retention_turn = self._memory_retention_turn(self._session_id)
             # Probe every turn so a recovered host can surface fresh crash fences.
             if self._session_id is not None and self._client is not None and not self._attaching:
                 self._queue_attach(self._session_id, self._session_project_id)
@@ -469,12 +474,19 @@ class ReliquaryMemoryProvider(MemoryProvider):
             return None
         return memory_retention.admitted_turn(session_id, self._capture_cutoff)
 
+    def _memory_retention_visibility(self, session_id):
+        with self._lock:
+            if not session_id or self._session_id != session_id:
+                return None
+            return self._retention_turn is not None
+
     def _request_memory_retention(self, args, session_id):
         if type(args) is not dict or args:
             return canonical({"status": "unavailable", "code": "invalid_arguments"}).decode()
         with self._lock:
             turn = self._memory_retention_turn(session_id)
-            if (turn is None or self._binding is None or self._client is None or
+            if (turn is None or turn != self._retention_turn or
+                    self._binding is None or self._client is None or
                     session_id != self._session_id or self._binding.session_id != session_id):
                 return canonical({"status": "unavailable", "code": "source_capture_unavailable"}).decode()
             source, client, lease = self._source, self._client, self._runtime_lease_id

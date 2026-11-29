@@ -47,6 +47,7 @@ def filter_request(memory_provider, request, next_call, session_id, api_mode, **
     tool_config = request.get("toolConfig")
     tools = (tool_config if isinstance(tool_config, dict) else request).get("tools")
     if (isinstance(tools, list) and NAME in map(_tool_name, tools)
-            and (api_mode == CODEX_APP_SERVER or not memory_provider._memory_retention_turn(session_id))):
+            and (api_mode == CODEX_APP_SERVER or
+                 memory_provider._memory_retention_visibility(session_id) is False)):
         request = _with_tools(request, set(), managed={NAME})
     return next_call(request)

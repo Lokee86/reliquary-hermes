@@ -7,7 +7,6 @@ use reliquary_application::native_import_source::{
     apply_hermes_copy_source_change, native_import_status, read_hermes_archive_range,
     read_hermes_copy_active_message_uids, read_hermes_copy_source, tombstone_hermes_copy,
 };
-use reliquary_owner_session::model::MemoryId;
 use reliquary_owner_session::{MemoryRetentionBinding, MemoryRetentionStatus};
 use sha2::{Digest, Sha256};
 
@@ -77,16 +76,11 @@ impl Instance {
         {
             let eligible =
                 self.with_observation_read(OwnerId::from_bytes(memory.owner), true, |read| {
-                    let current = match read {
-                        ObservationRead::Phy(phy) => phy.current_memory(MemoryId(memory.id)),
-                        ObservationRead::PhyWriter(phy) => phy.current_memory(MemoryId(memory.id)),
-                        ObservationRead::Rel(_) => return false,
-                    };
-                    current.ok().is_some_and(|current| {
-                        current.record.revision == memory.revision
-                            && !current.record.archived
-                            && current.record.superseded_by.is_none()
-                    })
+                    match read {
+                        ObservationRead::Phy(phy) => phy.retained_memory_available(memory),
+                        ObservationRead::PhyWriter(phy) => phy.retained_memory_available(memory),
+                        ObservationRead::Rel(_) => false,
+                    }
                 });
             if !matches!(eligible, Ok(true)) {
                 status = Some(MemoryRetentionStatus::Unavailable {

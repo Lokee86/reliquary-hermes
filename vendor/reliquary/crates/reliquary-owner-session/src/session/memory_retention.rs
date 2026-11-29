@@ -2,7 +2,7 @@ use super::*;
 use reliquary_insomnia_store::{
     InsomniaWorkState, MemoryRetention, MemoryRetentionOutcome, RetainedMemory,
 };
-use reliquary_memory_core::MemoryRecord;
+use reliquary_memory_core::{MemoryRecord, MemoryStore};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -33,6 +33,39 @@ fn matches_anchor(record: &MemoryRecord, episode: [u8; 32], node: &str) -> bool 
         && record.source_node_id.as_deref() == Some(node)
         && !record.archived
         && record.superseded_by.is_none()
+}
+
+// Dream and other lifecycle work can advance the revision without changing
+// the Memory body or its original authority. Keep the receipt's exact revision.
+fn available_retained_revision<'a>(
+    store: &'a MemoryStore,
+    memory: &RetainedMemory,
+) -> Option<&'a MemoryRecord> {
+    let id = MemoryId(memory.id);
+    let accepted = store.revision_record(id, Some(memory.revision)).ok()?;
+    let current = store.revision_record(id, None).ok()?;
+    (!current.archived
+        && current.superseded_by.is_none()
+        && current.body_id == accepted.body_id
+        && current.authority_kind == accepted.authority_kind
+        && current.source_ref == accepted.source_ref
+        && current.source_episode_id == accepted.source_episode_id
+        && current.source_node_id == accepted.source_node_id)
+        .then_some(accepted)
+}
+
+impl PhySession {
+    pub fn retained_memory_available(&self, memory: &RetainedMemory) -> bool {
+        self.owner_id == memory.owner
+            && available_retained_revision(&self.common.memories, memory).is_some()
+    }
+}
+
+impl PhyWriter {
+    pub fn retained_memory_available(&self, memory: &RetainedMemory) -> bool {
+        self.owner_id == memory.owner
+            && available_retained_revision(&self.common.memories, memory).is_some()
+    }
 }
 
 impl RelSession {
@@ -121,24 +154,17 @@ impl RelSession {
                 };
                 match saved {
                     Some(memory) if memory.owner == self.owner_id() => {
-                        match self.current_memory(MemoryId(memory.id)) {
-                            Ok(current)
-                                if current.record.revision == memory.revision
-                                    && self.memory_revision_source_eligible(
-                                        MemoryId(memory.id),
-                                        memory.revision,
-                                    )
-                                    && matches_anchor(
-                                        &current.record,
-                                        episode.id.0,
-                                        &request.node_id,
-                                    ) =>
-                            {
-                                Saved { memory }
-                            }
-                            _ => Unavailable {
+                        let eligible = available_retained_revision(&self.common.memories, &memory)
+                            .is_some_and(|record| {
+                                self.source_eligibility().allows(record)
+                                    && matches_anchor(record, episode.id.0, &request.node_id)
+                            });
+                        if eligible {
+                            Saved { memory }
+                        } else {
+                            Unavailable {
                                 reason: "memory_unavailable",
-                            },
+                            }
                         }
                     }
                     Some(memory) => Saved { memory },
