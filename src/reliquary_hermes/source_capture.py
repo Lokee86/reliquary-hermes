@@ -10,11 +10,22 @@ from .validation import ContractError, MAX_WIRE_BYTES, canonical, choice, identi
 _EPOCH_SECONDS_LIMIT = (1 << 63) / 1_000_000_000
 
 
-def turn_attribution_supported():
-    from agent import memory_provider
+def _turn_attribution_version():
+    try:
+        from agent import memory_provider
+    except ImportError:
+        return 0
 
     version = getattr(memory_provider, "COPIED_TURN_ATTRIBUTION_VERSION", None)
-    return type(version) is int and version == 1
+    return version if type(version) is int else 0
+
+
+def turn_attribution_supported():
+    return _turn_attribution_version() in {1, 2}
+
+
+def live_capture_witness_supported():
+    return _turn_attribution_version() == 2
 
 
 def _completed_author(source_turn, turn_author, principal_id, rows):

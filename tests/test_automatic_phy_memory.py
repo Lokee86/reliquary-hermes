@@ -148,6 +148,21 @@ def test_outbox_retains_only_the_exact_completed_turn_witness(tmp_path, monkeypa
     assert without_proof.turn_author_json is None
 
 
+def test_live_capture_enrollment_requires_current_host_provenance(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture_policy, "live_capture_witness_supported", lambda: True)
+    monkeypatch.setattr(capture_policy, "time", lambda: 300.0)
+    witness = {"session_id": SESSION, "session_started_at": 200.0,
+               "message_uid": "row", "profile_owner": True}
+
+    def eligibility(session, evidence):
+        return capture_policy.capture_eligibility(tmp_path, session, 100.0, source_turn=evidence)
+
+    assert eligibility(SESSION, witness) is None
+    assert eligibility(SESSION, {**witness, "session_started_at": 100.0}) == "source_capture_historical"
+    assert eligibility("different-session", witness) == "source_capture_session_unavailable"
+    assert eligibility(SESSION, None) == "source_capture_session_unavailable"
+
+
 def _query(client, session, turn):
     request = canonical({"protocol_version": 1, "request_id": turn,
                          "operation": "memory_query", "profile_id": PROFILE, "principal_id": PRINCIPAL,
@@ -253,10 +268,14 @@ def test_signed_unverified_personal_memory_is_held(automatic_profile, inference_
     assert phy_path.read_bytes() == original
 
 
-def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile):
-    checkout = os.environ.get("HP_PHY_ATTRIBUTION_HERMES_CHECKOUT")
+@pytest.mark.parametrize("checkout_var", [
+    "HP_PHY_ATTRIBUTION_HERMES_CHECKOUT", "HP_PHY_LIVE_CAPTURE_HERMES_CHECKOUT",
+], ids=["history-export", "live-admission"])
+def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile, checkout_var):
+    checkout = os.environ.get(checkout_var)
     if not checkout:
-        pytest.skip("Set HP_PHY_ATTRIBUTION_HERMES_CHECKOUT to the Hermes checkout with both capture patches")
+        pytest.skip(f"Set {checkout_var} to the Hermes checkout with completed-turn attribution")
+    legacy = checkout_var == "HP_PHY_ATTRIBUTION_HERMES_CHECKOUT"
     checkout = Path(checkout).resolve(strict=True)
     home, binary, cli, rel, _phy_path, phy, _other_path, _other = automatic_profile
     plugin = home / "plugins" / "reliquary"
@@ -266,10 +285,10 @@ def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile):
     # The audited attribution patch predates the catalog's stock release floor.
     # Change only the copied test manifest to exercise this separate authority.
     manifest = (package / "plugin.yaml").read_text(encoding="utf-8")
-    (plugin / "plugin.yaml").write_text(
-        "\n".join(line for line in manifest.splitlines() if not line.startswith("requires_hermes:")) + "\n",
-        encoding="utf-8",
-    )
+    if legacy:
+        manifest = "\n".join(line for line in manifest.splitlines()
+                             if not line.startswith("requires_hermes:")) + "\n"
+    (plugin / "plugin.yaml").write_text(manifest, encoding="utf-8")
     copytree(package / "src" / "reliquary_hermes", plugin / "src" / "reliquary_hermes",
              ignore=ignore_patterns("__pycache__"))
     state = home / "reliquary"
@@ -285,8 +304,9 @@ def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile):
         configure_embeddings(home, url, cli)
         reader = _client(home, binary)
         cleanup.callback(reader.cancel_startup)
-        reader.connect_dashboard(None)
-        reader.attach_runtime(None)
+        if legacy:
+            reader.connect_dashboard(None)
+            reader.attach_runtime(None)
         configure_hermes(home, url)
         settings = home / "config.yaml"
         with settings.open("a", encoding="utf-8") as stream:
@@ -305,6 +325,14 @@ if (pid := owned_gateway_pid()) is not None:
                               cwd=home, env=environment, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=85)
         assert live.returncode == 0 and RESPONSE in live.stdout, (live.stdout, live.stderr, model["calls"])
+        if not legacy:
+            # The ordinary CLI must discover, start and authorize the native
+            # service using the real host capability before the observer joins.
+            wait_for(lambda: (state / "discovery.json").is_file())
+            reader.connect_dashboard(None)
+            assert reader._process is None
+            reader.attach_runtime(None)
+        cleanup.callback(reader.detach_runtime)
         [route] = list((state / "sessions-v1").glob("*.json"))
         session = json.loads(route.read_bytes())["session_id"]
         def diagnostic():

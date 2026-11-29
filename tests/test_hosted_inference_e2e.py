@@ -509,6 +509,7 @@ def test_native_jev_observation_is_disclosed_with_copied_evidence_after_restart(
         after = wait_for(observation_query, diagnostic=diagnostic)
         assert after["memory_ids"] == [] and after["observations"] == [observation]
         assert sum(call["state"].get("claim") == claim for call in model["native_calls"]) == 1
+        model["approve_memories"] = True
 
         def inspect_durable_turn(uid):
             nonlocal reader

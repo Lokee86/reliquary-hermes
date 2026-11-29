@@ -138,13 +138,13 @@ class ReliquaryMemoryProvider(MemoryProvider):
             project_id = kwargs.get("session_project_id") if routing_available() else None
             self._queue_attach(session_id, project_id, check_capture=True)
 
-    def _set_source_scope(self, session_id):
+    def _set_source_scope(self, session_id, *, source_turn=None):
         """Set capture admission independently of recall and preexisting delivery."""
         self._sync_status = "source_capture_setup_required"
         try:
             cutoff = capture_cutoff(self._home)
             if cutoff == self._capture_cutoff:
-                self._sync_status = capture_eligibility(self._home, session_id, cutoff)
+                self._sync_status = capture_eligibility(self._home, session_id, cutoff, source_turn=source_turn)
         except ContractError:
             pass
         self._source.set_scope(session_id, capture_allowed=self._sync_status is None)
@@ -418,7 +418,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
             if self._status in {"non_primary", "stopped"} or session_id != self._session_id:
                 return
             source, profile = self._source, self._source_profile
-            if source is None or not self._set_source_scope(session_id):
+            if source is None or not self._set_source_scope(session_id, source_turn=source_turn):
                 return
             try:
                 snapshot = capture_snapshot(

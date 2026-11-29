@@ -22,6 +22,9 @@ def _stock_outgoing_request():
     import reliquary_hermes
     from hermes_cli.plugins import discover_plugins, get_plugin_command_handler, get_plugin_context_engine
 
+    # Exercise automatic direct recall in the first outgoing request. The
+    # Context mode has its own real-request test in test_memory_context.py.
+    os.environ["RELIQUARY_HERMES_MEMORY_CONTEXT"] = "0"
     home = Path(os.environ["HERMES_HOME"])
     profile_plugin = home / "plugins" / "reliquary"
     profile_plugin.mkdir(parents=True)

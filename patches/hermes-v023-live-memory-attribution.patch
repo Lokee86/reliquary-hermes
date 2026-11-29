@@ -1,0 +1,267 @@
+diff --git a/agent/memory_manager.py b/agent/memory_manager.py
+index ff89925fb1..e8bf6b54b1 100644
+--- a/agent/memory_manager.py
++++ b/agent/memory_manager.py
+@@ -487,3 +487,4 @@ class MemoryManager:
+                  messages: Optional[list[dict[str, Any]]] = None,
+-                 turn_author: Optional[dict[str, Any]] = None) -> None:
++                 turn_author: Optional[dict[str, Any]] = None,
++                 source_turn: Optional[dict[str, Any]] = None) -> None:
+         """Sync a completed turn to all providers on the background worker.
+@@ -492,3 +493,3 @@ class MemoryManager:
+         open after the user saw the response. The single worker also serializes writes (turn N before N+1).
+-        ``turn_author`` reaches only providers whose ``sync_turn`` accepts it.
++        Optional attribution reaches only providers whose ``sync_turn`` accepts it.
+ 
+@@ -507,2 +508,8 @@ class MemoryManager:
+         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author}
++        if source_turn is not None and any(
++            isinstance(row, dict) and row.get("role") == "user"
++            and row.get("message_uid") == source_turn["message_uid"]
++            for row in redacted_messages or ()
++        ):
++            optional_kwargs["source_turn"] = source_turn
+ 
+diff --git a/agent/memory_provider.py b/agent/memory_provider.py
+index c27bf9ffad..7b68a7139a 100644
+--- a/agent/memory_provider.py
++++ b/agent/memory_provider.py
+@@ -19,2 +19,50 @@ logger = logging.getLogger(__name__)
+ 
++COPIED_TURN_ATTRIBUTION_VERSION = 2
++
++
++@dataclass(frozen=True)
++class MemorySourceAdmission:
++    """Host proof for one canonical conversation and its current admitted input."""
++
++    session_id: str
++    admission_id: str
++    started_at: float
++    profile_owner_subject: str | None
++
++
++memory_source_admission: contextvars.ContextVar[MemorySourceAdmission | None] = (
++    contextvars.ContextVar("memory_source_admission", default=None)
++)
++
++
++def completed_memory_source(
++    session_id: str, user_row: dict | None, messages: list | None, turn_author: dict | None,
++) -> dict[str, Any] | None:
++    """Identify the persisted turn row by its admission and logical message ID."""
++    admission = memory_source_admission.get()
++    if admission is None or admission.session_id != session_id or not user_row:
++        return None
++    if user_row.get("platform_message_id") != admission.admission_id:
++        return None
++    uid = user_row.get("message_uid")
++    if not isinstance(uid, str) or not uid:
++        return None
++    matching_rows = [
++        row for row in messages or ()
++        if isinstance(row, dict) and row.get("message_uid") == uid
++    ]
++    if len(matching_rows) != 1:
++        return None
++    row = matching_rows[0]
++    if (row.get("role") != "user" or row.get("_db_persisted") is not True
++            or row.get("platform_message_id") != admission.admission_id
++            or row.get("_absorbed_message_uids") or row.get("_merged_turn_prefix")):
++        return None
++    owner = admission.profile_owner_subject
++    verified_owner = owner is not None and (
++        turn_author is None or (turn_author.get("id") == owner and turn_author.get("is_bot") is False)
++    )
++    return {"session_id": session_id, "session_started_at": admission.started_at,
++            "message_uid": uid, "profile_owner": verified_owner}
++
+ 
+@@ -160,5 +208,11 @@ class MemoryProvider(ABC):
+         turn_author: Optional[dict[str, Any]] = None,
++        source_turn: Optional[dict[str, Any]] = None,
+     ) -> None:
+-        """Persist a completed turn (non-blocking). ``messages`` is the OpenAI-style list so far.
+-        ``turn_author`` (``{"id", "name", "is_bot"}``) is who wrote the user side; the manager sends it only to signatures that accept it."""
++        """Persist a completed turn from the provider-filtered transcript.
++
++        A sender label may accompany the turn as ``turn_author``. When the host can
++        prove the canonical admission, ``source_turn`` identifies the committed
++        user row and carries the conversation's start time and profile-owner flag.
++        The manager forwards each optional keyword only to providers that accept it.
++        """
+ 
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index bde4a51351..b450b743ad 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -636,2 +636,3 @@ def _bind_turn_identity(
+     agent._persist_user_message_idx = None
++    agent._memory_source_user_row = None
+     agent._persist_user_message_override = persist_user_message
+@@ -1307,2 +1308,3 @@ def build_turn_context(
+     agent._persist_user_message_idx = current_turn_user_idx
++    agent._memory_source_user_row = user_msg
+ 
+diff --git a/gateway/session_ingress.py b/gateway/session_ingress.py
+index 35c2534c53..ce01a2e818 100644
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -7,2 +7,3 @@ from dataclasses import replace
+ 
++from agent.memory_provider import MemorySourceAdmission, memory_source_admission
+ from gateway.platforms.event import MessageEvent, ProcessingOutcome
+@@ -15,3 +16,3 @@ from gateway.session_persistence import authority_persistence
+ from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
+-from persistence.core.errors import AuthorityRefusal
++from persistence.core.errors import AuthorityRefusal, PersistenceError
+ 
+@@ -298,2 +299,33 @@ def row_turn_author(policy, row):
+ 
++def _memory_admission(authority, ref, live, row, author):
++    """Read the canonical creation or reset and bind attribution to this input."""
++    from gateway.owner_identity import host_owner_subject
++
++    store = authority_persistence(authority)
++    try:
++        binding = store.bindings.receipt(ref.session_id)
++        session = store.sessions.get(binding.current_target)
++    except PersistenceError:
++        return None
++    if (session is None or session.archived or session.hidden
++            or session.session_key != live.route
++            or session.chat_id != live.source.chat_id
++            or session.user_id != binding.principal_id):
++        return None
++
++    native_root = (session.session_id == binding.session_id
++                   and binding.legacy_session_id is None
++                   and session.parent_session_id is None)
++    native_reset = (len(binding.lineage) > 1
++                    and session.reset_from == binding.lineage[-2]
++                    and session.parent_session_id == session.reset_from)
++    if not (native_root or native_reset):
++        return None
++    is_owner = (author is None and not live.source.is_bot
++                and not {"local_operator_v1", "kanban_card_v1", "unattended"} & row["payload"].keys()
++                and row["principal_id"] == host_owner_subject())
++    return MemorySourceAdmission(session.session_id, row["admission_id"], session.started_at,
++                                 row["principal_id"] if is_owner else None)
++
++
+ async def execute_admission(authority, ref, row):
+@@ -354,5 +386,14 @@ async def execute_admission(authority, ref, row):
+     author = event.metadata.get('turn_author')
+-    author_token = admission_author.set(author if author is not None else row_turn_author(local_policy, row))
++    author = author if author is not None else row_turn_author(local_policy, row)
+     from gateway.session_operator import is_viewer_input
+-    viewer_token = viewer_turn.set(live if is_viewer_input(row) else None)
++    from gateway.session_policy import DAYBREAK_LABELS
++    viewer = is_viewer_input(row)
++    source_admission = None
++    if (viewer and not event.internal and live.source.platform == Platform.LOCAL
++            and live.source.chat_type == 'dm' and local_policy is not None
++            and local_policy.source in DAYBREAK_LABELS):
++        source_admission = await asyncio.to_thread(_memory_admission, authority, ref, live, row, author)
++    source_token = memory_source_admission.set(source_admission)
++    author_token = admission_author.set(author)
++    viewer_token = viewer_turn.set(live if viewer else None)
+     api_token = api_execution.set(None)
+@@ -422,2 +463,3 @@ async def execute_admission(authority, ref, row):
+         viewer_turn.reset(viewer_token)
++        memory_source_admission.reset(source_token)
+ 
+diff --git a/run_agent.py b/run_agent.py
+index 73e12b2c7b..204a8188e6 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -109,3 +109,3 @@ from tools.connectors.turn import agent_connection_surface, scoped_connection_su
+ 
+-from agent.memory_provider import is_trivial_prompt
++from agent.memory_provider import completed_memory_source, is_trivial_prompt
+ from agent.client_lifecycle import ClientLifecycleMixin
+@@ -953,2 +953,7 @@ class AIAgent(
+                 sync_kwargs["turn_author"] = turn_author
++            source_turn = completed_memory_source(
++                self.session_id, getattr(self, "_memory_source_user_row", None), messages, turn_author,
++            )
++            if source_turn is not None:
++                sync_kwargs["source_turn"] = source_turn
+             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
+diff --git a/tests/agent/test_memory_provider.py b/tests/agent/test_memory_provider.py
+index faa3402409..87217f1662 100644
+--- a/tests/agent/test_memory_provider.py
++++ b/tests/agent/test_memory_provider.py
+@@ -9,3 +9,5 @@ from unittest.mock import MagicMock
+ 
+-from agent.memory_provider import MemoryProvider
++from agent.memory_provider import (
++    MemoryProvider, MemorySourceAdmission, completed_memory_source, memory_source_admission,
++)
+ from agent.memory_manager import MemoryManager
+@@ -426,2 +428,45 @@ class TestMemoryManager:
+ 
++    def test_sync_all_forwards_the_persisted_admission_to_opt_in_provider(self):
++        class SourceProvider(FakeMemoryProvider):
++            def sync_turn(self, user_content, assistant_content, *, session_id="", source_turn=None):
++                self.synced_turns.append(source_turn)
++
++        earlier = {"role": "user", "content": "Repeated request", "message_uid": "early",
++                   "platform_message_id": "earlier-admission", "_db_persisted": True}
++        current = {**earlier, "message_uid": "current", "platform_message_id": "active-admission"}
++        messages = [earlier, current]
++        admission = MemorySourceAdmission("chat", "active-admission", 100.0, "owner")
++        author = {"id": "owner", "is_bot": False}
++        token = memory_source_admission.set(admission)
++        try:
++            assert completed_memory_source("chat", earlier, messages, author) is None
++            assert completed_memory_source("different-chat", current, messages, author) is None
++            uncommitted = [earlier, {**current, "_db_persisted": False}]
++            assert completed_memory_source("chat", current, uncommitted, author) is None
++            merged = {**current, "_absorbed_message_uids": ["early"]}
++            assert completed_memory_source("chat", current, [merged], author) is None
++            for rejected_author in ({"id": "foreign", "is_bot": False}, {"id": "owner", "is_bot": True}):
++                rejected = completed_memory_source("chat", current, messages, rejected_author)
++                assert rejected["profile_owner"] is False
++            source = completed_memory_source("chat", current, messages, author)
++        finally:
++            memory_source_admission.reset(token)
++        assert source == {"session_id": "chat", "session_started_at": 100.0,
++                          "message_uid": "current", "profile_owner": True}
++        assert completed_memory_source("chat", current, messages, author) is None
++
++        aware, legacy = SourceProvider("source-aware"), FakeMemoryProvider("legacy")
++        manager = MemoryManager()
++        manager.add_provider(aware)
++        manager.sync_all("Repeated request", "Reply", messages=messages, source_turn=source)
++        manager.sync_all("Repeated request", "Reply", messages=[earlier], source_turn=source)
++        manager.flush_pending(timeout=5)
++        assert aware.synced_turns == [source, None]
++
++        manager = MemoryManager()
++        manager.add_provider(legacy)
++        manager.sync_all("Repeated request", "Reply", messages=messages, source_turn=source)
++        manager.flush_pending(timeout=5)
++        assert legacy.synced_turns == [("Repeated request", "Reply")]
++
+ 
+diff --git a/website/docs/developer-guide/memory-provider-plugin.md b/website/docs/developer-guide/memory-provider-plugin.md
+index 83282891cb..5a06e7c377 100644
+--- a/website/docs/developer-guide/memory-provider-plugin.md
++++ b/website/docs/developer-guide/memory-provider-plugin.md
+@@ -200,3 +200,3 @@ workspace; absent or empty cwd remains unpinned.
+ | `queue_prefetch(query, *, session_id="")` | After each turn | Pre-warm for next turn |
+-| `sync_turn(user, assistant, *, session_id="", messages=None)` | After each completed turn | Persist conversation |
++| `sync_turn(user, assistant, *, session_id="", messages=None, turn_author=None, source_turn=None)` | After each completed turn | Persist conversation |
+ | `on_session_end(messages)` | Conversation ends | Final extraction/flush |
+@@ -208,2 +208,10 @@ workspace; absent or empty cwd remains unpinned.
+ 
++On hosts exposing `COPIED_TURN_ATTRIBUTION_VERSION = 2` in `agent.memory_provider`,
++`source_turn` can accompany the filtered `messages` for a canonical local conversation.
++It carries `session_id`, `session_started_at` (epoch seconds), `message_uid` (the exact
++committed user row), and `profile_owner` (verified ownership of that input).
++The flag is scoped to that row and excludes automation, operator submissions and bot authors.
++Providers can retain the optional `turn_author` sender label as provenance. The manager
++passes each optional field only when the provider accepts its keyword.
++
+ The two profile hooks run on an uninitialized instance with that profile's home and its own

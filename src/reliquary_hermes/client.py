@@ -352,9 +352,9 @@ class HostClient:
         environment = host_environment(self._state_dir)
         from .capture_policy import history_supported
         from .settings import ego_enabled, phy_perception_enabled
-        from .source_capture import turn_attribution_supported
+        from .source_capture import live_capture_witness_supported, turn_attribution_supported
 
-        if history_supported() and turn_attribution_supported():
+        if live_capture_witness_supported() or (history_supported() and turn_attribution_supported()):
             environment["RELIQUARY_HERMES_AUTOMATIC_PHY"] = "1"
         try:
             if ego_enabled(self._state_dir.parent):

@@ -91,6 +91,7 @@ def test_pinned_entry_point_produces_fresh_provider_instances(pinned_provider):
     assert first is not second
     assert {tool["name"] for tool in first.get_tool_schemas()} == {
         "memory_query", "refine_query", "traverse_graph",
+        "memory_context_retrieval", "echo_read", "memory_read", "memory_traverse", "archive_read",
     }
     assert first.recall_status() is None
 
