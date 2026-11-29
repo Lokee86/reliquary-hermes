@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import shlex
 import subprocess
 import sys
 
@@ -122,7 +123,25 @@ def smoke_repin(profile, plugin, repo, pin, expected_host):
     assert {path: disk_digest(path) for path in digests} == digests, "the outgoing re-pin changed user data"
 
     select_catalog_pin(profile, repo, pin)
-    hermes("update", "reliquary")
+    try:
+        hermes("update", "reliquary", capture_stdout=True)
+    except subprocess.CalledProcessError as refused:
+        assert b"Non-interactive session: update NOT applied" in refused.stdout, refused.stdout
+        assert b"pre_llm_call" in refused.stdout, refused.stdout
+    else:
+        raise AssertionError("unattended update accepted the new pre_llm_call hook")
+    check_pin(plugin, SOURCE_RELEASE)
+
+    # The Linux fixture confirms the disclosed hook in stock Hermes' terminal UI.
+    command = [sys.executable, "-B", "-m", "hermes_cli.main", "plugins", "update", "reliquary"]
+    approved = subprocess.run(
+        ["script", "--quiet", "--return", "--command", shlex.join(command), "/dev/null"],
+        input="y\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=360,
+    )
+    print(approved.stdout, end="", flush=True)
+    approved.check_returncode()
+    assert "Apply this update? [y/N]" in approved.stdout
     check_pin(plugin, pin)
     check_hosts(plugin, HOST_PATHS)
     assert {path: disk_digest(path) for path in digests} == digests, "the returning re-pin changed user data"

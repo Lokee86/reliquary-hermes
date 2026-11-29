@@ -63,7 +63,7 @@ The graph uses the authenticated Web SDK byte transport. For Desktop graph suppo
 
 ### Platform installation
 
-For catalog installs on Linux and macOS, Reliquary picks the native OS and CPU where the Hermes backend runs. Apple Silicon uses the ARM64 host under Rosetta. The first authenticated start removes the three unused executable files from the installed checkout. An interrupted cleanup can finish at a later start. Hermes may report those tracked deletions as local edits when it replaces the checkout during an update. Reinstall from the catalog after moving a pruned checkout to a different OS or CPU.
+For catalog installs on Linux and macOS, Reliquary picks the native OS and CPU where the Hermes backend runs. Apple Silicon uses the ARM64 host under Rosetta. The first authenticated start removes the three unused executable files from the installed checkout. An interrupted cleanup can finish at a later start. Hermes may report those tracked deletions as local edits when it replaces the checkout during an update. Reinstall from the catalog after moving a pruned checkout to a different OS or CPU. If an upgrade adds a Hermes hook, run `hermes plugins update reliquary` in a terminal to review and approve it.
 
 Use the following archives for a manual installation.
 
