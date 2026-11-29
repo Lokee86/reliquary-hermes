@@ -1,13 +1,14 @@
 """Automatic PHY publication through the signed copied-source and ordinary Hermes paths."""
 
 from contextlib import ExitStack
+from itertools import count
 import json
 import os
 from pathlib import Path
 from shutil import copy2, copytree, ignore_patterns
 import subprocess
 import sys
-from time import time
+from time import monotonic, time
 
 import pytest
 
@@ -313,14 +314,41 @@ def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile, checkou
             stream.write("plugins:\n  enabled: [reliquary]\n"
                          "memory:\n  provider: reliquary\n  memory_enabled: false\n"
                          "  user_profile_enabled: false\n")
-        stop_gateway = """
-from gateway.status import terminate_pid
-from hermes_cli.gateway_profile_lifecycle import owned_gateway_pid
-if (pid := owned_gateway_pid()) is not None:
-    terminate_pid(pid, force=False)
-"""
-        cleanup.callback(subprocess.run, [sys.executable, "-B", "-c", stop_gateway],
-                         cwd=home, env=environment, capture_output=True, timeout=30)
+        def stop_gateway():
+            shutdown = "from hermes_cli.gateway import stop_profile_gateway; stop_profile_gateway()"
+            subprocess.run([sys.executable, "-B", "-c", shutdown], cwd=home, env=environment,
+                           capture_output=True, timeout=60, check=True)
+
+        discovery = state / "discovery.json"
+
+        def stop_services():
+            reader.detach_runtime()
+            stop_gateway()
+            if legacy:
+                return
+
+            # Gateway exit can leave a scope-free completion worker lease until
+            # expiry. A final signed detach releases the disposable native host.
+            retry_at = 0.0
+
+            def stopped():
+                nonlocal retry_at
+                if not discovery.exists():
+                    return True
+                now = monotonic()
+                if now >= retry_at:
+                    retry_at = now + 5
+                    try:
+                        reader.attach_runtime(None)
+                        reader.detach_runtime()
+                    except HostUnavailable as error:
+                        if str(error) not in {"host_unavailable", "host_connection_refused", "unavailable"}:
+                            raise
+                return False
+
+            wait_for(stopped, seconds=80, diagnostic=lambda: "native runtime leases did not close")
+
+        cleanup.callback(stop_services)
         live = subprocess.run([*hermes, "chat", "-q", PROMPT, "--quiet", "--max-turns", "3"],
                               cwd=home, env=environment, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=85)
@@ -328,11 +356,10 @@ if (pid := owned_gateway_pid()) is not None:
         if not legacy:
             # The ordinary CLI must discover, start and authorize the native
             # service using the real host capability before the observer joins.
-            wait_for(lambda: (state / "discovery.json").is_file())
+            wait_for(discovery.is_file)
             reader.connect_dashboard(None)
             assert reader._process is None
             reader.attach_runtime(None)
-        cleanup.callback(reader.detach_runtime)
         [route] = list((state / "sessions-v1").glob("*.json"))
         session = json.loads(route.read_bytes())["session_id"]
         def diagnostic():
@@ -344,4 +371,26 @@ if (pid := owned_gateway_pid()) is not None:
         wait_for(lambda: reader.read_source_status(session)["state"] == "complete",
                  diagnostic=diagnostic)
         reader.attach(session)
-        _assert_mixed(_query(reader, session, "ordinary-chat-recall"), rel, phy)
+        original = _query(reader, session, "ordinary-chat-recall")
+        _assert_mixed(original, rel, phy)
+        if not legacy:
+            instance = reader._read_discovery().instance_id
+            stop_services()
+            start_hermes_worker(home, checkout, url, cleanup)
+            wait_for(discovery.is_file)
+            reader = _client(home, binary)
+            assert reader._read_discovery().instance_id != instance
+            reader.attach(session)
+            assert reader._process is None
+            reader.attach_runtime(session)
+            turns = count()
+            last = {}
+
+            def recalled():
+                nonlocal last
+                last = _query(reader, session, f"ordinary-reopened-recall-{next(turns)}")
+                return last if "context" in last else None
+
+            reopened = wait_for(recalled, diagnostic=lambda: (last, diagnostic()))
+            _assert_mixed(reopened, rel, phy)
+            assert set(reopened["memory_ids"]) == set(original["memory_ids"])
