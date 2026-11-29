@@ -1,8 +1,191 @@
 use reliquary_memory::{
-    EgoIdentityDraft, EgoPinPatch, EgoPinPriority, EgoScope, Gateway, HostCredentialBinding,
-    OwnerGrant, OwnerKind, Phylactery, Rel, TrustedHostAdmission,
+    EgoContextOptions, EgoIdentityDraft, EgoIdentityPolicy, EgoPinPatch, EgoPinPriority, EgoScope,
+    Gateway, HostCredentialBinding, OwnerGrant, OwnerKind, Phylactery, Rel, RelDependencyScope,
+    TrustedHostAdmission,
 };
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Barrier};
+
+#[test]
+fn shared_private_owner_preserves_agent_experience_and_selected_project_context() {
+    let fixture = Fixture::new();
+    let phy_path = fixture.0.join("shared.phy");
+    let phy = Phylactery::create(&phy_path).unwrap().owner_id();
+    let (project_one, project_two) = {
+        let setup = Gateway::new();
+        let projects = ["first", "second"].map(|name| {
+            setup
+                .mount_rel(
+                    &Rel::create(fixture.0.join(format!("{name}.rel"))).unwrap(),
+                    true,
+                )
+                .unwrap()
+        });
+        let token = "trusted-shared-project-fixture-000";
+        let (auth, _control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+            "project-editor",
+            token,
+            projects.map(OwnerGrant::OperateRel),
+        )])
+        .install(&setup)
+        .unwrap();
+        let operator = auth.authenticate(token).unwrap();
+        for (owner, pin) in projects.into_iter().zip([
+            "Knowledge for the first project",
+            "Knowledge for the second project",
+        ]) {
+            operator
+                .pin_anchor(EgoScope::Rel(owner), pin.into(), None)
+                .unwrap();
+        }
+        (projects[0], projects[1])
+    };
+    let mount_profile = |name: &str, project_grants: &[reliquary_memory::OwnerId]| {
+        let gateway = Gateway::new();
+        let rel = gateway
+            .mount_rel(
+                &Rel::create(fixture.0.join(format!("{name}.rel"))).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            gateway
+                .mount_shared_phylactery_path(&phy_path, true, Some(phy))
+                .unwrap(),
+            phy
+        );
+        for (file, owner) in [("first.rel", project_one), ("second.rel", project_two)] {
+            gateway
+                .mount_owner_path(&fixture.0.join(file), OwnerKind::Rel, false, Some(owner))
+                .unwrap();
+        }
+        let token = format!("shared-phy-local-fixture-credential-{name}");
+        let (auth, control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+            name,
+            &token,
+            [
+                OwnerGrant::OperateRel(rel),
+                OwnerGrant::ManageRel(rel),
+                OwnerGrant::OperatePhylactery(phy),
+            ]
+            .into_iter()
+            .chain(project_grants.iter().copied().map(OwnerGrant::ViewRel)),
+        )])
+        .install(&gateway)
+        .unwrap();
+        (rel, auth.authenticate(&token).unwrap(), control)
+    };
+    let (a, first, _a_control) = mount_profile("agent-a", &[project_one, project_two]);
+    let (b, second, _b_control) = mount_profile("agent-b", &[project_one, project_two]);
+    let (ordinary, assistant, _ordinary_control) = mount_profile("assistant", &[]);
+    let identity = assistant
+        .create_ego_identity(phy, "Local identity".into(), "Ordinary personality".into())
+        .unwrap();
+    assistant
+        .select_ego_identity(phy, 0, Some((identity.id, identity.revision)))
+        .unwrap();
+    for (agent, rel, pin) in [
+        (&first, a, "Experience from agent A"),
+        (&second, b, "Experience from agent B"),
+    ] {
+        agent
+            .workspace_management(rel)
+            .unwrap()
+            .replace_rel_dependencies(0, &[project_one, project_two])
+            .unwrap();
+        agent
+            .pin_anchor(EgoScope::Rel(rel), pin.into(), None)
+            .unwrap();
+    }
+    let barrier = Barrier::new(2);
+    std::thread::scope(|thread| {
+        for (agent, pin) in [
+            (&first, "Personal pin from A"),
+            (&second, "Personal pin from B"),
+        ] {
+            let barrier = &barrier;
+            thread.spawn(move || {
+                barrier.wait();
+                agent
+                    .pin_anchor(EgoScope::Phy(phy), pin.into(), None)
+                    .unwrap();
+            });
+        }
+    });
+    for (agent, rel, own, foreign) in [
+        (&first, a, "agent A", "agent B"),
+        (&second, b, "agent B", "agent A"),
+    ] {
+        let context = |dependencies| {
+            agent
+                .ego_context_with_options(
+                    Some(rel),
+                    phy,
+                    "",
+                    None,
+                    EgoContextOptions {
+                        budget: 1024,
+                        identity: EgoIdentityPolicy::Exclude,
+                        dependencies,
+                    },
+                    |contents| {
+                        assert!(!contents.contains(&identity.text));
+                        contents.len()
+                    },
+                )
+                .unwrap()
+        };
+        let selected = context(RelDependencyScope::Project(project_one));
+        assert_eq!(selected.identity, None);
+        assert!(selected.standing_context.contains(own));
+        assert!(!selected.standing_context.contains(foreign));
+        assert!(selected.standing_context.contains("Personal pin from A"));
+        assert!(selected.standing_context.contains("Personal pin from B"));
+        assert!(
+            selected
+                .standing_context
+                .contains("Knowledge for the first project")
+        );
+        assert!(
+            !selected
+                .standing_context
+                .contains("Knowledge for the second project")
+        );
+        assert_eq!(selected.token_count, selected.standing_context.len());
+        let changed = context(RelDependencyScope::Project(project_two));
+        assert!(changed.standing_context.contains(own));
+        assert!(
+            !changed
+                .standing_context
+                .contains("Knowledge for the first project")
+        );
+        assert!(
+            changed
+                .standing_context
+                .contains("Knowledge for the second project")
+        );
+        let unscoped = context(RelDependencyScope::PrimaryOnly);
+        assert!(unscoped.standing_context.contains(own));
+        assert!(!unscoped.standing_context.contains("project"));
+    }
+    assert!(first.ego_pins(EgoScope::Rel(b)).is_err());
+    assert!(
+        first
+            .pin_anchor(EgoScope::Rel(project_one), "Project write".into(), None)
+            .is_err()
+    );
+    assert!(
+        assistant
+            .scoped_rel_dependencies(ordinary, RelDependencyScope::Project(project_one))
+            .is_err()
+    );
+    assert_eq!(
+        assistant
+            .ego_context(Some(ordinary), phy, "", None, 1024, str::len)
+            .unwrap()
+            .identity,
+        Some(identity.text)
+    );
+}
 
 struct Fixture(PathBuf);
 
@@ -102,6 +285,31 @@ fn mounted_controls_keep_pins_addressable_and_bind_approval_to_exact_identity() 
     editor
         .select_ego_identity(phy, 0, Some((old.id, old.revision)))
         .unwrap();
+    let standard = viewer
+        .ego_context(Some(rel), phy, "", None, 40, str::len)
+        .unwrap();
+    assert_eq!(standard.identity.as_deref(), Some(old.text.as_str()));
+    assert!(standard.standing_context.is_empty());
+    let agent = viewer
+        .ego_context_with_options(
+            Some(rel),
+            phy,
+            "",
+            None,
+            EgoContextOptions {
+                budget: 40,
+                identity: EgoIdentityPolicy::Exclude,
+                dependencies: RelDependencyScope::All,
+            },
+            |text| {
+                assert!(!text.contains(&old.text));
+                text.len()
+            },
+        )
+        .unwrap();
+    assert_eq!(agent.identity, None);
+    assert_eq!(agent.token_count, agent.standing_context.len());
+    assert!(agent.standing_context.contains(&higher.text));
     let draft = EgoIdentityDraft {
         id: old.id,
         revision: old.revision,

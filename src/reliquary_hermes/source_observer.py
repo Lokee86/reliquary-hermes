@@ -1,9 +1,10 @@
 """Durable capture of Hermes post-commit source lifecycle notifications."""
 
 import logging
+from pathlib import Path
 
 from .outbox import MAX_TERMINAL_BATCH, SourceOutbox, SourceOutboxError
-from .settings import OWNER_FIELDS, _read_object, _state_dir, profile_home
+from .settings import _owner_config, _read_object, _state_dir, profile_home
 from .source_removals import reconcile_removals, removals_supported
 from .validation import ContractError, identifier, require, sequence
 
@@ -28,7 +29,9 @@ def _profile_outbox(profile, expected_home=None):
         require(profile_home(expected_home) == home, "profile_scope_mismatch")
     state = _state_dir(home)
     owners = _read_object(state / "owners.json")
-    require(OWNER_FIELDS <= set(owners) <= OWNER_FIELDS | {"session_projects"}, "invalid_owner_config")
+    _owner_config(owners, verify_files=False)
+    if owners.get("persistent_agent"):
+        require(Path(owners["agent_home"]) == home, "persistent_agent_profile_mismatch")
     return home, SourceOutbox(state, identifier(owners["profile_id"]), identifier(owners["principal_id"]))
 
 

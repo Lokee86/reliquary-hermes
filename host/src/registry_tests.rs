@@ -50,8 +50,239 @@ impl Fixture {
             projects: BTreeMap::from([("demo".into(), self.project.clone())]),
             active_phy: self.phy.clone(),
             session_projects: BTreeMap::from([("project-session".into(), "demo".into())]),
+            persistent_agent: false,
+            agent_home: None,
+            shared_phy: false,
         }
     }
+}
+
+#[test]
+fn persistent_agents_share_project_knowledge_without_sharing_archive_destinations() {
+    use reliquary_memory::{
+        EgoScope, HermesCopiedAuthor, HermesCopiedMessage, HermesCopiedRole, HermesCopiedSnapshot,
+        HermesCopyScope, InspectionItem, NativeImportPlan,
+    };
+
+    let fixture = Fixture::new();
+    let alternative = fixture._directory.path().join("alternative.rel");
+    let alternative_id = Rel::create(&alternative).unwrap().owner_id();
+    {
+        let publisher = Gateway::new();
+        publisher
+            .mount_owner_path(
+                &fixture.project,
+                OwnerKind::Rel,
+                true,
+                Some(fixture.project_id),
+            )
+            .unwrap();
+        let (auth, _control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+            "publisher",
+            TOKEN,
+            [OwnerGrant::OperateRel(fixture.project_id)],
+        )])
+        .install(&publisher)
+        .unwrap();
+        auth.authenticate(TOKEN)
+            .unwrap()
+            .pin_anchor(
+                EgoScope::Rel(fixture.project_id),
+                "Shared project evidence".into(),
+                None,
+            )
+            .unwrap();
+    }
+    let profile_a = fixture._directory.path().join("agent-a");
+    let profile_b = fixture._directory.path().join("agent-b");
+    let profile_renamed = fixture._directory.path().join("renamed-agent");
+    for home in [&profile_a, &profile_b] {
+        std::fs::create_dir_all(home.join("reliquary")).unwrap();
+        Rel::create(home.join("agent.rel")).unwrap();
+    }
+    let config = |home: &Path, name: &str| OwnerConfig {
+        profile_id: name.into(),
+        principal_id: format!("operator-{name}"),
+        main_rel: home.join("agent.rel"),
+        projects: BTreeMap::from([
+            ("demo".into(), fixture.project.clone()),
+            ("other".into(), alternative.clone()),
+        ]),
+        active_phy: fixture.phy.clone(),
+        session_projects: BTreeMap::from([("shared-session".into(), "demo".into())]),
+        persistent_agent: true,
+        agent_home: Some(home.to_owned()),
+        shared_phy: false,
+    };
+    let open = |home: &Path, name: &str| {
+        Registry::open_with_ego(config(home, name), &home.join("reliquary"), TOKEN, true).unwrap()
+    };
+    let mut a = open(&profile_a, "stable-a");
+    let mut b = open(&profile_b, "stable-b");
+    let mut ordinary = fixture.config();
+    ordinary.projects.clear();
+    ordinary.session_projects.clear();
+    ordinary.shared_phy = true;
+    let mut assistant = Registry::open_with_ego(ordinary, &fixture.state, TOKEN, true).unwrap();
+    let phy = fixture.phy_id;
+    let identity = assistant
+        .ego_actor()
+        .unwrap()
+        .create_ego_identity(phy, "Approved".into(), "Ordinary assistant identity".into())
+        .unwrap();
+    assistant
+        .ego_actor()
+        .unwrap()
+        .select_ego_identity(phy, 0, Some((identity.id, identity.revision)))
+        .unwrap();
+    assistant
+        .ego_actor()
+        .unwrap()
+        .pin_anchor(EgoScope::Phy(phy), "Common personal pin".into(), None)
+        .unwrap();
+
+    let session = "shared-session";
+    let a_binding = a.bind_session(session, None).unwrap();
+    let b_binding = b.bind_session(session, Some("demo")).unwrap();
+    assert_ne!(a_binding.rel_id, b_binding.rel_id);
+    assert_eq!(a_binding.user_id, phy.to_string());
+    assert_eq!(b_binding.user_id, a_binding.user_id);
+    assert_eq!(
+        a.knowledge_scope(session).unwrap(),
+        RelDependencyScope::Project(fixture.project_id)
+    );
+    assert_eq!(
+        b.knowledge_scope(session).unwrap(),
+        a.knowledge_scope(session).unwrap()
+    );
+    assert!(a.bind_session(session, Some("unknown")).is_err());
+
+    let (a_rel, b_rel) = (
+        a.source_owner(session, true).unwrap(),
+        b.source_owner(session, true).unwrap(),
+    );
+    std::thread::scope(|threads| {
+        for (agent, owner, text) in [(&a, a_rel, "Experience A"), (&b, b_rel, "Experience B")] {
+            threads.spawn(move || {
+                let instance = agent.instance().unwrap();
+                let source =
+                    HermesCopyScope::new(agent.profile_id().into(), session.into()).unwrap();
+                let plan = || {
+                    NativeImportPlan::from_hermes_copy(HermesCopiedSnapshot {
+                        scope: source.clone(),
+                        branch_id: None,
+                        source_revision: None,
+                        messages: vec![HermesCopiedMessage {
+                            message_uid: "turn".into(),
+                            role: HermesCopiedRole::User,
+                            timestamp_ns: 1_795_089_600_000_000_000,
+                            content: text.into(),
+                            author: Some(HermesCopiedAuthor {
+                                id: Some(agent.principal_id().into()),
+                                is_bot: Some(false),
+                            }),
+                        }],
+                    })
+                    .unwrap()
+                };
+                assert!(
+                    instance
+                        .stage_native_import(fixture.project_id, plan())
+                        .is_err()
+                );
+                let plan = plan();
+                let digest = plan.source_sha256();
+                instance.stage_native_import(owner, plan).unwrap();
+                let page = instance
+                    .inspect_owner(
+                        owner,
+                        OwnerKind::Rel,
+                        &InspectionQuery::SourceTurn {
+                            conversation: source.conversation_id(),
+                            node: "turn".into(),
+                        },
+                        None,
+                        1,
+                    )
+                    .unwrap();
+                let [InspectionItem::Turn(turn)] = page.items.as_slice() else {
+                    panic!("missing agent Archive turn")
+                };
+                assert_eq!(turn.content.as_deref(), Some(text));
+                let copied = turn.imported.as_ref().unwrap();
+                assert_eq!(copied.source_digest, digest);
+                assert_eq!(copied.conversation_id, session);
+                assert_eq!(
+                    copied.source_author.as_ref().unwrap().id.as_deref(),
+                    Some(agent.principal_id())
+                );
+            });
+        }
+    });
+    let scope = InspectionQuery::SourceTurn {
+        conversation: HermesCopyScope::new("stable-b".into(), session.into())
+            .unwrap()
+            .conversation_id(),
+        node: "turn".into(),
+    };
+    assert!(
+        a.instance()
+            .unwrap()
+            .inspect_owner(b_rel, OwnerKind::Rel, &scope, None, 1)
+            .is_err()
+    );
+
+    let context = |agent: &mut Registry| {
+        let request = json!({
+            "profile_id": agent.profile_id(), "principal_id": agent.principal_id(), "operation": "context",
+            "body": {"session_id": session, "budget": 2048, "counter": "utf8-bytes-v1", "query": "demo"},
+        });
+        crate::ego::execute(agent, &serde_json::to_vec(&request).unwrap()).unwrap()
+    };
+    for agent in [&mut a, &mut b] {
+        let package = context(agent);
+        assert_eq!(package["identity"], Value::Null);
+        let standing = package["standing_context"].as_str().unwrap();
+        assert!(standing.contains("Shared project evidence"));
+        assert!(standing.contains("Common personal pin"));
+    }
+    assistant.bind_session(session, None).unwrap();
+    assert_eq!(context(&mut assistant)["identity"], identity.text);
+    assert_eq!(a.bind_session(session, Some("other")).unwrap(), a_binding);
+    assert_eq!(
+        a.knowledge_scope(session).unwrap(),
+        RelDependencyScope::Project(alternative_id)
+    );
+    assert!(
+        !context(&mut a)["standing_context"]
+            .as_str()
+            .unwrap()
+            .contains("Shared project evidence")
+    );
+    drop(a);
+    std::fs::rename(&profile_a, &profile_renamed).unwrap();
+    let mut renamed = open(&profile_renamed, "stable-a");
+    assert_eq!(renamed.profile_id(), "stable-a");
+    assert_eq!(renamed.source_owner(session, true).unwrap(), a_rel);
+    assert_eq!(
+        renamed.knowledge_scope(session).unwrap(),
+        RelDependencyScope::Project(alternative_id)
+    );
+    assert_eq!(
+        renamed.bind_session(session, Some("demo")).unwrap(),
+        a_binding
+    );
+    assert_eq!(
+        renamed
+            .review_switch(SwitchChanges {
+                main_rel: Some(alternative),
+                active_phy: None,
+                projects: BTreeMap::new(),
+            })
+            .unwrap_err()
+            .code(),
+        "persistent_agent_primary_rel"
+    );
 }
 
 #[test]

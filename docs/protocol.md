@@ -215,10 +215,14 @@ Same-origin writes use the Origin against Hermes' admitted Host and scheme. Host
 
 ## Ego request assembly and controls
 
+The native registry derives the Ego Identity policy and dependency selection from the registered Hermes profile and its authenticated session route. The `context` request carries the query and budget. Persistent-agent replies return a null `identity` with the usual exact Pins and selected summary context. The stock compressor keeps the profile's leading personality and other instructions.
+
 The signed `/v1/ego` request follows the existing profile and principal binding. The Context Engine sends the bound session, a bounded turn query, a budget and the `utf8-bytes-v1` counter identity. The service resolves the session REL and active PHY, then returns Identity, standing context and Core's revision bindings. Opted-in profiles use the same endpoint for scoped Pin lookup and edits. Inspector requests pass through Hermes authentication first and mutations additionally require the existing dashboard write admission. The browser supplies neither profile nor principal authority.
 
 
 ## Context retrieval
+
+Persistent-agent attachment preserves the session's primary REL and PHY. A subsequent trusted project selection changes the granted dependency branch for the next reply. Both Context and Direct retrieval keep project evidence bound to its original owner and revision. The host uses the registered dependency's retained source proof for copied project rows.
 
 The signed version-one provider operation `memory_context` accepts notice, retrieve, exact, stage and complete actions. Retrieve and exact return opaque result IDs. Stage prepares only the exact results present in the outgoing request and returns the sealed delivery identity and allowable tool list. Complete reports receipt after the supported model transport returns. The host persists the delivery status before asking Core to record Freshness and unlock follow-ups. The operator, active owners, conversation and receiving turn are bound through the existing provider admission. [Local service](local-service.md#memory-context-retrieval)
 

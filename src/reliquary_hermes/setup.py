@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+from uuid import uuid4
 
 from . import setup_paths
 from .capture_policy import ENROLLMENT_FILE, capture_cutoff, history_supported
@@ -13,7 +14,7 @@ from .projects import active_projects, inventory, routing_available
 from .setup_wire import switch_review as parse_switch_review, switch_status as parse_switch_status
 from .settings import (
     _read_object, _state_dir, ensure_setup_token, profile_home,
-    profile_setup_lock, read_settings, read_token,
+    profile_setup_lock, read_profile_config, read_settings, read_token,
     save_settings,
 )
 from .validation import ContractError, MAX_WIRE_BYTES, canonical, decode, identifier, obj, require, text
@@ -114,13 +115,24 @@ def _candidate(home, candidate, prior, defaults, *, project_aware=False):
         for project in projects.keys() | previous.keys():
             if projects.get(project) != previous.get(project):
                 require(project in active, "unknown_hermes_project")
-    # The canonical profile location supplies fresh IDs. Persisted IDs remain stable.
+    profile_config = read_profile_config(home).get("reliquary")
+    policy = profile_config if type(profile_config) is dict else {}
+    persistent = prior.get("persistent_agent", policy.get("persistent_agent")) is True
+    shared_phy = prior.get("shared_phy", policy.get("shared_phy")) is True
+    # Existing registrations retain their IDs after a rename or settings change.
     home_key = os.path.normcase(str(home)).encode("utf-8")
-    profile_id = prior.get("profile_id", "hermes-" + hashlib.sha256(home_key).hexdigest()[:32])
+    profile_id = prior.get("profile_id")
+    if profile_id is None:
+        profile_id = "hermes-" + (uuid4().hex if persistent else hashlib.sha256(home_key).hexdigest()[:32])
     owners = {"profile_id": identifier(profile_id),
               "principal_id": identifier(prior.get("principal_id", profile_id + "-operator")),
               "main_rel": _local_path(candidate["main_rel"]), "active_phy": _local_path(candidate["active_phy"]),
               "projects": projects}
+    if persistent:
+        require(prior.get("agent_home", str(home)) == str(home), "persistent_agent_profile_mismatch")
+        owners.update(persistent_agent=True, agent_home=str(home))
+    if shared_phy:
+        owners["shared_phy"] = True
     if "session_projects" in prior:
         mappings = prior["session_projects"]
         require(type(mappings) is dict and all(type(project) is str and project in projects

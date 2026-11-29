@@ -228,7 +228,7 @@ fn native_mixed_route_reopens_and_reuses_phy_write_after_interruption() {
         let MountedOwner::PhyWriter(mount) = owners.get(&phy_owner).unwrap() else {
             panic!("missing PHY writer")
         };
-        let mut writer = mount.writer.lock().unwrap();
+        let mut writer = mount.write().unwrap();
         let mut proofs = instance
             .with_writable_reliquary(owner, |rel| {
                 prepare_routed_user_proofs(rel, &writer, &prepared, "alice")

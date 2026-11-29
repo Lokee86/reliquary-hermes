@@ -94,6 +94,7 @@ enum PersistedTopology {
 pub(super) enum StartupWrite {
     Create,
     Upgrade,
+    Remount,
     Current,
 }
 
@@ -125,12 +126,37 @@ pub(super) fn prepare_startup(
     gateway: &Gateway,
     writable_phy: bool,
 ) -> Result<(Topology, StartupWrite), RegistryError> {
+    let agent_home = config
+        .agent_home
+        .as_ref()
+        .map(|home| {
+            let home = home.canonicalize().map_err(|_| TOPOLOGY_CHANGED)?;
+            if path.parent().and_then(Path::parent) != Some(home.as_path()) {
+                return Err(TOPOLOGY_CHANGED);
+            }
+            Ok(home)
+        })
+        .transpose()?;
     let legacy = match load(path)? {
-        Some(PersistedTopology::Current(topology)) => {
+        Some(PersistedTopology::Current(mut topology)) => {
             if topology.profile_id != config.profile_id
                 || topology.principal_id != config.principal_id
+                || (topology.persistent_agent() && agent_home.is_none())
             {
                 return Err(TOPOLOGY_CHANGED);
+            }
+            if topology.agent_home != agent_home {
+                if let (Some(previous), Some(current)) = (&topology.agent_home, &agent_home) {
+                    for owner in topology.owners.values_mut() {
+                        if let Ok(relative) = owner.path.strip_prefix(previous) {
+                            owner.path = current.join(relative);
+                        }
+                    }
+                }
+                topology.agent_home = agent_home;
+                topology.advance_generation()?;
+                topology.validate()?;
+                return Ok((topology, StartupWrite::Remount));
             }
             return Ok((topology, StartupWrite::Current));
         }
@@ -139,6 +165,8 @@ pub(super) fn prepare_startup(
     };
 
     // The Gateway is private to startup until all bindings and grants are ready.
+    let main_path = owner_file(&config.main_rel)?;
+    let shared_phy = config.shared_phy || agent_home.is_some();
     let mut seen = BTreeMap::new();
     let changes = SwitchChanges {
         main_rel: Some((&config.main_rel, legacy.as_ref().map(|v1| v1.main_rel))),
@@ -164,19 +192,26 @@ pub(super) fn prepare_startup(
                 "invalid_owner"
             }));
         }
-        let owner_id = gateway
-            .mount_owner_path(
+        let mounted = match kind {
+            OwnerKind::Phylactery if shared_phy => {
+                gateway.mount_shared_phylactery_path(&path, writable_phy, expected)
+            }
+            _ => gateway.mount_owner_path(
                 &path,
                 kind,
-                kind == OwnerKind::Rel || writable_phy,
+                match kind {
+                    OwnerKind::Rel => agent_home.is_none() || path == main_path,
+                    OwnerKind::Phylactery => writable_phy,
+                },
                 expected,
-            )
-            .map_err(|error| match error.kind() {
-                ProductErrorKind::Admission => TOPOLOGY_CHANGED,
-                ProductErrorKind::Conflict => RegistryError::Invalid("duplicate_owner"),
-                ProductErrorKind::Verification => RegistryError::Invalid("invalid_owner"),
-                _ => owner_error(error),
-            })?;
+            ),
+        };
+        let owner_id = mounted.map_err(|error| match error.kind() {
+            ProductErrorKind::Admission => TOPOLOGY_CHANGED,
+            ProductErrorKind::Conflict => RegistryError::Invalid("duplicate_owner"),
+            ProductErrorKind::Verification => RegistryError::Invalid("invalid_owner"),
+            _ => owner_error(error),
+        })?;
         Ok(ReviewedOwner { path, owner_id })
     })?;
     let main = changes
@@ -213,6 +248,7 @@ pub(super) fn prepare_startup(
         projects: bootstrap.projects,
         owners: BTreeMap::new(),
         legacy,
+        agent_home,
     };
     topology.record_assignments(&changes)?;
     topology.check_size()?;
@@ -226,7 +262,7 @@ pub(super) fn publish_startup(
 ) -> Result<(), RegistryError> {
     match write {
         StartupWrite::Create => store::publish(path, topology),
-        StartupWrite::Upgrade => store::replace(path, topology),
+        StartupWrite::Upgrade | StartupWrite::Remount => store::replace(path, topology),
         StartupWrite::Current => store::sync_parent(path),
     }
 }
@@ -269,6 +305,11 @@ impl OwnerConfig {
     pub(super) fn validate(&self) -> Result<(), RegistryError> {
         if !valid_id(&self.profile_id)
             || !valid_id(&self.principal_id)
+            || self.persistent_agent != self.agent_home.is_some()
+            || self
+                .agent_home
+                .as_ref()
+                .is_some_and(|home| !home.is_absolute())
             || self.projects.len() > MAX_PROJECTS
             || self.session_projects.len() > 4096
             || !self.projects.keys().all(|project| valid_id(project))
@@ -342,6 +383,14 @@ impl LegacyTopology {
 }
 
 impl Topology {
+    pub(super) fn persistent_agent(&self) -> bool {
+        self.agent_home.is_some()
+    }
+
+    pub(super) fn writable_rel(&self, owner: OwnerId) -> bool {
+        !self.persistent_agent() || self.main_rel == owner
+    }
+
     pub(super) fn status(&self) -> SwitchStatus {
         let reviewed = |id| ReviewedOwner {
             owner_id: id,
@@ -404,16 +453,29 @@ impl Topology {
         &self,
         changes: &SwitchChanges<ReviewedOwner>,
     ) -> Result<Self, RegistryError> {
+        if self.persistent_agent()
+            && changes
+                .main_rel
+                .as_ref()
+                .is_some_and(|main| main.owner_id != self.main_rel)
+        {
+            return Err(RegistryError::Conflict("persistent_agent_primary_rel"));
+        }
         let mut next = self.clone();
         next.record_assignments(changes)?;
         if next != *self {
-            next.generation = self
-                .generation
-                .checked_add(1)
-                .ok_or(RegistryError::Conflict("owner_switch_generation_exhausted"))?;
+            next.advance_generation()?;
         }
         next.check_size()?;
         Ok(next)
+    }
+
+    fn advance_generation(&mut self) -> Result<(), RegistryError> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(RegistryError::Conflict("owner_switch_generation_exhausted"))?;
+        Ok(())
     }
 
     fn record_assignments(
@@ -509,6 +571,10 @@ impl Topology {
         if self.version != 2
             || self.profile_id != self.legacy.profile_id
             || self.principal_id != self.legacy.principal_id
+            || self
+                .agent_home
+                .as_ref()
+                .is_some_and(|home| !home.is_absolute())
             || !valid_projects(self.main_rel, &self.projects)
             || !self.valid_role_history(self.main_rel, self.active_phy, &self.projects)
             || !self.valid_role_history(

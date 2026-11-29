@@ -24,6 +24,21 @@ pub struct EgoContext {
     pub bindings: Vec<EgoContextBinding>,
 }
 
+/// Whether the destination host uses the active PHY Identity in its request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EgoIdentityPolicy {
+    #[default]
+    Include,
+    Exclude,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EgoContextOptions {
+    pub budget: usize,
+    pub identity: EgoIdentityPolicy,
+    pub dependencies: RelDependencyScope,
+}
+
 struct ScoredPoint {
     key: PointKey,
     title: String,
@@ -61,16 +76,42 @@ impl Instance {
         budget: usize,
         count: impl Fn(&str) -> usize,
     ) -> Result<EgoContext, GatewayError> {
-        let ranks = self.ego_rel_ranks(rel)?;
+        self.ego_context_with_options(
+            rel,
+            phy,
+            query,
+            vector,
+            EgoContextOptions {
+                budget,
+                identity: EgoIdentityPolicy::Include,
+                dependencies: RelDependencyScope::All,
+            },
+            count,
+        )
+    }
+
+    pub fn ego_context_with_options(
+        &self,
+        rel: Option<OwnerId>,
+        phy: OwnerId,
+        query: &str,
+        vector: Option<&EgoQueryVector>,
+        options: EgoContextOptions,
+        count: impl Fn(&str) -> usize,
+    ) -> Result<EgoContext, GatewayError> {
+        let ranks = self.ego_rel_ranks(rel, options.dependencies)?;
         let phy_mount = self.ego_phy_mount(phy)?;
         let query = EgoQuery::new(query, vector);
+        let include_identity = options.identity == EgoIdentityPolicy::Include;
         let PhyCapture {
             head,
             identity,
             pins,
             profile,
             points,
-        } = self.with_ego_phy(phy, |read| read.context_capture(&ranks, &query))?;
+        } = self.with_ego_phy(phy, |read| {
+            read.context_capture(&ranks, &query, include_identity)
+        })?;
         let mut points_by_rel = BTreeMap::<OwnerId, Vec<ScoredPoint>>::new();
         for point in points {
             points_by_rel
@@ -162,11 +203,11 @@ impl Instance {
                 })
                 .collect(),
         };
-        let result = pack(input, budget, count);
+        let result = pack(input, options.budget, count);
 
-        if self.ego_rel_ranks(rel)? != ranks
+        if self.ego_rel_ranks(rel, options.dependencies)? != ranks
             || !same_phy_mount(&phy_mount, &self.ego_phy_mount(phy)?)
-            || self.with_ego_phy(phy, |read| read.context_head(&ranks))? != head
+            || self.with_ego_phy(phy, |read| read.context_head(&ranks, include_identity))? != head
         {
             return Err(GatewayError::StaleRelContext);
         }
@@ -212,11 +253,12 @@ impl Instance {
     fn ego_rel_ranks(
         &self,
         rel: Option<OwnerId>,
+        scope: RelDependencyScope,
     ) -> Result<BTreeMap<OwnerId, OwnerRank>, GatewayError> {
         let Some(rel) = rel else {
             return Ok(BTreeMap::new());
         };
-        self.with_rel_dependency_order(rel, |authorized| {
+        self.with_scoped_rel_dependency_order(rel, scope, |authorized| {
             let authorized: BTreeSet<_> = authorized.into_iter().collect();
             let mut ranks = BTreeMap::new();
             let mut scan = VecDeque::from([(rel, 0_u16)]);
@@ -233,6 +275,7 @@ impl Instance {
                 let ids = self.with_reliquary(owner, RelSession::rel_dependency_ids)??;
                 scan.extend(
                     ids.into_iter()
+                        .filter(|&id| owner != rel || scope.includes_root_edge(OwnerId(id)))
                         .map(|id| (OwnerId(id), depth.saturating_add(1))),
                 );
             }
@@ -269,20 +312,27 @@ fn context_binding(
 macro_rules! read_phy {
     ($value:expr, |$owner:ident| $body:expr) => {
         match $value {
-            EgoPhyRead::Session($owner) => $body,
-            EgoPhyRead::Writer($owner) => $body,
+            PhyRead::Session($owner) => $body,
+            PhyRead::Writer($owner) => $body,
         }
     };
 }
 
-impl EgoPhyRead<'_> {
-    fn context_head(&self, ranks: &BTreeMap<OwnerId, OwnerRank>) -> PhyHead {
+impl PhyRead<'_> {
+    fn context_head(
+        &self,
+        ranks: &BTreeMap<OwnerId, OwnerRank>,
+        include_identity: bool,
+    ) -> PhyHead {
         read_phy!(self, |owner| PhyHead {
             memory_version: owner.memory_version(),
-            identity: owner
-                .ego_active_identity()
+            identity: include_identity
+                .then(|| owner.ego_active_identity())
+                .flatten()
                 .map(|record| (record.id, record.revision)),
-            selection: owner.ego_identity_selection(),
+            selection: include_identity
+                .then(|| owner.ego_identity_selection())
+                .flatten(),
             pins: owner
                 .ego_anchors()
                 .map(|pin| (pin.id, pin.revision))
@@ -313,10 +363,13 @@ impl EgoPhyRead<'_> {
         &self,
         ranks: &BTreeMap<OwnerId, OwnerRank>,
         query: &EgoQuery<'_>,
+        include_identity: bool,
     ) -> PhyCapture {
-        let head = self.context_head(ranks);
+        let head = self.context_head(ranks, include_identity);
         read_phy!(self, |owner| {
-            let identity = owner.ego_active_identity().cloned();
+            let identity = include_identity
+                .then(|| owner.ego_active_identity().cloned())
+                .flatten();
             let pins = owner.ego_anchors().cloned().collect();
             let profile = owner
                 .ego_phy_summary()

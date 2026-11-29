@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    EarlierMemoryContextPackage, MemoryAssociationAction, MemoryAssociationRequest,
-    MemoryContextClock, MemoryContextDeliveryOutcome as Delivery, MemoryContextFollowUp,
-    MemoryDeliveryStatus, OwnerKind, Phylactery,
+    CorrectMemoryRequest, EarlierMemoryContextPackage, MemoryAssociationAction,
+    MemoryAssociationRequest, MemoryBodyId, MemoryContextClock,
+    MemoryContextDeliveryOutcome as Delivery, MemoryContextFollowUp, MemoryDeliveryStatus,
+    OwnerKind, Phylactery, RelDependencyScope,
 };
 use reliquary_freshness_store::{FreshnessMemoryId, FreshnessStore};
 use reliquary_owner_session::{
@@ -56,7 +57,7 @@ impl GeneralEndpoint for Script {
         let reference = |kind: &str, text: &str| {
             evidence()
                 .find(|item| item["kind"] == kind && item["data"].to_string().contains(text))
-                .unwrap()["reference"]
+                .unwrap_or_else(|| panic!("missing {kind} evidence for {text}: {input}"))["reference"]
                 .clone()
         };
         let primary = || reference("memory", &self.rel);
@@ -145,15 +146,216 @@ impl GeneralEndpoint for Script {
             }
             ("earlier", 0) => {
                 assert!(evidence().any(|item| item["data"]["title"] == "Quasar flag"));
+                assert!(!evidence().any(|item| item["data"]["title"] == "Side note"));
+                assert_eq!(history[0]["details"]["unavailable_earlier_evidence"], 1);
                 heads(json!([]))
             }
             ("earlier", 1) => {
-                json!({"claims": [], "gaps": ["No further source for the new question."], "follow_up": []})
+                json!({"claims": [], "gaps": ["One source from the earlier package is unavailable."], "follow_up": []})
             }
+            ("selected project", 0) => action(
+                "search_memories",
+                json!("approved beacon"),
+                Value::Null,
+                Value::Null,
+            ),
+            ("selected project", 1) => {
+                assert!(!evidence().any(|item| item["data"].to_string().contains("Other project")));
+                heads(json!([primary()]))
+            }
+            ("selected project", 2) => json!({
+                "claims": [{ "text": "Consult the approved beacon.", "references": [primary()] }],
+                "gaps": [], "follow_up": [primary()],
+            }),
             _ => panic!("unexpected Context round {question} {round}: {input}"),
         };
         Ok(value)
     }
+}
+
+#[test]
+fn context_project_evidence_remains_exact_read_only_and_bound_to_selection() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".test-tmp")
+        .join(format!("context-project-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let gateway = Gateway::new();
+    let phy = gateway
+        .mount_phylactery(&Phylactery::create(dir.join("private.phy")).unwrap(), false)
+        .unwrap();
+    let primary = gateway
+        .mount_rel(&Rel::create(dir.join("agent.rel")).unwrap(), true)
+        .unwrap();
+    let project_files = ["selected", "other"].map(|name| dir.join(format!("{name}.rel")));
+    let [selected, other] = project_files.each_ref().map(|path| {
+        let rel = Rel::create(path).unwrap();
+        {
+            let setup = Gateway::new();
+            let id = setup.mount_rel(&rel, true).unwrap();
+            let (auth, _control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+                "project-editor",
+                TOKEN,
+                [OwnerGrant::ManageRel(id)],
+            )])
+            .install(&setup)
+            .unwrap();
+            let title = if path.ends_with("selected.rel") {
+                "Selected project"
+            } else {
+                "Other project"
+            };
+            auth.authenticate(TOKEN)
+                .unwrap()
+                .workspace_management(id)
+                .unwrap()
+                .create_memory(
+                    title.into(),
+                    "Use the approved beacon.".into(),
+                    "fact".into(),
+                    "note".into(),
+                    EARLY,
+                )
+                .unwrap();
+        }
+        gateway.mount_rel(&rel, false).unwrap()
+    });
+    if let Some(destination) = std::env::var_os("RELIQUARY_TEST_PROJECT_CONTEXT_FIXTURE_DIR") {
+        let destination = std::path::PathBuf::from(destination);
+        fs::create_dir(&destination).unwrap();
+        fs::copy(&project_files[0], destination.join("shared.rel")).unwrap();
+    }
+    let (admission, _control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+        "agent",
+        TOKEN,
+        [
+            OwnerGrant::ManageRel(primary),
+            OwnerGrant::OperateRel(primary),
+            OwnerGrant::ViewRel(selected),
+            OwnerGrant::ViewRel(other),
+            OwnerGrant::ViewPhylactery(phy),
+        ],
+    )])
+    .install(&gateway)
+    .unwrap();
+    let instance = admission.authenticate(TOKEN).unwrap();
+    let management = instance.workspace_management(primary).unwrap();
+    management
+        .replace_rel_dependencies(0, &[selected, other])
+        .unwrap();
+    let current = fs::read(&project_files[0]).unwrap();
+    let runtime = ConfiguredRuntime::hosted(
+        Arc::new(Script {
+            rel: selected.to_string(),
+            rounds: Mutex::new(BTreeMap::new()),
+        }),
+        Arc::new(TestEmbedding),
+        HostedInferenceIdentity::new(
+            "test",
+            "context-fixture",
+            "test",
+            "embedding-test",
+            2,
+            HostedEmbeddingInputSemantics::Shared,
+            EmbeddingNormalization::L2,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut direct = instance
+        .begin_scoped_chat_retrieval_with_dependencies(
+            primary,
+            ActivePhyRecall::new(phy),
+            "direct",
+            RelDependencyScope::Project(selected),
+        )
+        .unwrap();
+    let result = direct
+        .query_memory_limited("approved beacon", &runtime, 2)
+        .unwrap();
+    let preview = result.preview.unwrap();
+    assert_eq!(preview.memories.len(), 1);
+    let direct_memory = preview.memories[0].reference();
+    assert_eq!(direct_memory.owner_id, selected.to_string());
+    direct
+        .validate_scoped_memory_result(&result.result_id, std::slice::from_ref(&direct_memory), &[])
+        .unwrap();
+    direct
+        .accept_scoped_memory_result(&result.result_id, std::slice::from_ref(&direct_memory), &[])
+        .unwrap();
+    let confirmed = Arc::new(Mutex::new(None));
+    let router = admission.connect_memory_context_host({
+        let confirmed = confirmed.clone();
+        move |_| {
+            Ok(confirmed
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(MemoryDeliveryStatus::Unknown))
+        }
+    });
+    let mut turn = instance
+        .begin_memory_context_turn_with_dependencies(
+            primary,
+            None,
+            "conversation",
+            "first",
+            RelDependencyScope::Project(selected),
+        )
+        .unwrap();
+    let id = turn
+        .retrieve(
+            "selected project",
+            &[],
+            MemoryContextClock {
+                request_time_ns: NOW,
+                calendar_zone: "UTC",
+            },
+            &runtime,
+            &router,
+            || true,
+        )
+        .unwrap();
+    let result = turn.projection(&id).unwrap();
+    let body: Value = serde_json::from_str(&result.content).unwrap();
+    let reference = body["evidence"][0]["reference"].as_str().unwrap();
+    assert_eq!(
+        body["evidence"][0]["memory"]["owner_id"],
+        selected.to_string()
+    );
+    let delivery = turn.prepare_delivery(&[result], &router).unwrap().operation;
+    *confirmed.lock().unwrap() = Some(MemoryDeliveryStatus::Confirmed(delivery.clone()));
+    assert_eq!(
+        turn.resolve_delivery(&delivery.stable_id, &router).unwrap(),
+        Delivery::Confirmed {
+            recorded_memory_use: false
+        }
+    );
+    let exact = turn
+        .exact(MemoryContextFollowUp::Memory, reference)
+        .unwrap();
+    let exact: Value = serde_json::from_str(&turn.projection(&exact).unwrap().content).unwrap();
+    assert_eq!(exact["data"]["title"], "Selected project");
+    assert_eq!(exact["data"]["content"], "Use the approved beacon.");
+    assert_eq!(fs::read(&project_files[0]).unwrap(), current);
+
+    management.replace_rel_dependencies(1, &[other]).unwrap();
+    assert!(turn.projection(&id).is_err());
+    assert!(direct.query_memory("approved beacon", &runtime).is_err());
+    assert!(
+        turn.exact(MemoryContextFollowUp::Memory, reference)
+            .is_err()
+    );
+    assert!(
+        instance
+            .begin_memory_context_turn_with_dependencies(
+                primary,
+                None,
+                "conversation",
+                "next",
+                RelDependencyScope::Project(selected),
+            )
+            .is_err()
+    );
 }
 
 fn mount(rel: &Rel, phy: &Phylactery) -> (Gateway, crate::HostAdmissionAdapter, Instance) {
@@ -416,6 +618,29 @@ fn context_package_gates_followups_and_recovers_one_rel_award() {
         }
     );
 
+    {
+        let work = instance.workspace_management(owner).unwrap();
+        let side_note = work.memory(link).unwrap();
+        let body = MemoryBodyId(std::array::from_fn(|i| {
+            u8::from_str_radix(&side_note.body_id[2 * i..2 * i + 2], 16).unwrap()
+        }));
+        work.correct_memory_at_cut(
+            instance
+                .semantic_graph_inspection_cut(owner, OwnerKind::Rel)
+                .unwrap(),
+            CorrectMemoryRequest {
+                request_id: "replace-context-side-note".into(),
+                memory_id: link,
+                expected_revision: side_note.revision,
+                expected_body_id: body,
+                title: "Replacement note".into(),
+                content: "This supersedes the earlier note.".into(),
+                created_at_ns: NOW,
+            },
+        )
+        .unwrap();
+    }
+
     let mut next = instance
         .begin_memory_context_turn(Some(owner), Some(active.clone()), "conversation", "next")
         .unwrap();
@@ -432,10 +657,13 @@ fn context_package_gates_followups_and_recovers_one_rel_award() {
     let later = next
         .retrieve("earlier", &[earlier], clock(), &runtime, &router, || true)
         .unwrap();
-    let rejected = next
-        .prepare_delivery(&[next.projection(&later).unwrap()], &router)
-        .unwrap()
-        .operation;
+    let later = next.projection(&later).unwrap();
+    let package: Value = serde_json::from_str(&later.content).unwrap();
+    assert_eq!(
+        package["gaps"],
+        json!(["One source from the earlier package is unavailable."])
+    );
+    let rejected = next.prepare_delivery(&[later], &router).unwrap().operation;
     status
         .lock()
         .unwrap()

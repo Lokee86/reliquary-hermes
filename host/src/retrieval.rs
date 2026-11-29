@@ -9,7 +9,7 @@ use crate::{
 use reliquary_hermes_host::{ReturnOutcome, SelectedReturn};
 use reliquary_memory::{
     ActivePhyRecall, ConfiguredRuntime, Instance, MemoryId, ObservationSource, OwnerId,
-    RetrievalMode, RetrievalPreview, RetrievalRankedHit, RetrievalSession,
+    RelDependencyScope, RetrievalMode, RetrievalPreview, RetrievalRankedHit, RetrievalSession,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,6 +33,8 @@ type TurnKey = (String, String, String, String);
 
 struct TurnState {
     session: RetrievalSession,
+    scope: RelDependencyScope,
+    last_memories: Vec<reliquary_memory::RetrievalMemoryReference>,
     last_search_id: Option<String>,
     last_cut: Option<String>,
     last_ids: Vec<String>,
@@ -122,6 +124,7 @@ impl RetrievalService {
         instance: &Instance,
         owner: OwnerId,
         phy: ActivePhyRecall,
+        scope: RelDependencyScope,
     ) -> Result<HttpResponse, HttpError> {
         if request.operation != Operation::MemoryQuery {
             return Err(INVALID);
@@ -129,7 +132,7 @@ impl RetrievalService {
         let runtime = self.runtime.clone().ok_or(UNAVAILABLE)?;
         let key = turn_key(request);
         self.prune(instance);
-        let state = self.turn_mut(&key, instance, owner, &phy)?;
+        let state = self.turn_mut(&key, instance, owner, &phy, scope)?;
         let fingerprint = fingerprint(raw);
         if state.completed.contains(&fingerprint) {
             state.touched = Instant::now();
@@ -187,6 +190,7 @@ impl RetrievalService {
         registry_mutex: &Mutex<Registry>,
         owner: OwnerId,
         phy: ActivePhyRecall,
+        scope: RelDependencyScope,
         sources_mutex: &Mutex<SourceService>,
         runtimes_mutex: &Mutex<RuntimeRegistry>,
         deadline: Instant,
@@ -217,7 +221,7 @@ impl RetrievalService {
             )?;
             return Ok(request.response("ok", result));
         }
-        let state = self.turn_mut(&key, instance, owner, &phy)?;
+        let state = self.turn_mut(&key, instance, owner, &phy, scope)?;
         state.touched = Instant::now();
         let fingerprint = fingerprint(raw);
         if state.completed.contains(&fingerprint) {
@@ -246,14 +250,8 @@ impl RetrievalService {
                         // A new owner cut landed after prefetch. Cancel that
                         // proposal and evaluate against the current cut.
                         let _ = instance.cancel_retrieval(&state.session);
-                        state.session = instance
-                            .begin_scoped_retrieval(
-                                Some(owner),
-                                phy,
-                                &root_turn_id(&key),
-                                RetrievalMode::Deliver,
-                            )
-                            .map_err(product_error)?;
+                        state.session =
+                            begin_turn(instance, owner, phy, &root_turn_id(&key), scope)?;
                         let outcome = instance
                             .memory_query_limited(
                                 &state.session,
@@ -294,6 +292,7 @@ impl RetrievalService {
                     &mut state.last_search_id,
                     &mut state.last_cut,
                     &mut state.last_ids,
+                    &mut state.last_memories,
                     &mut state.last_delivery_id,
                     &mut state.completed,
                     fingerprint,
@@ -325,6 +324,7 @@ impl RetrievalService {
                     &mut state.last_search_id,
                     &mut state.last_cut,
                     &mut state.last_ids,
+                    &mut state.last_memories,
                     &mut state.last_delivery_id,
                     &mut state.completed,
                     fingerprint,
@@ -341,13 +341,22 @@ impl RetrievalService {
                 }
                 let seeds = string_array(&request.arguments["seed_ids"])?;
                 validate_selected_ids(&request.arguments["seed_ids"], &state.last_ids)?;
-                let anchors = seeds
-                    .into_iter()
-                    .map(parse_memory_id)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let outcome = instance
-                    .traverse_graph(&state.session, &anchors, &runtime)
-                    .map_err(product_error)?;
+                let outcome = if scope == RelDependencyScope::All {
+                    let anchors = seeds
+                        .into_iter()
+                        .map(parse_memory_id)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    instance.traverse_graph(&state.session, &anchors, &runtime)
+                } else {
+                    let anchors = state
+                        .last_memories
+                        .iter()
+                        .filter(|memory| seeds.contains(&memory.memory_id))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    instance.traverse_scoped_graph(&state.session, &anchors, &runtime)
+                }
+                .map_err(product_error)?;
                 let Some(prepared) = outcome.prepared else {
                     return Err(HttpError::new(503, "no_recall_results", false));
                 };
@@ -364,6 +373,7 @@ impl RetrievalService {
                     &mut state.last_search_id,
                     &mut state.last_cut,
                     &mut state.last_ids,
+                    &mut state.last_memories,
                     &mut state.last_delivery_id,
                     &mut state.completed,
                     fingerprint,
@@ -387,6 +397,7 @@ impl RetrievalService {
         last_search_id: &mut Option<String>,
         last_cut: &mut Option<String>,
         last_ids: &mut Vec<String>,
+        last_memories: &mut Vec<reliquary_memory::RetrievalMemoryReference>,
         last_delivery_id: &mut Option<String>,
         completed: &mut BTreeSet<String>,
         request_fingerprint: String,
@@ -440,6 +451,7 @@ impl RetrievalService {
             &mut runtimes,
             owner,
             registry.active_phy(),
+            &session.dependency_owners().collect(),
             selection,
         ) {
             Ok(disclosure) => disclosure,
@@ -506,6 +518,11 @@ impl RetrievalService {
                 *last_search_id = Some(search_id);
                 *last_cut = Some(cut);
                 *last_ids = ids;
+                *last_memories = selection
+                    .memories
+                    .iter()
+                    .map(|memory| memory.reference())
+                    .collect();
                 *last_delivery_id = Some(delivery_id.to_owned());
                 completed.insert(request_fingerprint);
                 Ok(response)
@@ -522,17 +539,18 @@ impl RetrievalService {
         instance: &Instance,
         owner: OwnerId,
         phy: &ActivePhyRecall,
+        scope: RelDependencyScope,
     ) -> Result<&'a mut TurnState, HttpError> {
+        if self
+            .turns
+            .get(key)
+            .is_some_and(|state| state.scope != scope)
+        {
+            self.invalidate_session(&key.2, instance);
+        }
         if !self.turns.contains_key(key) {
             self.runtime.as_ref().ok_or(UNAVAILABLE)?;
-            let session = instance
-                .begin_scoped_retrieval(
-                    Some(owner),
-                    phy.clone(),
-                    &root_turn_id(key),
-                    RetrievalMode::Deliver,
-                )
-                .map_err(product_error)?;
+            let session = begin_turn(instance, owner, phy.clone(), &root_turn_id(key), scope)?;
             if self.turns.len() >= MAX_TURNS {
                 if let Some(oldest) = self
                     .turns
@@ -551,6 +569,8 @@ impl RetrievalService {
                 key.clone(),
                 TurnState {
                     session,
+                    scope,
+                    last_memories: Vec::new(),
                     last_search_id: None,
                     last_cut: None,
                     last_ids: Vec::new(),
@@ -578,6 +598,28 @@ impl RetrievalService {
             keep
         });
     }
+}
+
+fn begin_turn(
+    instance: &Instance,
+    owner: OwnerId,
+    phy: ActivePhyRecall,
+    turn: &str,
+    scope: RelDependencyScope,
+) -> Result<RetrievalSession, HttpError> {
+    match scope {
+        RelDependencyScope::All => {
+            instance.begin_scoped_retrieval(Some(owner), phy, turn, RetrievalMode::Deliver)
+        }
+        _ => instance.begin_scoped_retrieval_with_dependencies(
+            owner,
+            phy,
+            turn,
+            RetrievalMode::Deliver,
+            scope,
+        ),
+    }
+    .map_err(product_error)
 }
 
 pub(crate) fn no_dashboard_recall() -> Value {

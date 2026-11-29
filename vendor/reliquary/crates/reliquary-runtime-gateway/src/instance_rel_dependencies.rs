@@ -1,6 +1,25 @@
 use super::*;
 use reliquary_owner_session::{RelDependencyDeclaration, canonical_rel_dependency_ids};
 
+/// The trusted host's selection of immediate dependencies for this turn.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RelDependencyScope {
+    #[default]
+    All,
+    PrimaryOnly,
+    Project(OwnerId),
+}
+
+impl RelDependencyScope {
+    pub(super) fn includes_root_edge(self, owner: OwnerId) -> bool {
+        match self {
+            Self::All => true,
+            Self::PrimaryOnly => false,
+            Self::Project(project) => project == owner,
+        }
+    }
+}
+
 impl Instance {
     pub fn rel_dependencies(
         &self,
@@ -53,13 +72,33 @@ impl Instance {
         self.with_rel_dependency_order(owner, Ok)
     }
 
+    pub fn resolve_scoped_rel_dependencies(
+        &self,
+        owner: OwnerId,
+        scope: RelDependencyScope,
+    ) -> Result<Vec<OwnerId>, GatewayError> {
+        self.with_scoped_rel_dependency_order(owner, scope, Ok)
+    }
+
     /// Read the authorized graph and use its order before allowing a topology change.
     pub(super) fn with_rel_dependency_order<T>(
         &self,
         owner: OwnerId,
         read: impl FnOnce(Vec<OwnerId>) -> Result<T, GatewayError>,
     ) -> Result<T, GatewayError> {
+        self.with_scoped_rel_dependency_order(owner, RelDependencyScope::All, read)
+    }
+
+    pub(super) fn with_scoped_rel_dependency_order<T>(
+        &self,
+        owner: OwnerId,
+        scope: RelDependencyScope,
+        read: impl FnOnce(Vec<OwnerId>) -> Result<T, GatewayError>,
+    ) -> Result<T, GatewayError> {
         self.authorize_rel_access(owner)?;
+        if let RelDependencyScope::Project(project) = scope {
+            self.authorize_rel_access(project)?;
+        }
         let _topology = self
             .rel_topology
             .read()
@@ -68,10 +107,18 @@ impl Instance {
             if !self.rel_grants.contains(&id) {
                 return Ok(None);
             }
-            self.with_reliquary(id, RelSession::rel_dependency_ids)
-                .map_err(dependency_mount_error)?
-                .map(Some)
-                .map_err(Into::into)
+            let mut children = self
+                .with_reliquary(id, RelSession::rel_dependency_ids)
+                .map_err(dependency_mount_error)??;
+            if id == owner {
+                if let RelDependencyScope::Project(project) = scope
+                    && !children.contains(&project.0)
+                {
+                    return Err(GatewayError::RelDependencyUnresolved);
+                }
+                children.retain(|&child| scope.includes_root_edge(OwnerId(child)));
+            }
+            Ok(Some(children))
         })?;
         let value = read(order)?;
         self.ensure_credential_active()?;

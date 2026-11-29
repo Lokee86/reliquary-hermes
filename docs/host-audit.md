@@ -16,7 +16,7 @@ The completion worker uses stock `ctx.llm` only for ordinary/structured completi
 
 Embedding support does not imply any of these separate host features:
 
-- Trusted history/native original-creation proof and privacy-filtered export still gate automatic capture and explicit history import. Do not read the transcript database directly to bypass a missing capability.
+- Automatic capture requires trusted native creation proof and the filtered completed-turn callback. Explicit history import uses the separate privacy-filtered history-export capability. The provider consumes the supported Hermes handoffs.
 - Trusted session project attribution still gates dedicated routing; without it, new sessions use General and existing accepted bindings remain intact.
 - A committed transcript-removal journal remains a separate authority for durable delete/rewind recovery; historical removal-pin evidence does not establish that stock v0.23.4 supplies it.
 - Desktop native mutation admission and bounded byte-transport SDK support remain separate from completion and embedding availability; Web fallback, List and inspector retain their documented capability gates.
@@ -84,6 +84,8 @@ The callback is a live handoff. The stable provider interface supplies no author
 
 The [completed-turn attribution patch](../patches/hermes-168a923-copied-turn-attribution.patch) applies to clean Hermes `168a923023a7018be3dbf66530531dd20b1834b9`. It includes the HU08 history export contract for that revision and records native creation provenance when the local Gateway creates a chat or commits a reset. It adds `COPIED_TURN_ATTRIBUTION_VERSION = 1` and the optional `source_turn` callback keyword. It forwards the persisted UID only when Hermes can identify the exact row created for that turn in the existing filtered handoff. The owner flag requires an authenticated canonical local direct viewer admission from the profile owner. Explicit sender labels, bot turns, messaging participants and automation provide no profile-owner authority. The adapter preserves any available author label for that row as provenance.
 
+The [live-admission patch](../patches/hermes-v023-live-memory-attribution.patch) supports Hermes v0.23.4 at `8fc0374447313e276f6b9a2764bfc750190c966a` and v0.23.5 at `a428f5344f777ccafe389c79d5b09384abef1437`. It exposes `COPIED_TURN_ATTRIBUTION_VERSION = 2`. Hermes reads its existing creation or reset receipt for the canonical local conversation and ties the completed user row to its admitted message ID. The callback conveys the session and start time, the exact saved user message UID, and the verified owner flag. When the dispatcher supplies a sender label, Hermes checks it against the authenticated local owner before setting the flag. The provider applies its persisted enrollment cutoff to the callback. Each older source row retains the attribution it had when admitted. [Ordinary-chat verification](verification.md#automatic-personal-memory-publication)
+
 A queued callback is an input to the import workflow. The durable checkpoint is the accepted product import receipt.
 
 ## Archive and delete observer
@@ -92,7 +94,7 @@ Hermes exposes `on_session_delete` as a generic plugin observer. A standalone pr
 
 `hermes_state_sessions.py::set_session_archived` and the canonical runtime sidebar mutation emit after archive commits. Gateway single-session DELETE calls the profile store's `delete_session`. Dashboard DELETE goes through the owner or offline runtime mutation. Both paths reach the same post-commit `emit_session_deleted` as bulk delete and retention. It binds observer dispatch to the affected store's profile. The local probe exercises deliberate archive, lineage archive and bulk delete through the real collector and hook dispatch. It reads every affected synthetic session on a separate read-only connection inside the observer to prove post-commit delivery and checks the dispatched profile and home. The cold-discovery probe exercises the ordinary entry point when no provider has initialized. The upstream canonical runtime regression passed against v0.23.0. It verifies the committed delete and archive paths, bulk affected IDs, sweeps and repeated archive. The Gateway HTTP handler was checked in source.
 
-HU08 uses Hermes's read-only `SessionDB.get_session` for exact profile, creation, lineage and terminal metadata. The HU08 Hermes contract exposes `HISTORY_EXPORT_VERSION = 1` and native original-creation and root fields. Portable and move imports cannot write native creation proof. A resume preserves existing proof, including its absence on restored and legacy rows. The Reliquary provider requires this capability for automatic capture. The [local HU08 patch](../patches/hermes-104a7c4-hu08-history-export.patch) applies to the installed Hermes base `104a7c4158e98719750e32347cd4101a7b35bc8d`.
+HU08 uses Hermes's read-only `SessionDB.get_session` for exact profile, creation, lineage and terminal metadata. The HU08 Hermes contract exposes `HISTORY_EXPORT_VERSION = 1` and native original-creation and root fields. Portable and move imports cannot write native creation proof. A resume preserves existing proof, including its absence on restored and legacy rows. Reliquary accepts this creation proof on Hermes versions that use the history-export path. The [local HU08 patch](../patches/hermes-104a7c4-hu08-history-export.patch) applies to the installed Hermes base `104a7c4158e98719750e32347cd4101a7b35bc8d`.
 
 `SessionDB.export_history` verifies ownership, reads the current supported transcript, applies the installed whole-transcript provider scrubber and projects the durable message UID, timestamp, role and content. It omits display-only withheld prompts and other sidecars from the result. It refuses unsupported lineage, missing identity, and histories beyond the verified bound. The public text redactor alone lacks the provider's learned-secret behavior across rows.
 
@@ -136,6 +138,8 @@ The accepted G4 product exposes opaque owner handles, trusted host admission, ma
 ## Stock Ego request hook
 
 Hermes v0.23.0 calls `ContextEngine.select_context` after assembling the system prompt, transcript and prefill. The Reliquary directory plugin registers its engine through the general plugin API on opted-in profiles. The memory collector still recognizes the same standalone MemoryProvider entry point. The engine inherits the stock compressor and changes its request copy only. It reuses Hermes' SOUL loader for the exact prefix and preserves the existing prompt suffix. It uses a conservative UTF-8 byte counter, output reservation and tool allowance because the stock selection hook receives messages and the context window.
+
+The audited stock releases call `MemoryProvider.on_profile_created` after publishing the profile directory and `on_profile_renamed` after moving it. The persistent-agent provider uses these hooks for registration and path relocation. The hook runs with the target profile's secret scope. The native owner registry checks both the registered profile identity and its current home before admitting a persistent-agent mount.
 
 
 ## Related docs

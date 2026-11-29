@@ -8,6 +8,7 @@ from stat import S_ISREG
 from time import time
 
 from .settings import _read_object, _state_dir
+from .source_capture import live_capture_witness_supported
 from .validation import ContractError, identifier, obj, require
 
 
@@ -76,8 +77,15 @@ def open_session_store(home):
         yield owner, db
 
 
-def capture_eligibility(home, session_id, cutoff):
-    """Check one exact session row without reading any transcript content."""
+def capture_eligibility(home, session_id, cutoff, *, source_turn=None):
+    """Check the host's conversation provenance without reading transcript content."""
+    if live_capture_witness_supported():
+        if type(source_turn) is not dict or source_turn.get("session_id") != session_id:
+            return _SESSION_UNAVAILABLE
+        started_at = source_turn.get("session_started_at")
+        if type(started_at) not in (int, float) or not 0 < started_at <= time():
+            return _SESSION_UNAVAILABLE
+        return None if started_at > cutoff else _HISTORICAL
     if not history_supported():
         return _SESSION_UNAVAILABLE
     try:

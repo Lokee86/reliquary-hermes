@@ -10,7 +10,9 @@ use std::sync::Weak;
 mod context;
 mod summaries;
 mod worker;
-pub use context::{EgoContext, EgoContextBinding, EgoQueryVector};
+pub use context::{
+    EgoContext, EgoContextBinding, EgoContextOptions, EgoIdentityPolicy, EgoQueryVector,
+};
 pub use summaries::{
     EgoPointInspection, EgoRelInspection, EgoSummaryEdit, EgoSummaryItemId, EgoTopicInspection,
 };
@@ -102,10 +104,7 @@ impl Instance {
         operation: impl FnOnce(&mut PhyWriter) -> Result<T, OwnerSessionError>,
     ) -> Result<T, GatewayError> {
         let mount = self.ego_phy_writer_mount(owner)?;
-        let mut writer = mount
-            .writer
-            .lock()
-            .map_err(|_| GatewayError::RegistryPoisoned)?;
+        let mut writer = mount.write()?;
         let _credential = self
             .credential_publication
             .read()
@@ -140,20 +139,9 @@ impl Instance {
     pub(super) fn with_ego_phy<T>(
         &self,
         owner: OwnerId,
-        read: impl FnOnce(EgoPhyRead<'_>) -> T,
+        read: impl FnOnce(PhyRead<'_>) -> T,
     ) -> Result<T, GatewayError> {
-        let value = match self.ego_phy_mount(owner)? {
-            MountedOwner::Phy(session) => read(EgoPhyRead::Session(&session)),
-            MountedOwner::PhyWriter(mount) => {
-                let writer = mount
-                    .writer
-                    .lock()
-                    .map_err(|_| GatewayError::RegistryPoisoned)?;
-                self.authorize_ego_phy(owner)?;
-                read(EgoPhyRead::Writer(&writer))
-            }
-            _ => return Err(GatewayError::WrongOwnerKind(owner)),
-        };
+        let value = self.ego_phy_mount(owner)?.with_phy_read(owner, read)?;
         self.authorize_ego_phy(owner)?;
         Ok(value)
     }
@@ -309,12 +297,7 @@ impl Instance {
     }
 }
 
-pub(super) enum EgoPhyRead<'a> {
-    Session(&'a PhySession),
-    Writer(&'a PhyWriter),
-}
-
-impl EgoPhyRead<'_> {
+impl PhyRead<'_> {
     fn pins(self) -> Vec<EgoAnchor> {
         match self {
             Self::Session(session) => session.ego_anchors().cloned().collect(),

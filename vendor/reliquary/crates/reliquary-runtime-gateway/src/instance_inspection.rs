@@ -216,18 +216,13 @@ impl Instance {
             .get(&owner)
             .cloned()
             .ok_or(GatewayError::UnknownOwner(owner))?;
-        match mounted {
-            MountedOwner::Phy(session) => Ok(read(session.management_read())),
-            MountedOwner::PhyWriter(mount) => {
-                let writer = mount
-                    .writer
-                    .lock()
-                    .map_err(|_| GatewayError::RegistryPoisoned)?;
-                self.ensure_credential_active()?;
-                Ok(read(writer.management_read()?))
-            }
-            _ => Err(GatewayError::WrongOwnerKind(owner)),
-        }
+        mounted.with_phy_read(owner, |mount| {
+            self.ensure_credential_active()?;
+            Ok(read(match mount {
+                PhyRead::Session(session) => session.management_read(),
+                PhyRead::Writer(writer) => writer.management_read()?,
+            }))
+        })?
     }
 }
 

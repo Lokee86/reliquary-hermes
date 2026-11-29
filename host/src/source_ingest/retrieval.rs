@@ -3,7 +3,7 @@ use super::*;
 use reliquary_memory::{
     InspectionItem, InspectionQuery, MemoryId, MemoryTextField, ObservationCitation,
     ObservationMemoryLineage, ObservationSource, ObservationStatus, ObservationTimeScope,
-    ObservationValidity, OwnerKind, RetrievalMemory, RetrievalPreview, WorkspaceManagement,
+    ObservationValidity, OwnerKind, RetrievalMemory, RetrievalPreview,
 };
 use std::fmt::Write;
 
@@ -110,6 +110,7 @@ impl SourceService {
         runtimes: &mut RuntimeRegistry,
         owner: OwnerId,
         active_phy: OwnerId,
+        dependencies: &BTreeSet<OwnerId>,
         selection: &RetrievalPreview,
     ) -> Result<RetrievalDisclosure, HttpError> {
         let mut checks = SourceChecks {
@@ -117,10 +118,7 @@ impl SourceService {
             instance,
             registry,
             runtimes,
-            owner,
-            management: instance
-                .workspace_management(owner)
-                .map_err(|_| PROVENANCE_UNAVAILABLE)?,
+            dependencies,
             heads: BTreeMap::new(),
         };
         let rel = owner.to_string();
@@ -132,7 +130,14 @@ impl SourceService {
             } else if memory.owner_id == phy {
                 checks.selected_memory(memory, active_phy, OwnerKind::Phylactery)?
             } else {
-                return Err(PROVENANCE_UNAVAILABLE);
+                let dependency = memory
+                    .owner_id
+                    .parse::<OwnerId>()
+                    .map_err(|_| PROVENANCE_UNAVAILABLE)?;
+                if !dependencies.contains(&dependency) {
+                    return Err(PROVENANCE_UNAVAILABLE);
+                }
+                checks.selected_memory(memory, dependency, OwnerKind::Rel)?
             };
             provenance.push(proof);
         }
@@ -144,20 +149,21 @@ impl SourceService {
                 return Err(PROVENANCE_UNAVAILABLE);
             };
 
-            let in_rel = claim.citation.owner_id == owner.as_bytes();
-            if !in_rel && claim.citation.owner_id != active_phy.as_bytes() {
+            let claim_owner = OwnerId::from_bytes(claim.citation.owner_id);
+            let in_rel = claim_owner == owner || dependencies.contains(&claim_owner);
+            if !in_rel && claim_owner != active_phy {
                 return Err(PROVENANCE_UNAVAILABLE);
             }
             let mut lineage = Vec::with_capacity(claim.lineage.len());
             for source in &claim.lineage {
                 let source_snapshot_digests = if in_rel {
-                    match checked_lineage.entry(*source) {
+                    match checked_lineage.entry((claim_owner, *source)) {
                         std::collections::btree_map::Entry::Occupied(entry) => {
                             entry.into_mut().clone()
                         }
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            entry.insert(checks.lineage_memory(source)?).clone()
-                        }
+                        std::collections::btree_map::Entry::Vacant(entry) => entry
+                            .insert(checks.lineage_memory(claim_owner, source)?)
+                            .clone(),
                     }
                 } else {
                     Vec::new()
@@ -198,8 +204,7 @@ struct SourceChecks<'a> {
     instance: &'a Instance,
     registry: &'a Registry,
     runtimes: &'a mut RuntimeRegistry,
-    owner: OwnerId,
-    management: WorkspaceManagement,
+    dependencies: &'a BTreeSet<OwnerId>,
     heads: BTreeMap<String, Option<SourceHead>>,
 }
 
@@ -242,11 +247,14 @@ impl SourceChecks<'_> {
 
     fn lineage_memory(
         &mut self,
+        owner: OwnerId,
         source: &ObservationMemoryLineage,
     ) -> Result<Vec<String>, HttpError> {
         let id = MemoryId(source.memory_id);
         let memory = self
-            .management
+            .instance
+            .workspace_management(owner)
+            .map_err(|_| PROVENANCE_UNAVAILABLE)?
             .memory(id)
             .map_err(|_| PROVENANCE_UNAVAILABLE)?;
         if memory.id != hex(&source.memory_id)
@@ -258,7 +266,7 @@ impl SourceChecks<'_> {
             return Err(PROVENANCE_UNAVAILABLE);
         }
         self.check_memory_source(
-            self.owner,
+            owner,
             OwnerKind::Rel,
             id,
             &memory.id,
@@ -346,6 +354,17 @@ impl SourceChecks<'_> {
                 .filter(|row| row.format == "hermes-source-copied-snapshot-v1")
                 .ok_or(PROVENANCE_UNAVAILABLE)?;
             let session = &imported.conversation_id;
+            if self.dependencies.contains(&owner) {
+                if imported.message_id != turn.node_id
+                    || turn.availability != SourceAvailability::Available
+                {
+                    return Err(PROVENANCE_UNAVAILABLE);
+                }
+                // The registered dependency owns this immutable proof. A
+                // different profile's transient outbox is outside this grant.
+                digests.insert(hex(&imported.source_digest));
+                continue;
+            }
             let scope =
                 HermesCopyScope::new(self.registry.profile_id().to_owned(), session.clone())
                     .map_err(|_| PROVENANCE_UNAVAILABLE)?;

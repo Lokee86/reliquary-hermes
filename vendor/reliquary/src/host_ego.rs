@@ -6,12 +6,39 @@ use std::{path::Path, sync::Arc};
 
 pub use runtime::{
     EgoAnchor as EgoPin, EgoAnchorId as EgoPinId, EgoAnchorPriority as EgoPinPriority, EgoCitation,
-    EgoContext, EgoContextBinding, EgoIdentity, EgoIdentityDraft, EgoIdentityId,
+    EgoContext, EgoContextBinding, EgoIdentity, EgoIdentityDraft, EgoIdentityId, EgoIdentityPolicy,
     EgoIdentitySelection, EgoPhySummary, EgoPinPatch, EgoPointId, EgoPointInspection,
     EgoPointStatus, EgoQueryVector, EgoRelInspection, EgoSummaryEdit, EgoSummaryItemId,
     EgoTextField, EgoTimeScope, EgoTopicId, EgoTopicInspection, EgoWorkerHandle,
     PreparedEgoIdentity,
 };
+
+/// Immediate REL dependencies available to the current request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RelDependencyScope {
+    #[default]
+    All,
+    PrimaryOnly,
+    Project(OwnerId),
+}
+
+impl From<RelDependencyScope> for runtime::RelDependencyScope {
+    fn from(scope: RelDependencyScope) -> Self {
+        match scope {
+            RelDependencyScope::All => Self::All,
+            RelDependencyScope::PrimaryOnly => Self::PrimaryOnly,
+            RelDependencyScope::Project(owner) => Self::Project(owner.into()),
+        }
+    }
+}
+
+/// Trusted host policy and allocation for Ego context assembly.
+#[derive(Clone, Copy, Debug)]
+pub struct EgoContextOptions {
+    pub budget: usize,
+    pub identity: EgoIdentityPolicy,
+    pub dependencies: RelDependencyScope,
+}
 
 #[derive(Clone, Copy)]
 pub enum EgoScope {
@@ -228,17 +255,63 @@ impl Instance {
         budget: usize,
         count: impl Fn(&str) -> usize,
     ) -> Result<EgoContext, ProductError> {
+        self.ego_context_with_options(
+            rel,
+            phy,
+            query,
+            vector,
+            EgoContextOptions {
+                budget,
+                identity: EgoIdentityPolicy::Include,
+                dependencies: RelDependencyScope::All,
+            },
+            count,
+        )
+    }
+
+    /// Assemble Ego using the trusted host's disclosure policy and counter.
+    pub fn ego_context_with_options(
+        &self,
+        rel: Option<OwnerId>,
+        phy: OwnerId,
+        query: &str,
+        vector: Option<&EgoQueryVector>,
+        options: EgoContextOptions,
+        count: impl Fn(&str) -> usize,
+    ) -> Result<EgoContext, ProductError> {
         self.require_phy_read(phy)?;
         if let Some(owner) = rel {
             self.require_rel_read(owner)?;
         }
-        Ok(self.inner.ego_context(
+        Ok(self.inner.ego_context_with_options(
             rel.map(Into::into),
             phy.into(),
             query,
             vector,
-            budget,
+            runtime::EgoContextOptions {
+                budget: options.budget,
+                identity: options.identity,
+                dependencies: options.dependencies.into(),
+            },
             count,
         )?)
+    }
+
+    /// Resolve the declared, mounted dependencies visible through this grant.
+    pub fn scoped_rel_dependencies(
+        &self,
+        primary: OwnerId,
+        scope: RelDependencyScope,
+    ) -> Result<Vec<OwnerId>, ProductError> {
+        self.require_rel_read(primary)?;
+        if let RelDependencyScope::Project(project) = scope {
+            self.require_rel_read(project)?;
+        }
+        Ok(self
+            .inner
+            .resolve_scoped_rel_dependencies(primary.into(), scope.into())?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 }

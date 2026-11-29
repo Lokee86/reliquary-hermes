@@ -78,10 +78,7 @@ impl Instance {
                 None => return Err(GatewayError::UnknownOwner(owner)),
             }
         };
-        let mut writer = mount
-            .writer
-            .lock()
-            .map_err(|_| GatewayError::RegistryPoisoned)?;
+        let mut writer = mount.write()?;
         self.ensure_credential_active()?;
         Ok(operation(&mut writer))
     }

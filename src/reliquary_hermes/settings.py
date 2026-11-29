@@ -13,6 +13,7 @@ from .validation import MAX_WIRE_BYTES, canonical, decode, identifier, obj, requ
 TOKEN_VAR = "RELIQUARY_HERMES_TOKEN"
 _SETUP_LOCK_HOLDER = local()
 OWNER_FIELDS = {"profile_id", "principal_id", "main_rel", "projects", "active_phy"}
+OPTIONAL_OWNER_FIELDS = {"session_projects", "persistent_agent", "agent_home", "shared_phy"}
 
 
 @dataclass(frozen=True)
@@ -66,9 +67,14 @@ def _existing_file(value) -> Path:
 
 def _owner_config(config: dict, *, verify_files: bool = True) -> dict:
     fields = set(config)
-    require(OWNER_FIELDS <= fields <= OWNER_FIELDS | {"session_projects"}, "invalid_owner_config")
+    require(OWNER_FIELDS <= fields <= OWNER_FIELDS | OPTIONAL_OWNER_FIELDS, "invalid_owner_config")
     identifier(config["profile_id"])
     identifier(config["principal_id"])
+    persistent = config.get("persistent_agent", False)
+    require(type(persistent) is bool and type(config.get("shared_phy", False)) is bool
+            and persistent == ("agent_home" in config), "invalid_owner_config")
+    if persistent:
+        require(Path(text(config["agent_home"])).is_absolute(), "invalid_owner_config")
     def path(value):
         if verify_files:
             return _existing_file(value)
@@ -93,6 +99,8 @@ def read_settings(home: Path) -> Settings:
     state = _state_dir(home)
     # Accepted owner paths and mounts are verified by the native registry.
     owners = _owner_config(_read_object(state / "owners.json"), verify_files=False)
+    if owners.get("persistent_agent"):
+        require(Path(owners["agent_home"]) == home, "persistent_agent_profile_mismatch")
     provider = obj(_read_object(state / "provider.json"), {"binary"})
     binary = packaged_host_path(home, Path(text(provider["binary"])))
     require(binary.is_absolute() and binary.is_file(), "invalid_local_file")
@@ -194,8 +202,9 @@ def save_settings(home: Path, values: dict) -> None:
     config = dict(prior)
     for key in ("profile_id", "principal_id", "main_rel", "active_phy"):
         config[key] = values.get(key)
-    if "projects" in values:
-        config["projects"] = values["projects"]
+    for key in {"projects"} | OPTIONAL_OWNER_FIELDS:
+        if key in values:
+            config[key] = values[key]
     _owner_config(config)
     provider = {"binary": str(_existing_file(values.get("binary")))}
     require(len(canonical(config)) <= MAX_WIRE_BYTES, "invalid_owner_config")
@@ -212,14 +221,14 @@ def save_settings(home: Path, values: dict) -> None:
         atomic_json_write(provider_path, provider, mode=0o600, fsync_dir=True)
 
 
-def ensure_setup_token(home: Path) -> None:
+def ensure_setup_token(home: Path, *, renew: bool = False) -> None:
     from secrets import token_urlsafe
 
     from agent.secret_scope import refresh_installed_secret_scope
     from hermes_cli.config import require_env_writable, save_env_value
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-    if _profile_secret(home) is None:
+    if renew or _profile_secret(home) is None:
         require(not (_state_dir(home) / "discovery.json").exists(), "service_restart_required")
         scope = set_hermes_home_override(home)
         try:

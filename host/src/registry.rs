@@ -2,7 +2,7 @@
 use reliquary_memory::{
     ConfiguredRuntime, Gateway, HostAdmissionAdapter, HostAdmissionControl, HostCredentialBinding,
     InspectionQuery, Instance, MemoryListFilters, OwnerGrant, OwnerId, OwnerKind, Phylactery,
-    ProductError, ProductErrorKind, Rel, TrustedHostAdmission,
+    ProductError, ProductErrorKind, Rel, RelDependencyScope, TrustedHostAdmission,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +46,12 @@ pub(crate) struct OwnerConfig {
     active_phy: PathBuf,
     #[serde(default, deserialize_with = "store::unique_map")]
     session_projects: BTreeMap<String, String>,
+    #[serde(default)]
+    persistent_agent: bool,
+    #[serde(default)]
+    agent_home: Option<PathBuf>,
+    #[serde(default)]
+    shared_phy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +130,8 @@ struct Topology {
     #[serde(deserialize_with = "store::unique_map")]
     owners: BTreeMap<OwnerId, RegisteredOwner>,
     legacy: LegacyTopology,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_home: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -164,6 +172,7 @@ pub(crate) struct Registry {
     phy_perception_worker: Option<reliquary_memory::PhyPerceptionWorker>,
     phy_perception_enabled: bool,
     automatic_phy_enabled: bool,
+    shared_phy: bool,
     active_phy_recall: reliquary_memory::ActivePhyRecall,
     ego_runtime: Option<(u64, Arc<ConfiguredRuntime>)>,
     ego_worker: Option<reliquary_memory::EgoWorkerHandle>,
@@ -176,6 +185,7 @@ pub(crate) struct Registry {
     topology_path: PathBuf,
     mounted_rels: BTreeSet<OwnerId>,
     sessions_dir: PathBuf,
+    session_projects: BTreeMap<String, String>,
     fenced: bool,
     // Release the process lease after the admission's owner mounts drop.
     _lease: File,
@@ -238,11 +248,12 @@ impl Registry {
         let gateway = Gateway::new();
         let (topology, write) =
             topology::prepare_startup(&config, &topology_path, &gateway, writable_phy)?;
+        let shared_phy = config.shared_phy || topology.persistent_agent();
         let sessions_dir = state_dir.join("sessions-v1");
         store::sessions_dir(&sessions_dir, write != topology::StartupWrite::Create)?;
         let mounted_rels = match write {
-            topology::StartupWrite::Current => {
-                switch::mount_on_startup(&gateway, &topology, writable_phy)?
+            topology::StartupWrite::Current | topology::StartupWrite::Remount => {
+                switch::mount_on_startup(&gateway, &topology, writable_phy, shared_phy)?
             }
             topology::StartupWrite::Create | topology::StartupWrite::Upgrade => topology
                 .owners
@@ -251,6 +262,7 @@ impl Registry {
                 .collect(),
         };
         let admissions = Admissions::new(&gateway, &topology, &mounted_rels, token, writable_phy)?;
+        admissions.declare_project_dependencies(&topology)?;
         topology::publish_startup(&topology_path, &topology, write)?;
         Ok(Self {
             gateway,
@@ -258,6 +270,7 @@ impl Registry {
             phy_perception_worker: None,
             phy_perception_enabled,
             automatic_phy_enabled,
+            shared_phy,
             active_phy_recall: reliquary_memory::ActivePhyRecall::new(topology.active_phy),
             ego_runtime: None,
             ego_worker: None,
@@ -270,6 +283,7 @@ impl Registry {
             topology_path,
             mounted_rels,
             sessions_dir,
+            session_projects: config.session_projects,
             fenced: false,
             _lease: lease,
         })
@@ -378,7 +392,7 @@ impl Registry {
             .mounted_rels
             .iter()
             .copied()
-            .filter(|id| self.topology.current_rel(*id))
+            .filter(|id| self.topology.current_rel(*id) && self.topology.writable_rel(*id))
             .collect::<Vec<_>>();
         self.ego_worker = Some(
             actor
@@ -475,18 +489,38 @@ impl Registry {
         session_id: &str,
         project_id: Option<&str>,
     ) -> Result<SessionBinding, RegistryError> {
+        let persistent = self.persistent_agent();
+        let project_id = if persistent {
+            project_id.or_else(|| self.session_projects.get(session_id).map(String::as_str))
+        } else {
+            project_id
+        };
+        if persistent
+            && project_id.is_some_and(|project| !self.topology.projects.contains_key(project))
+        {
+            return Err(RegistryError::Denied("unconfigured_project"));
+        }
         let path = self.session_path(session_id);
-        let route = if let Some(route) = self.accepted_route(session_id)? {
+        let route = if let Some(mut route) = self.accepted_route(session_id)? {
             self.require_route_available(&route)?;
-            store::sync_parent(&path)?;
+            if persistent && route.project_id.as_deref() != project_id {
+                route.project_id = project_id.map(str::to_owned);
+                store::replace(&path, &route)?;
+            } else {
+                store::sync_parent(&path)?;
+            }
             route
         } else {
             if project_id.is_some_and(|project| !valid_id(project)) {
                 return Err(RegistryError::Invalid("invalid_project"));
             }
-            let rel_id = project_id
-                .and_then(|project| self.topology.projects.get(project))
-                .map_or(self.topology.main_rel, |project| project.rel_id);
+            let rel_id = if persistent {
+                self.topology.main_rel
+            } else {
+                project_id
+                    .and_then(|project| self.topology.projects.get(project))
+                    .map_or(self.topology.main_rel, |project| project.rel_id)
+            };
             let route = SessionRoute {
                 session_id: session_id.to_owned(),
                 project_id: project_id.map(str::to_owned),
@@ -503,6 +537,32 @@ impl Registry {
             rel_id: route.rel_id.to_string(),
             user_id,
         })
+    }
+
+    pub(crate) fn persistent_agent(&self) -> bool {
+        self.topology.persistent_agent()
+    }
+
+    pub(crate) fn knowledge_scope(
+        &self,
+        session_id: &str,
+    ) -> Result<RelDependencyScope, RegistryError> {
+        if !self.persistent_agent() {
+            return Ok(RelDependencyScope::All);
+        }
+        let route = self
+            .accepted_route(session_id)?
+            .ok_or(RegistryError::Denied("unbound_session"))?;
+        self.require_route_available(&route)?;
+        match route.project_id {
+            None => Ok(RelDependencyScope::PrimaryOnly),
+            Some(project) => self
+                .topology
+                .projects
+                .get(&project)
+                .map(|project| RelDependencyScope::Project(project.rel_id))
+                .ok_or(RegistryError::Denied("unconfigured_project")),
+        }
     }
 
     pub(crate) fn session_phy(&self, session_id: &str) -> Result<OwnerId, RegistryError> {
@@ -705,6 +765,11 @@ impl Registry {
         }
         if !self.mounted_rels.contains(&route.rel_id) {
             return Err(RegistryError::Unavailable("bound_owner_unavailable"));
+        }
+        if self.persistent_agent() && route.rel_id != self.topology.main_rel {
+            return Err(RegistryError::Conflict(
+                "persistent_agent_session_requires_new_binding",
+            ));
         }
         Ok(())
     }

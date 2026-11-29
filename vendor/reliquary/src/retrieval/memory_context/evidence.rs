@@ -1,12 +1,13 @@
 use super::{
     ContextAnswer, ContextEvidenceKind, MemoryContextClock, MemoryContextFollowUp, locked,
-    new_reference, stale,
+    new_reference, stale, validate_dependencies,
 };
 use crate::retrieval::{ChatRetrieval, RetrievalSession, retrieval_error};
 use crate::{
     ArchiveSearchOptions, ChatMemoryResult, ConfiguredRuntime, GraphNode, InspectionItem,
     InspectionQuery, Instance, MemoryId, ObservationCitation, OwnerId, OwnerKind, ProductError,
-    RetrievalMemoryReference, RetrievalRankedHit, TemporalBasis,
+    RelDependencyScope, RetrievalMemoryReference, RetrievalPreview, RetrievalRankedHit,
+    TemporalBasis,
 };
 use reliquary_application::memory_context::{ContextEvidence, ContextLookup, ContextLookupResult};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,14 @@ pub(super) enum Binding {
 }
 
 impl Binding {
+    fn owner(&self) -> Result<OwnerId, ProductError> {
+        match self {
+            Self::Memory { exact, .. } => exact.owner_id.parse(),
+            Self::Observation { citation } => Ok(OwnerId::from_bytes(citation.owner_id)),
+            Self::Archive { owner, .. } => Ok(*owner),
+        }
+    }
+
     fn kind(&self) -> ContextEvidenceKind {
         match self {
             Self::Memory { .. } => ContextEvidenceKind::Memory,
@@ -69,27 +78,46 @@ impl Binding {
 pub(super) struct ExactEvidence<'a> {
     instance: &'a Instance,
     session: &'a RetrievalSession,
+    knowledge: &'a BTreeMap<OwnerId, ChatRetrieval>,
 }
 
 impl<'a> ExactEvidence<'a> {
-    pub(super) fn new(instance: &'a Instance, session: &'a RetrievalSession) -> Self {
-        Self { instance, session }
+    pub(super) fn new(
+        instance: &'a Instance,
+        session: &'a RetrievalSession,
+        knowledge: &'a BTreeMap<OwnerId, ChatRetrieval>,
+    ) -> Self {
+        Self {
+            instance,
+            session,
+            knowledge,
+        }
     }
 
-    fn owner_kind(&self, owner: OwnerId) -> Result<OwnerKind, ProductError> {
-        if self.session.rel_owner() == Some(owner) {
-            Ok(OwnerKind::Rel)
-        } else if self.session.phy_owner() == Some(owner) {
-            Ok(OwnerKind::Phylactery)
+    fn session_for(&self, owner: OwnerId) -> Result<(&RetrievalSession, OwnerKind), ProductError> {
+        if self.session.phy_owner() == Some(owner) {
+            Ok((self.session, OwnerKind::Phylactery))
+        } else if self.session.rel_owner() == Some(owner) {
+            Ok((self.session, OwnerKind::Rel))
         } else {
-            Err(locked())
+            self.knowledge
+                .get(&owner)
+                .map(|chat| (chat.session(), OwnerKind::Rel))
+                .ok_or_else(locked)
         }
+    }
+
+    pub(super) fn allows(&self, binding: &Binding) -> bool {
+        binding
+            .owner()
+            .and_then(|owner| self.session_for(owner))
+            .is_ok()
     }
 
     fn memory(&self, owner: OwnerId, id: MemoryId) -> Result<(Binding, Value), ProductError> {
         let page = self.instance.inspect_owner(
             owner,
-            self.owner_kind(owner)?,
+            self.session_for(owner)?.1,
             &InspectionQuery::Memory { id, revision: None },
             None,
             1,
@@ -116,7 +144,8 @@ impl<'a> ExactEvidence<'a> {
     }
 
     pub(super) fn read(&self, binding: &Binding, echo: bool) -> Result<Value, ProductError> {
-        self.instance.validate_retrieval(self.session)?;
+        let (session, kind) = self.session_for(binding.owner()?)?;
+        self.instance.validate_retrieval(session)?;
         let value = match binding {
             Binding::Memory { exact, .. } if !echo => {
                 let (current, body) =
@@ -130,22 +159,22 @@ impl<'a> ExactEvidence<'a> {
                 let claim = self
                     .instance
                     .inner
-                    .read_context_observation(&self.session.inner, citation)
+                    .read_context_observation(&session.inner, citation)
                     .map_err(retrieval_error)?;
                 json!(claim)
             }
             Binding::Archive {
-                owner,
                 generation,
                 archive_version,
                 conversation,
                 start,
                 end,
-            } if Some(*owner) == self.session.rel_owner() => self
+                ..
+            } if kind == OwnerKind::Rel => self
                 .instance
                 .inner
                 .read_context_archive(
-                    &self.session.inner,
+                    &session.inner,
                     *generation,
                     *archive_version,
                     conversation,
@@ -156,7 +185,7 @@ impl<'a> ExactEvidence<'a> {
                 .map_err(retrieval_error)?,
             _ => return Err(locked()),
         };
-        self.instance.validate_retrieval(self.session)?;
+        self.instance.validate_retrieval(session)?;
         Ok(value)
     }
 
@@ -170,7 +199,7 @@ impl<'a> ExactEvidence<'a> {
         let owner: OwnerId = exact.owner_id.parse()?;
         let id = memory_id(&exact.memory_id)?;
         let anchor = GraphNode::Memory(id.0);
-        let kind = self.owner_kind(owner)?;
+        let (session, kind) = self.session_for(owner)?;
         let graph = self.instance.inspect_owner(
             owner,
             kind,
@@ -206,6 +235,7 @@ impl<'a> ExactEvidence<'a> {
         if self.instance.semantic_graph_inspection_cut(owner, kind)? != graph.cut {
             return Err(stale());
         }
+        self.instance.validate_retrieval(session)?;
         Ok(Neighbors {
             edges: json!({"edges": edges, "has_more": graph.next.is_some() || graph.truncated}),
             memories: neighbors,
@@ -264,33 +294,39 @@ struct Neighbors {
 pub(super) struct ContextInvestigation<'a> {
     instance: &'a Instance,
     chat: &'a mut ChatRetrieval,
+    knowledge: &'a mut BTreeMap<OwnerId, ChatRetrieval>,
+    scope: Option<(OwnerId, RelDependencyScope)>,
     runtime: &'a ConfiguredRuntime,
     clock: MemoryContextClock<'a>,
     bindings: BTreeMap<String, Binding>,
     reverse: BTreeMap<Binding, String>,
-    last_search: Option<String>,
+    last_search: BTreeMap<Option<OwnerId>, String>,
 }
 
 impl<'a> ContextInvestigation<'a> {
     pub(super) fn new(
         instance: &'a Instance,
         chat: &'a mut ChatRetrieval,
+        knowledge: &'a mut BTreeMap<OwnerId, ChatRetrieval>,
+        scope: Option<(OwnerId, RelDependencyScope)>,
         runtime: &'a ConfiguredRuntime,
         clock: MemoryContextClock<'a>,
     ) -> Self {
         Self {
             instance,
             chat,
+            knowledge,
+            scope,
             runtime,
             clock,
             bindings: BTreeMap::new(),
             reverse: BTreeMap::new(),
-            last_search: None,
+            last_search: BTreeMap::new(),
         }
     }
 
     fn exact(&self) -> ExactEvidence<'_> {
-        ExactEvidence::new(self.instance, self.chat.session())
+        ExactEvidence::new(self.instance, self.chat.session(), self.knowledge)
     }
 
     pub(super) fn reopen(
@@ -298,6 +334,7 @@ impl<'a> ContextInvestigation<'a> {
         reference: String,
         binding: Binding,
     ) -> Result<ContextEvidence, ProductError> {
+        validate_dependencies(self.instance, self.scope, self.knowledge)?;
         let data = self.exact().read(&binding, false)?;
         Ok(self.offer(binding, data, Some(reference)))
     }
@@ -306,19 +343,10 @@ impl<'a> ContextInvestigation<'a> {
         &mut self,
         lookup: ContextLookup,
     ) -> Result<ContextLookupResult, ProductError> {
-        match lookup {
-            ContextLookup::SearchMemories { query } => {
-                let result = self.chat.query_memory(&query, self.runtime)?;
-                self.memory_result(result)
-            }
-            ContextLookup::RefineMemories { query } => {
-                let search = self
-                    .last_search
-                    .as_ref()
-                    .ok_or_else(|| ProductError::invalid("run a Memory search first"))?;
-                let result = self.chat.refine_memory(search, &[], &query, self.runtime)?;
-                self.memory_result(result)
-            }
+        validate_dependencies(self.instance, self.scope, self.knowledge)?;
+        let result = match lookup {
+            ContextLookup::SearchMemories { query } => self.search_memories(&query, false),
+            ContextLookup::RefineMemories { query } => self.search_memories(&query, true),
             ContextLookup::SearchArchive { query, time_basis } => self.archive(&query, time_basis),
             ContextLookup::Read { reference } => self.read(&reference, false),
             ContextLookup::ReadEcho { reference } => self.read(&reference, true),
@@ -335,7 +363,9 @@ impl<'a> ContextInvestigation<'a> {
                     details: Some(start.edges),
                 })
             }
-        }
+        }?;
+        validate_dependencies(self.instance, self.scope, self.knowledge)?;
+        Ok(result)
     }
 
     fn read(&self, reference: &str, echo: bool) -> Result<ContextLookupResult, ProductError> {
@@ -355,12 +385,44 @@ impl<'a> ContextInvestigation<'a> {
         })
     }
 
-    fn memory_result(
+    fn search_memories(
         &mut self,
-        result: ChatMemoryResult,
+        query: &str,
+        refine: bool,
     ) -> Result<ContextLookupResult, ProductError> {
+        if refine && self.last_search.is_empty() {
+            return Err(ProductError::invalid("run a Memory search first"));
+        }
+        let mut previews = Vec::new();
+        for chat in std::iter::once(&mut *self.chat).chain(self.knowledge.values_mut()) {
+            let owner = chat.session().rel_owner();
+            let result = if refine {
+                let Some(search) = self.last_search.get(&owner) else {
+                    continue;
+                };
+                chat.refine_memory(search, &[], query, self.runtime)?
+            } else {
+                chat.query_memory(query, self.runtime)?
+            };
+            let search_id = result.search_id.clone();
+            if let Some(preview) = Self::accept_preview(chat, result)? {
+                self.last_search.insert(owner, search_id);
+                previews.push((owner, preview));
+            }
+        }
+        let mut evidence = Vec::new();
+        for (owner, preview) in previews {
+            evidence.push(self.memory_evidence(owner, preview)?);
+        }
+        Ok(self.combine(evidence))
+    }
+
+    fn accept_preview(
+        chat: &mut ChatRetrieval,
+        result: ChatMemoryResult,
+    ) -> Result<Option<RetrievalPreview>, ProductError> {
         let Some(preview) = result.preview else {
-            return Ok(ContextLookupResult::default());
+            return Ok(None);
         };
         let memories: Vec<_> = preview
             .memories
@@ -372,38 +434,48 @@ impl<'a> ContextInvestigation<'a> {
             .iter()
             .map(|row| row.claim.citation)
             .collect();
-        if self.chat.session().phy_owner().is_some() {
-            self.chat
-                .accept_scoped_memory_result(&result.result_id, &memories, &citations)?;
+        if chat.session().phy_owner().is_some() {
+            chat.accept_scoped_memory_result(&result.result_id, &memories, &citations)?;
         } else {
             let ids: Vec<_> = memories
                 .iter()
                 .map(|memory| memory.memory_id.clone())
                 .collect();
-            self.chat
-                .accept_typed_memory_result(&result.result_id, &ids, &citations)?;
+            chat.accept_typed_memory_result(&result.result_id, &ids, &citations)?;
         }
-        self.last_search = Some(result.search_id);
+        Ok(Some(preview))
+    }
+
+    fn memory_evidence(
+        &mut self,
+        rel: Option<OwnerId>,
+        preview: RetrievalPreview,
+    ) -> Result<Vec<ContextEvidence>, ProductError> {
         let mut rows = Vec::new();
         let mut ranked = preview.ranked;
         if ranked.is_empty() {
             ranked.extend(
-                memories
+                preview
+                    .memories
                     .iter()
-                    .cloned()
-                    .map(|reference| RetrievalRankedHit::Memory { reference }),
+                    .map(|memory| RetrievalRankedHit::Memory {
+                        reference: memory.reference(),
+                    }),
             );
             ranked.extend(
-                citations
-                    .into_iter()
-                    .map(|citation| RetrievalRankedHit::Observation { citation }),
+                preview
+                    .observations
+                    .iter()
+                    .map(|row| RetrievalRankedHit::Observation {
+                        citation: row.claim.citation,
+                    }),
             );
         }
         for ranked_hit in ranked {
             match ranked_hit {
                 RetrievalRankedHit::Memory { reference } => {
                     let owner: OwnerId = reference.owner_id.parse()?;
-                    let kind = self.exact().owner_kind(owner)?;
+                    let kind = self.exact().session_for(owner)?.1;
                     let cut = self.instance.semantic_graph_inspection_cut(owner, kind)?;
                     let Some(row) = preview
                         .memories
@@ -419,7 +491,21 @@ impl<'a> ContextInvestigation<'a> {
                     rows.push(self.offer(binding, json!({
                         "memory": reference, "title": row.title, "content": row.content, "source": row.source, "truncated": row.truncated,
                     }), None));
-                    if let Some(rel) = self.chat.session().rel_owner() {
+                    let source_rel = if self.scope.is_none() {
+                        rel
+                    } else {
+                        row.source
+                            .owner_id
+                            .as_deref()
+                            .and_then(|id| id.parse().ok())
+                            .or(rel.filter(|&rel| rel == owner))
+                            .filter(|&source| {
+                                self.exact()
+                                    .session_for(source)
+                                    .is_ok_and(|(_, kind)| kind == OwnerKind::Rel)
+                            })
+                    };
+                    if let Some(rel) = source_rel {
                         let version = self
                             .instance
                             .semantic_graph_inspection_cut(rel, OwnerKind::Rel)?;
@@ -472,10 +558,7 @@ impl<'a> ContextInvestigation<'a> {
                 }
             }
         }
-        Ok(ContextLookupResult {
-            evidence: rows,
-            details: None,
-        })
+        Ok(rows)
     }
 
     fn archive(
@@ -488,6 +571,32 @@ impl<'a> ContextInvestigation<'a> {
             .session()
             .rel_owner()
             .ok_or_else(|| super::unavailable("Archive requires an active REL"))?;
+        let owners = std::iter::once(owner)
+            .chain(self.knowledge.keys().copied())
+            .collect::<Vec<_>>();
+        let mut evidence = Vec::new();
+        for owner in owners {
+            if self.scope.is_some()
+                && self
+                    .instance
+                    .inner
+                    .archive_embedding_profiles(owner.into())
+                    .map_err(retrieval_error)?
+                    .is_empty()
+            {
+                continue;
+            }
+            evidence.push(self.archive_at(owner, query, basis)?);
+        }
+        Ok(self.combine(evidence))
+    }
+
+    fn archive_at(
+        &mut self,
+        owner: OwnerId,
+        query: &str,
+        basis: Option<TemporalBasis>,
+    ) -> Result<Vec<ContextEvidence>, ProductError> {
         let before = self
             .instance
             .semantic_graph_inspection_cut(owner, OwnerKind::Rel)?;
@@ -556,18 +665,38 @@ impl<'a> ContextInvestigation<'a> {
                 if let Ok(data) = self.exact().read(&binding, false) {
                     evidence.push(self.offer(binding, data, None));
                     if evidence.len() == LOOKUP_LIMIT {
-                        return Ok(ContextLookupResult {
-                            evidence,
-                            details: None,
-                        });
+                        return Ok(evidence);
                     }
                 }
             }
         }
-        Ok(ContextLookupResult {
+        Ok(evidence)
+    }
+
+    fn combine(&self, batches: Vec<Vec<ContextEvidence>>) -> ContextLookupResult {
+        if self.knowledge.is_empty() {
+            return ContextLookupResult {
+                evidence: batches.into_iter().flatten().collect(),
+                details: None,
+            };
+        }
+        let mut evidence = Vec::new();
+        let mut batches = batches.into_iter().map(Vec::into_iter).collect::<Vec<_>>();
+        while evidence.len() < LOOKUP_LIMIT && !batches.is_empty() {
+            for batch in &mut batches {
+                if let Some(row) = batch.next() {
+                    evidence.push(row);
+                    if evidence.len() == LOOKUP_LIMIT {
+                        break;
+                    }
+                }
+            }
+            batches.retain(|batch| !batch.as_slice().is_empty());
+        }
+        ContextLookupResult {
             evidence,
             details: None,
-        })
+        }
     }
 
     fn offer(
