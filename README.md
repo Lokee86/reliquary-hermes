@@ -8,7 +8,7 @@ Persistent, inspectable memory for Hermes, with source provenance and a relation
 
 ## Purpose
 
-- Recall relevant Memories automatically or through `memory_query`, `refine_query`, and `traverse_graph` in Hermes' memory toolset.
+- Recall relevant Memories through `memory_context_retrieval` and open its exact sources within the same turn. [Memory Context](docs/local-service.md#memory-context-retrieval)
 - Browse, search, inspect, edit, and connect Memories in the web dashboard. Explore communities as regions within one relationship graph, with bounded loading, display controls, animation, and saved views.
 - Capture eligible new conversations after enrollment, or explicitly review and import selected existing sessions. Preserve source identity and synchronize committed deletes and rewinds.
 - Keep General and dedicated project REL routing separate when Hermes provides trusted project attribution.
@@ -32,7 +32,7 @@ The native host reuses Switchboard's encrypted API-key configuration and OS key 
 
 `RELIQUARY_HERMES_TOKEN` remains private local-service transport authentication, independent of both provider routes. Durable vector identity includes the provider and endpoint hash, model, dimensions, query and document handling, and normalization. Key rotation preserves that identity. Keep the existing markers and receipts. Reprocess authorized sources into a new REL when the old vectors have no verified match. [Recovery](docs/local-service.md#recall-and-model-tools)
 
-For a local checkout of this change, build the host from the same source as the plugin. The checked-in Linux and macOS binaries belong to v0.3.4. [Current acceptance gates and historical evidence](docs/verification.md#stock-hermes-native-embedding-target)
+For a local checkout of this change, build the host from the same source as the plugin. CI builds the Linux and macOS bundles from the plugin release source. [Current acceptance gates and historical evidence](docs/verification.md#stock-hermes-native-embedding-target)
 
 ### Compatibility
 
