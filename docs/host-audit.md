@@ -21,6 +21,8 @@ Embedding support does not imply any of these separate host features:
 - A committed transcript-removal journal remains a separate authority for durable delete/rewind recovery; historical removal-pin evidence does not establish that stock v0.23.4 supplies it.
 - Desktop native mutation admission and bounded byte-transport SDK support remain separate from completion and embedding availability; Web fallback, List and inspector retain their documented capability gates.
 
+The stock v0.23.4 turn setup publishes the active transport to the runtime context before prefetch. Hermes carries that context to its provider workers, including post-turn sync. Reliquary uses this scope to skip App Server turns. [Turn setup](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/agent/turn_context.py#L584-L607) · [Provider background callbacks](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/agent/memory_manager.py#L496-L505)
+
 The following historical probes use their own revisions for the MemoryProvider ABC, trusted history, and transcript-removal contracts.
 
 ### Historical authenticated inference extension

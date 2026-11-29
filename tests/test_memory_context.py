@@ -286,43 +286,74 @@ def test_unsupported_request_keeps_direct_tools_for_its_turn():
     assert not recall.is_direct_turn("chat", "next")
 
 
-def _stock_app_server_prefetch_has_no_receipt():
+def _stock_app_server_turn_disables_reliquary():
+    from pathlib import Path
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from agent.auxiliary_client import scoped_runtime_main
+    from agent.memory_provider import ctx_bound
+    from reliquary_hermes.ego_context import ReliquaryEgoContextEngine
+    from reliquary_hermes.memory_context import ContextRecall
     from reliquary_hermes.provider import ReliquaryMemoryProvider
+    from reliquary_hermes.validation import decode
 
+    session = "app-turn"
+    query = "What did we decide?"
     provider = ReliquaryMemoryProvider()
-    provider._session_id = "app-turn"
+    provider._session_id = session
     provider._status = "attached"
-    provider._binding = SimpleNamespace(session_id="app-turn")
-    requests = []
+    provider._binding = SimpleNamespace(session_id=session)
+    engine = ReliquaryEgoContextEngine()
+    engine._ego_home = Path(".")
+    engine._ego_session = session
+    runtime = {"provider": "openai-codex", "model": "fixture", "session_id": session}
 
-    def direct(*args):
-        requests.append("direct")
-        return "A selected Memory", None
+    def unexpected(*args, **kwargs):
+        raise AssertionError("App Server touched a Reliquary owner")
 
-    def notice(*args):
-        requests.append("notice")
-        return "Memory may be available"
+    provider._client = SimpleNamespace(_principal_id="principal", prepare_retrieval=unexpected)
+    provider._source = SimpleNamespace(submit=unexpected)
+    provider._source_profile = "profile"
+    provider._queue_attach = provider._set_source_scope = unexpected
 
-    provider._run_recall = direct
-    runtime = {"provider": "openai-codex", "model": "fixture", "session_id": "app-turn"}
-    with scoped_runtime_main(dict(runtime, api_mode="codex_app_server")):
-        assert provider.prefetch("What did we decide?") == ""
-        provider._context_recall = SimpleNamespace(notice=notice)
-        assert provider.prefetch("What did we decide?") == ""
-    assert requests == []
+    recall = ContextRecall(provider)
+    recall.call = unexpected
+    provider._context_recall = recall
+    tools = provider.get_tool_schemas() + [{"name": "unrelated_tool"}]
+    # Hermes can rotate the session after publishing its turn's runtime context.
+    with scoped_runtime_main(dict(runtime, api_mode="codex_app_server", session_id="prior-segment")):
+        provider.on_turn_start(1, query)
+        assert provider.prefetch(query) == ""
+        assert provider.get_tool_schemas() == []
+        assert decode(provider.handle_tool_call("memory_context_retrieval", {"question": query}).encode()) == {
+            "status": "unavailable", "code": "codex_app_server_unsupported",
+        }
+        assert recall.execute({"tools": tools}, lambda request: request, session, "codex_app_server") == {
+            "tools": [{"name": "unrelated_tool"}],
+        }
+        provider._context_recall = None
+        provider._run_recall = unexpected
+        assert provider.prefetch(query) == ""
+        pending_prefetch = ctx_bound(provider.queue_prefetch)
+        pending_sync = ctx_bound(provider.sync_turn)
+        assert engine.get_tool_schemas() == []
+        with patch("reliquary_hermes.ego_context.ego_enabled", side_effect=unexpected):
+            assert engine.select_context([{"role": "system", "content": "identity"}], budget_tokens=1000) is None
+        assert decode(engine.handle_tool_call("pin_anchor", {}).encode())["status"] == "unavailable"
 
     with scoped_runtime_main(dict(runtime, api_mode="codex_responses")):
-        assert provider.prefetch("What did we decide?") == "Memory may be available"
-        provider._context_recall = None
-        assert provider.prefetch("What did we decide?") == "A selected Memory"
-    assert requests == ["notice", "direct"]
+        # Hermes binds the originating turn context when it queues these callbacks.
+        pending_prefetch(query, session_id=session)
+        assert provider._prefetch is None
+        pending_sync(query, "answer", session_id=session)
+        assert engine.get_tool_schemas()
+        provider._run_recall = lambda *args: ("A selected Memory", None)
+        assert provider.prefetch(query) == "A selected Memory"
 
 
-def test_stock_app_server_skips_unconfirmed_prefetch(stock_release_checkout, tmp_path):
-    _run_probe(_stock_app_server_prefetch_has_no_receipt, stock_release_checkout, tmp_path)
+def test_stock_app_server_turn_disables_reliquary(stock_release_checkout, tmp_path):
+    _run_probe(_stock_app_server_turn_disables_reliquary, stock_release_checkout, tmp_path)
 
 
 def _responses_retry_cannot_confirm_prunable_context():

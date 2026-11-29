@@ -6,6 +6,7 @@ import os
 import time
 from types import SimpleNamespace
 
+from . import CODEX_APP_SERVER, _app_server_turn
 from .client import HostUnavailable
 from .validation import ContractError, canonical, decode
 
@@ -94,15 +95,18 @@ class ContextRecall:
             return next_call(request)
         result_key = _RESULT_ROWS.get(api_mode)
         supports_context = result_key is not None and isinstance(request.get(result_key), list)
+        app_server = api_mode == CODEX_APP_SERVER or _app_server_turn()
         with self.provider._lock:
             own_session, turn = self.provider._session_id, self.provider._turn_id
-            if session_id and session_id == own_session:
+            if session_id and session_id == own_session and not app_server:
                 if self._route is None or self._route[:2] != (session_id, turn):
                     # Keep one retrieval path for the turn, including provider retries.
                     self._route = (session_id, turn, supports_context)
                 context_mode = self._route[2]
         if not session_id or session_id != own_session:
             return next_call(request)
+        if app_server:
+            return next_call(_with_tools(request, set()))
         if not context_mode:
             return next_call(_with_tools(request, DIRECT_TOOLS))
         if not supports_context:

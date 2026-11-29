@@ -1,5 +1,6 @@
 """HU08 capture-policy regressions against the pinned Hermes session store."""
 
+from contextlib import nullcontext
 import json
 import os
 import stat
@@ -122,6 +123,21 @@ def test_new_reset_root_is_eligible_but_old_branch_and_compression_child_are_not
         assert capture_eligibility(home, "compression-child", cutoff) == "source_capture_historical"
     finally:
         db.close()
+
+
+def test_auto_capture_rejects_history_with_an_app_server_binding(monkeypatch):
+    row = {
+        "id": "session", "profile_name": "owner", "hidden": False, "archived": False,
+        "source": "cli", "started_at": 101, "provenance_created_at": 101,
+        "provenance_root_session_id": "session", "model_config": None, "parent_session_id": None,
+    }
+    monkeypatch.setattr(capture_policy, "history_supported", lambda: True)
+    store = SimpleNamespace(get_session=lambda _: row)
+    monkeypatch.setattr(capture_policy, "open_session_store", lambda _: nullcontext(("owner", store)))
+
+    assert capture_eligibility(None, "session", 100) is None
+    row["model_config"] = json.dumps({"codex_thread_id": "app-server-thread"})
+    assert capture_eligibility(None, "session", 100) == "source_capture_session_unavailable"
 
 
 def test_archive_hidden_foreign_profile_and_missing_rows_are_unavailable(

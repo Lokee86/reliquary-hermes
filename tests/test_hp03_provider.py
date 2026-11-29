@@ -75,12 +75,13 @@ def _provider_for_checkout(monkeypatch, checkout, tmp_path):
     return importlib.import_module("reliquary_hermes.provider")
 
 
-def test_pinned_entry_point_produces_fresh_provider_instances(pinned_provider):
+def test_pinned_entry_point_produces_fresh_provider_instances(pinned_provider, monkeypatch):
     from importlib.metadata import EntryPoint
 
     from agent.memory_provider import MemoryProvider
     from plugins.memory import _load_provider_from_entry_point
 
+    monkeypatch.delenv("RELIQUARY_HERMES_MEMORY_CONTEXT", raising=False)
     entry_point = EntryPoint(
         "reliquary", "reliquary_hermes:register", "hermes_agent.memory_providers",
     )
@@ -91,6 +92,7 @@ def test_pinned_entry_point_produces_fresh_provider_instances(pinned_provider):
     assert first is not second
     assert {tool["name"] for tool in first.get_tool_schemas()} == {
         "memory_query", "refine_query", "traverse_graph",
+        "memory_context_retrieval", "archive_read", "echo_read", "memory_read", "memory_traverse",
     }
     assert first.recall_status() is None
 

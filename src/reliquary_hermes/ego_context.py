@@ -5,9 +5,10 @@ import json
 from agent.context_compressor import ContextCompressor
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY, load_soul_md
 
+from . import CODEX_APP_SERVER, _app_server_turn
 from .client import HostClient, HostUnavailable
 from .settings import ego_enabled, profile_home, read_profile_config, read_settings, read_token
-from .validation import ContractError
+from .validation import ContractError, canonical
 
 ENGINE = "reliquary-ego"
 COUNTER = "utf8-bytes-v1"
@@ -95,9 +96,13 @@ class ReliquaryEgoContextEngine(ContextCompressor):
         self._ego_session = session_id
         self._ego_client = None
 
+    def _uses_app_server(self):
+        return getattr(self, "api_mode", "") == CODEX_APP_SERVER or _app_server_turn()
+
     def select_context(self, request_messages, *, conversation_messages=None,
                        incoming_message=None, budget_tokens=0):
-        if not self._ego_home or not self._ego_session or budget_tokens <= 0 or not request_messages:
+        if (self._uses_app_server() or not self._ego_home or not self._ego_session
+                or budget_tokens <= 0 or not request_messages):
             return None
         first = request_messages[0]
         if first.get("role") != "system" or not isinstance(first.get("content"), str):
@@ -129,10 +134,14 @@ class ReliquaryEgoContextEngine(ContextCompressor):
             return None
 
     def get_tool_schemas(self):
+        if self._uses_app_server():
+            return []
         from .ego_tools import schemas
         return schemas()
 
     def handle_tool_call(self, name, args, **kwargs):
+        if self._uses_app_server():
+            return canonical({"status": "unavailable", "code": "codex_app_server_unsupported"}).decode()
         from .ego_tools import tool_call
         return tool_call(self._ego_home, self._ego_session, name, args)
 

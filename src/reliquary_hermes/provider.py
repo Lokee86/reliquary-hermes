@@ -2,10 +2,10 @@
 
 from threading import Event, Lock
 import secrets
-import sys
 
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 
+from . import _app_server_turn
 from .capture_policy import capture_cutoff, capture_eligibility
 from .client import HostClient, HostUnavailable
 from .outbox import REMOVAL_PENDING
@@ -28,14 +28,6 @@ def _availability_home():
     if explicit is None and is_multiplex_active():
         raise ContractError("profile_scope_required")
     return profile_home(explicit if explicit is not None else get_hermes_home())
-
-
-def _app_server_turn(session_id):
-    # Stock Hermes publishes the live runtime in the turn context before prefetch.
-    runtime = sys.modules.get("agent.auxiliary_client")
-    value = getattr(runtime, "_runtime_main_value", None)
-    return (callable(value) and value("api_mode") == "codex_app_server"
-            and value("session_id") == session_id)
 
 
 class ReliquaryMemoryProvider(MemoryProvider):
@@ -278,11 +270,16 @@ class ReliquaryMemoryProvider(MemoryProvider):
             self._recall_generation += 1
             self._turn_id = self._make_turn_id()
             self._recall_status = None
+            if _app_server_turn():
+                self._prefetch = None
+                return
             # Probe every turn so a recovered host can surface fresh crash fences.
             if self._session_id is not None and self._client is not None and not self._attaching:
                 self._queue_attach(self._session_id, self._session_project_id)
 
     def _request_bytes(self, operation, arguments, *, session_id, turn_id, request_id=None, current_turn=False):
+        if _app_server_turn():
+            raise HostUnavailable("codex_app_server_unsupported")
         with self._lock:
             client = self._client
             if (client is None or self._status not in {"attached", "connecting"} or session_id != self._session_id or
@@ -362,7 +359,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
                                             pending["turn_id"] != turn_id or pending["epoch"] != self._scope_epoch):
                     self._prefetch = None
                     pending = None
-            if _app_server_turn(session_id):
+            if _app_server_turn():
                 return ""
             if self._context_recall is not None:
                 return self._context_recall.notice(query, session_id, turn_id)
@@ -425,6 +422,8 @@ class ReliquaryMemoryProvider(MemoryProvider):
 
     def sync_turn(self, user_content, assistant_content, *, session_id="", messages=None, turn_author=None,
                   source_turn=None):
+        if _app_server_turn():
+            return
         with self._lock:
             if self._status in {"non_primary", "stopped"} or session_id != self._session_id:
                 return
@@ -447,7 +446,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
 
     def get_tool_schemas(self):
         with self._lock:
-            if self._status == "non_primary":
+            if self._status == "non_primary" or _app_server_turn():
                 return []
             if self._context_recall is not None:
                 from .memory_context import schemas
@@ -458,6 +457,8 @@ class ReliquaryMemoryProvider(MemoryProvider):
     def handle_tool_call(self, tool_name, args, **kwargs):
         with self._lock:
             session_id = kwargs.get("session_id") or self._session_id
+            if _app_server_turn():
+                return canonical({"status": "unavailable", "code": "codex_app_server_unsupported"}).decode()
             turn_id = self._turn_id
             recall = self._context_recall
             use_context = recall is not None and not recall.is_direct_turn(session_id, turn_id)

@@ -3,12 +3,21 @@
 from pathlib import Path
 import logging
 import os
+import sys
 
 
 HERMES_REVISION = "2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19"
 HERMES_REMOVALS_REVISION = "4f1bf621049ebbf811ed4a3b1cc444c910db5d0f"
 PROTOCOL_VERSION = 1
+CODEX_APP_SERVER = "codex_app_server"
 logger = logging.getLogger(__name__)
+
+
+def _app_server_turn():
+    # Hermes scopes this to the turn and copies it to provider workers.
+    runtime = sys.modules.get("agent.auxiliary_client")
+    value = getattr(runtime, "_runtime_main_value", None)
+    return callable(value) and value("api_mode") == CODEX_APP_SERVER
 
 
 def register(context):
