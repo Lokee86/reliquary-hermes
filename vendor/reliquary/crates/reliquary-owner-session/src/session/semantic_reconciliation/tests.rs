@@ -335,6 +335,7 @@ fn complete_grouped_memory_import(
                 freshness_birth_turn: Some(writer.read_session().rel_turn_count()),
                 freshness_policy_version: Some(1),
                 freshness_birth_memory_ids: vec![id.0],
+                retention: None,
             },
             completed_at,
             &[],

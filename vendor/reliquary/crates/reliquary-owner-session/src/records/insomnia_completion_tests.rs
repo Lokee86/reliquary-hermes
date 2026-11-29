@@ -81,6 +81,7 @@ fn fixture() -> GroupedInsomniaCompletion {
         freshness_birth_turn: Some(3),
         freshness_policy_version: Some(1),
         freshness_birth_memory_ids: vec![record.id.0],
+        retention: None,
     }
 }
 

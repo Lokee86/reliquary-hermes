@@ -160,6 +160,88 @@ impl NativeImportPlan {
         Ok(self)
     }
 
+    pub fn bind_memory_retention(
+        mut self,
+        binding: reliquary_owner_session::MemoryRetentionBinding,
+        uid: String,
+    ) -> Result<Self, NativeImportSourceError> {
+        let NativeSource::HermesCopy { live, .. } = &self.source else {
+            return Err(invalid("explicit Memory requires an admitted live source"));
+        };
+        source_id(&uid)?;
+        if live
+            .as_ref()
+            .is_some_and(|live| live.verified_message_uid.as_ref() != Some(&uid))
+            || self.retention.is_some()
+            || binding.request_id == [0; 32]
+            || binding.owner == [0; 16]
+            || binding.history_generation == [0; 32]
+        {
+            return Err(invalid("invalid explicit Memory binding"));
+        }
+        let by_id: std::collections::BTreeMap<_, _> = self
+            .turns
+            .iter()
+            .map(|(turn, _)| (turn.id.as_str(), turn))
+            .collect();
+        let anchor = by_id
+            .get(uid.as_str())
+            .filter(|turn| turn.role == "user")
+            .ok_or_else(|| invalid("explicit Memory user turn is missing"))?;
+        let mut split = None;
+        for (ordinal, episode) in self.episodes.iter().enumerate() {
+            if episode.conversation_id != anchor.conversation_id {
+                continue;
+            }
+            let mut next = None;
+            let mut cursor = episode.end_node_id.as_str();
+            loop {
+                if cursor == uid {
+                    split = Some((ordinal, next));
+                    break;
+                }
+                if cursor == episode.start_node_id {
+                    break;
+                }
+                next = Some(cursor.to_owned());
+                cursor = by_id
+                    .get(cursor)
+                    .and_then(|turn| turn.parent_id.as_deref())
+                    .ok_or_else(|| invalid("invalid Episode ancestry"))?;
+            }
+            if split.is_some() {
+                break;
+            }
+        }
+        let (ordinal, next) =
+            split.ok_or_else(|| invalid("explicit Memory has no source Episode"))?;
+        if let Some(next) = next {
+            let episode = &mut self.episodes[ordinal];
+            let suffix = NativeImportEpisode {
+                conversation_id: episode.conversation_id.clone(),
+                start_node_id: next,
+                end_node_id: std::mem::replace(&mut episode.end_node_id, uid.to_owned()),
+                finalized_at_ns: std::mem::replace(
+                    &mut episode.finalized_at_ns,
+                    anchor.timestamp_ns.max(0),
+                ),
+            };
+            self.episodes.insert(ordinal + 1, suffix);
+        }
+        let mut key = Sha256::new();
+        key.update(b"reliquary/copied-memory-retention/v1\0");
+        key.update(self.import_key);
+        key.update(binding.request_id);
+        key.update(binding.owner);
+        key.update(binding.history_generation);
+        key.update(uid.as_bytes());
+        self.import_key = key.finalize().into();
+        self.source_sha256 = self.import_key;
+        self.coverage.episodes = self.episodes.len();
+        self.retention = Some((binding, uid));
+        Ok(self)
+    }
+
     pub fn copied_source_phy(&self) -> Option<[u8; 16]> {
         match &self.source {
             NativeSource::HermesCopy { live, .. } => live.as_ref().map(|binding| binding.phy),
@@ -336,6 +418,7 @@ impl NativeImportPlan {
             conversations: plan.conversations,
             turns: plan.turns,
             episodes: plan.episodes,
+            retention: None,
         })
     }
 }

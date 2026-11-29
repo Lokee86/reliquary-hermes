@@ -23,6 +23,18 @@ pub(super) fn encode_work(
     put_opt_i64(&mut b, w.retry_after_ns);
     put_opt_str(&mut b, w.last_error.as_deref())?;
     put_opt_payload(&mut b, w.held_payload.as_deref())?;
+    if let Some(retention) = &w.retention {
+        b.extend_from_slice(RETENTION_V1);
+        b.extend_from_slice(&retention.request_id);
+        put_str(&mut b, &retention.node_id)?;
+        b.extend_from_slice(&retention.history_generation);
+        b.push(u8::from(retention.phy.is_some()));
+        if let Some(phy) = retention.phy {
+            b.extend_from_slice(&phy);
+        }
+        put_opt_bytes(&mut b, retention.copied_source.as_ref());
+        put_opt_str(&mut b, retention.native_branch.as_deref())?;
+    }
     Ok(b)
 }
 pub(super) fn decode_work(
@@ -66,6 +78,25 @@ pub(super) fn decode_work(
     } else {
         None
     };
+    let retention = if v2 && p < b.len() {
+        if take::<8>(b, &mut p)? != *RETENTION_V1 {
+            return Err(InsomniaError::CorruptRecord("retention work version"));
+        }
+        Some(MemoryRetention {
+            request_id: take(b, &mut p)?,
+            node_id: get_str(b, &mut p)?,
+            history_generation: take(b, &mut p)?,
+            phy: match byte(b, &mut p)? {
+                0 => None,
+                1 => Some(take(b, &mut p)?),
+                _ => return Err(InsomniaError::CorruptRecord("retention PHY flag")),
+            },
+            copied_source: get_opt_array32(b, &mut p)?,
+            native_branch: get_opt_str(b, &mut p)?,
+        })
+    } else {
+        None
+    };
     end(b, p)?;
     let order = AcceptedEpisodeOrder {
         episode_id,
@@ -86,6 +117,7 @@ pub(super) fn decode_work(
         held_payload,
         updated_at_ns,
         revision,
+        retention,
     };
     Ok((owner, order, work))
 }
@@ -94,6 +126,11 @@ pub(super) fn encode_receipt(
     r: &AcceptedCompletionState,
 ) -> Result<Vec<u8>, InsomniaError> {
     validate_receipt(r)?;
+    if r.retention.is_some() {
+        return Err(InsomniaError::InvalidField(
+            "explicit retention requires grouped completion",
+        ));
+    }
     let mut b = RECEIPT_MAGIC.to_vec();
     b.extend_from_slice(&owner);
     b.extend_from_slice(&r.episode_id.0);
@@ -153,6 +190,7 @@ pub(super) fn decode_receipt(
         memory_ids,
         external_memory_refs,
         rejected_count,
+        retention: None,
     };
     validate_receipt(&r)?;
     Ok((owner, r))

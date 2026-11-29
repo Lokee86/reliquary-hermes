@@ -68,7 +68,10 @@ class SourceWorker:
                 if self._session == session_id:
                     self._status = "source_reconciliation_required"
 
-    def submit(self, snapshot):
+    def record_memory_retention(self, session_id, turn_id, binding):
+        self._outbox().record_memory_retention(session_id, turn_id, binding)
+
+    def submit(self, snapshot, *, retention_turn=None):
         with self._lock:
             if self._stopped or not self._capture_allowed or snapshot.session_id != self._session:
                 return
@@ -82,7 +85,7 @@ class SourceWorker:
             candidate = (self._runtime_lease, epoch) if epoch is not None else (None, None)
             # Hermes may commit its session row during the first turn. If activation
             # just became possible, enqueue still checks the initial generation atomically.
-            self._captures.append((snapshot, self._generation or 0, *candidate))
+            self._captures.append((snapshot, self._generation or 0, *candidate, retention_turn))
             self._status = "source_reconciliation_required" if epoch is not None else "source_capture_pending"
         self._wake.set()
 
@@ -143,9 +146,10 @@ class SourceWorker:
             with self._lock:
                 if not self._captures:
                     return
-                snapshot, generation, lease_id, fence_epoch = self._captures[0]
+                snapshot, generation, lease_id, fence_epoch, retention_turn = self._captures[0]
             try:
-                outbox.enqueue(snapshot, generation=generation, lease_id=lease_id, fence_epoch=fence_epoch)
+                outbox.enqueue(snapshot, generation=generation, lease_id=lease_id, fence_epoch=fence_epoch,
+                               retention_turn=retention_turn)
             except (SourceOutboxError, ContractError) as error:
                 self._report(snapshot.session_id, str(error))
                 if str(error) in {"source_outbox_unavailable", "source_outbox_full"}:

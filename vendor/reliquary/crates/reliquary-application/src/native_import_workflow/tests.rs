@@ -215,6 +215,7 @@ fn import_restarts_then_finishes_scoped_work_and_settlement_once() {
         freshness_birth_turn: None,
         freshness_policy_version: None,
         freshness_birth_memory_ids: vec![],
+        retention: None,
     };
     assert_eq!(
         writer
@@ -495,6 +496,7 @@ fn historical_dream_fixture(change_archive_after_begin: bool) {
             freshness_birth_turn: Some(writer.read_session().rel_turn_count()),
             freshness_policy_version: Some(1),
             freshness_birth_memory_ids: vec![source_memory_id.0],
+            retention: None,
         };
         writer
             .commit_native_import_completion_with_routed_receipts(

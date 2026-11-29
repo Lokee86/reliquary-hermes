@@ -187,11 +187,11 @@ def _tool_name(tool):
     return None
 
 
-def _with_tools(request, allowed):
+def _with_tools(request, allowed, *, managed=TOOL_NAMES | DIRECT_TOOLS):
     tool_config = request.get("toolConfig")
     bedrock = isinstance(tool_config, dict)
     from_tools = tool_config["tools"] if bedrock else request["tools"]
-    hidden = (TOOL_NAMES | DIRECT_TOOLS) - allowed
+    hidden = managed - allowed
     tools = [tool for tool in from_tools if _tool_name(tool) not in hidden]
     if bedrock:
         if tools:

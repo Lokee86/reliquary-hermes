@@ -201,7 +201,15 @@ impl RelSession {
             None
         };
         let mut episodes = self.archive.episodes();
-        episodes.sort_unstable_by_key(|episode| (episode.source_through_ns, episode.id));
+        episodes.sort_unstable_by_key(|episode| {
+            (
+                self.insomnia
+                    .work(WorkEpisodeId(episode.id.0))
+                    .map_or(InsomniaPriority::Import, |work| work.priority),
+                episode.source_through_ns,
+                episode.id,
+            )
+        });
         for episode in episodes {
             let matches = match &mapped {
                 None => import_id.is_none() && episode.origin == EpisodeOrigin::Live,
@@ -401,7 +409,7 @@ impl RelWriter {
             .insomnia
             .work(WorkEpisodeId(id.0))
             .ok_or(OwnerSessionError::Insomnia(InsomniaError::MissingWork))?;
-        if episode.origin != EpisodeOrigin::Import || work.priority != InsomniaPriority::Import {
+        if episode.origin != EpisodeOrigin::Import || !work.is_import_work() {
             return Err(OwnerSessionError::Record(
                 "episode is not import-priority source work".into(),
             ));

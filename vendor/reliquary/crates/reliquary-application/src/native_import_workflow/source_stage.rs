@@ -122,6 +122,25 @@ impl NativeImportPlan {
             .is_some();
         let status = session.import_status(&id);
         let copied_source_phy = self.copied_source_phy();
+        let retention = if let Some((binding, node_id)) = self.retention {
+            if binding != session.memory_retention_binding(binding.request_id, copied_source_phy) {
+                return Err(NativeImportStageError::Conflict);
+            }
+            let request = reliquary_owner_session::MemoryRetention {
+                request_id: binding.request_id,
+                node_id,
+                history_generation: binding.history_generation,
+                phy: copied_source_phy,
+                copied_source: Some(self.import_key),
+                native_branch: None,
+            };
+            session
+                .require_memory_retention_binding(&request)
+                .map_err(|_| NativeImportStageError::Conflict)?;
+            Some(request)
+        } else {
+            None
+        };
         let mut turns = self.turns;
         let anchored = if let NativeSource::HermesCopy {
             scope,
@@ -182,11 +201,17 @@ impl NativeImportPlan {
                 turn.principal_id = Some(principal.to_owned());
             }
         }
-        if let NativeSource::HermesCopy {
-            live: Some(binding),
-            ..
-        } = &self.source
-            && let Some(uid) = &binding.verified_message_uid
+        let live_uid = match &self.source {
+            NativeSource::HermesCopy {
+                live: Some(binding),
+                ..
+            } => binding.verified_message_uid.as_ref(),
+            _ => None,
+        };
+        if let Some(uid) = retention
+            .as_ref()
+            .map(|request| &request.node_id)
+            .or(live_uid)
         {
             let author = self.conversations[0]
                 .messages
@@ -237,6 +262,7 @@ impl NativeImportPlan {
                 started_at_ns,
             },
             echo,
+            retention.map(|retention| (retention, principal)),
             || {
                 if credential_active() {
                     Ok(())

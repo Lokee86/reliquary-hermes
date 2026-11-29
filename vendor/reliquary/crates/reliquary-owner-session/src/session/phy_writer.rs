@@ -179,6 +179,7 @@ impl PhyWriter {
             source_episode_id,
             destination_owner_id,
             memory_id: published.revision.record.id,
+            memory_revision: published.revision.record.revision,
             published_draft,
         };
         Ok((published.revision, receipt))

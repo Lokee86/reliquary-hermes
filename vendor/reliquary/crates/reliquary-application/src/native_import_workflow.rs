@@ -3,7 +3,7 @@
 
 use reliquary_owner_session::{
     OwnerSessionError, RelWriter,
-    model::{Branch, EpisodeId, ImportReceipt, TurnInput},
+    model::{Branch, EpisodeBoundary, EpisodeId, ImportReceipt, TurnInput},
     records::{ImportEpochStatus, import_id},
 };
 use sha2::{Digest, Sha256};
@@ -54,13 +54,14 @@ pub fn stage_native_import(
     writer: &mut RelWriter,
     batch: NativeImportBatch,
 ) -> Result<StagedNativeImport, OwnerSessionError> {
-    stage_native_import_with_admission(writer, batch, Vec::new(), || Ok(()))
+    stage_native_import_with_admission(writer, batch, Vec::new(), None, || Ok(()))
 }
 
 pub(super) fn stage_native_import_with_admission(
     writer: &mut RelWriter,
     batch: NativeImportBatch,
     echo: Vec<reliquary_owner_session::model::EchoEvent>,
+    retention: Option<(reliquary_owner_session::MemoryRetention, &str)>,
     check_admission: impl Fn() -> Result<(), OwnerSessionError>,
 ) -> Result<StagedNativeImport, OwnerSessionError> {
     let owner = writer.owner_id();
@@ -105,13 +106,30 @@ pub(super) fn stage_native_import_with_admission(
     let mut episodes = Vec::with_capacity(batch.episodes.len());
     for episode in batch.episodes {
         check_admission()?;
-        episodes.push(writer.finalize_native_import_episode(
+        let request = retention
+            .as_ref()
+            .filter(|(retention, _)| retention.node_id == episode.end_node_id);
+        let episode_id = writer.finalize_native_import_episode_with_boundary(
             &id,
             &episode.conversation_id,
             &episode.start_node_id,
             &episode.end_node_id,
             episode.finalized_at_ns,
-        )?);
+            if request.is_some() {
+                EpisodeBoundary::CreateMemory
+            } else {
+                EpisodeBoundary::ImportEnd
+            },
+        )?;
+        if let Some((retention, principal)) = request {
+            writer.queue_memory_retention(
+                episode_id,
+                retention.clone(),
+                principal,
+                episode.finalized_at_ns,
+            )?;
+        }
+        episodes.push(episode_id);
     }
     check_admission()?;
     let receipt = writer.commit_native_import_receipt(&id, batch.source)?;

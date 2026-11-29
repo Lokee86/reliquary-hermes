@@ -58,6 +58,7 @@ impl InsomniaStore {
             work_history_digests: BTreeMap::new(),
             orders: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            retention_requests: BTreeMap::new(),
         };
         let mut frames = container.scan_matching_frames(|prefix| {
             prefix.starts_with(WORK_MAGIC)
@@ -216,6 +217,16 @@ impl InsomniaStore {
         self.work.get(&id)
     }
     /// SHA-256 chain of accepted work-journal revisions in exact owner order.
+    pub fn has_retention_requests(&self) -> bool {
+        !self.retention_requests.is_empty()
+    }
+
+    pub fn retention_work(&self, id: [u8; 32]) -> Option<&InsomniaWork> {
+        self.retention_requests
+            .get(&id)
+            .and_then(|episode| self.work.get(episode))
+    }
+
     pub fn work_history_digest(&self, id: EpisodeId) -> Option<[u8; 32]> {
         self.work_history_digests.get(&id).copied()
     }

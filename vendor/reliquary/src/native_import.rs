@@ -5,6 +5,7 @@ use reliquary_application::native_import_source as source;
 use reliquary_vectors::SwitchboardEmbeddingEndpoint;
 use std::{path::Path, sync::Arc};
 
+pub use reliquary_owner_session::{MemoryRetentionBinding, MemoryRetentionStatus, RetainedMemory};
 pub use reliquary_runtime_gateway::ArchiveVectorPublication as NativeImportArchiveVectorPublication;
 pub use source::{
     HermesCopiedAuthor, HermesCopiedEcho, HermesCopiedEchoKind, HermesCopiedMessage,
@@ -94,6 +95,18 @@ impl NativeImportPlan {
         )?))
     }
 
+    /// Bind the pending tool request to this verified live-copy author and source.
+    pub fn bind_memory_retention(
+        self,
+        binding: MemoryRetentionBinding,
+        verified_message_uid: String,
+    ) -> Result<Self, ProductError> {
+        Ok(Self(
+            self.0
+                .bind_memory_retention(binding, verified_message_uid)?,
+        ))
+    }
+
     pub fn coverage(&self) -> &NativeImportCoverage {
         self.0.coverage()
     }
@@ -112,6 +125,70 @@ impl NativeImportPlan {
 }
 
 impl Instance {
+    /// Check the current writable recording owner and derive a stable request binding.
+    pub fn prepare_memory_retention(
+        &self,
+        owner: OwnerId,
+        turn_key: [u8; 32],
+        phy: Option<OwnerId>,
+    ) -> Result<MemoryRetentionBinding, ProductError> {
+        self.require(OwnerGrant::OperateRel(owner))?;
+        if let Some(phy) = phy {
+            self.require(OwnerGrant::OperatePhylactery(phy))?;
+        }
+        Ok(self
+            .inner
+            .prepare_memory_retention(owner.into(), turn_key, phy.map(Into::into))?)
+    }
+
+    /// Request retention of the authenticated native user turn committed on this branch.
+    pub fn admit_native_memory_retention(
+        &self,
+        owner: OwnerId,
+        binding: MemoryRetentionBinding,
+        conversation: &str,
+        branch: &str,
+        node: &str,
+    ) -> Result<(), ProductError> {
+        self.require(OwnerGrant::OperateRel(owner))?;
+        if let Some(phy) = binding.phy.map(OwnerId::from_bytes) {
+            self.require(OwnerGrant::OperatePhylactery(phy))?;
+        }
+        Ok(self.inner.admit_native_memory_retention(
+            owner.into(),
+            binding,
+            conversation,
+            branch,
+            node,
+        )?)
+    }
+
+    /// Reopen the outcome for the original principal while its evidence is eligible.
+    pub fn memory_retention_status(
+        &self,
+        owner: OwnerId,
+        request: [u8; 32],
+        conversation: Option<&str>,
+    ) -> Result<Option<MemoryRetentionStatus>, ProductError> {
+        self.require_rel_read(owner)?;
+        Ok(self
+            .inner
+            .memory_retention_status(owner.into(), request, conversation)?)
+    }
+
+    /// Read the verified private destination bound to a staged copied source.
+    pub fn copied_import_destination(
+        &self,
+        owner: OwnerId,
+        import: &str,
+    ) -> Result<Option<OwnerId>, ProductError> {
+        self.require_rel_read(owner)?;
+        Ok(self
+            .inner
+            .copied_import_destination(owner.into(), import)?
+            .map(Into::into))
+    }
+
     /// Stage or resume the exact source under the authenticated REL operator.
     pub fn stage_native_import(
         &self,

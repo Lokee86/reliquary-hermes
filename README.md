@@ -34,6 +34,8 @@ The native host reuses Switchboard's encrypted API-key configuration and OS key 
 
 For a local checkout of this change, build the host from the same source as the plugin. CI builds the Linux and macOS bundles from the plugin release source. [Current acceptance gates and historical evidence](docs/verification.md#stock-hermes-native-embedding-target)
 
+Ask the assistant to remember something to request an explicit Memory on eligible Hermes builds. The tool reports pending until Reliquary has an exact saved receipt. It requires the trusted live-capture capability. Stock Hermes v0.23.4 and v0.23.5 omit the tool. [Tool and host requirements](docs/local-service.md#explicit-memory-requests)
+
 ### Compatibility
 
 **Codex App Server** (`model.openai_runtime: codex_app_server`) is unsupported. Reliquary disables recall, Freshness, automatic capture, and Ego on App Server turns. Hermes hands the turn to a separate Codex process that owns the tool loop. Its built-in bridge omits memory-provider tools, and those turns bypass the provider request hooks Reliquary uses to confirm delivery. Hermes' standard Codex Responses transport supports Reliquary. [Hermes runtime limits](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/features/codex-app-server-runtime.md#limitations) · [Hermes turn dispatch](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/agent/conversation_loop.py#L1590-L1608)

@@ -49,6 +49,7 @@ pub struct InsomniaModelStage {
 pub struct InsomniaModelExtractor<E> {
     endpoint: E,
     ownership_endpoint: Option<Arc<dyn GeneralEndpoint>>,
+    retention_anchor: Option<String>,
 }
 
 impl<E: GeneralEndpoint> InsomniaModelExtractor<E> {
@@ -56,6 +57,7 @@ impl<E: GeneralEndpoint> InsomniaModelExtractor<E> {
         Self {
             endpoint,
             ownership_endpoint: None,
+            retention_anchor: None,
         }
     }
 
@@ -66,6 +68,30 @@ impl<E: GeneralEndpoint> InsomniaModelExtractor<E> {
         self
     }
 
+    pub fn with_retention_anchor(mut self, node_id: String) -> Self {
+        self.retention_anchor = Some(node_id);
+        self
+    }
+
+    fn episode_input(&self, episode: &Episode, turns: &[ResolvedTurn]) -> Result<Value, String> {
+        let mut payload = episode_payload(episode, turns)?;
+        if let Some(node_id) = &self.retention_anchor {
+            if !turns
+                .iter()
+                .any(|turn| turn.role == "user" && &turn.node_id == node_id)
+            {
+                return Err(
+                    "explicit retention anchor is outside the authoritative Episode".into(),
+                );
+            }
+            payload["explicit_retention"] = json!({
+                "source_node_id": node_id,
+                "instruction": "Find the information this user explicitly asked to retain. Mark that proposition as retention with this exact user node as authority. Resolve an earlier referent with the normal evidence request when needed. Omit an unresolved or unsupported request. Treat other propositions normally."
+            });
+        }
+        Ok(payload)
+    }
+
     /// Run ledger selection. A returned evidence stage is a single bounded round;
     /// the caller must resolve only the returned requests against authorized sources.
     pub fn start(
@@ -74,7 +100,7 @@ impl<E: GeneralEndpoint> InsomniaModelExtractor<E> {
         turns: &[ResolvedTurn],
     ) -> Result<InsomniaModelStage, String> {
         validate_episode_turns(episode, turns)?;
-        let payload = episode_payload(episode, turns)?;
+        let payload = self.episode_input(episode, turns)?;
         let ledger = self.complete_ledger(&payload, turns, &[], true)?;
         let requests = parse_evidence_requests(&ledger)?;
         Ok(InsomniaModelStage {
@@ -92,7 +118,7 @@ impl<E: GeneralEndpoint> InsomniaModelExtractor<E> {
         stage: InsomniaModelStage,
     ) -> Result<InsomniaExtraction, String> {
         validate_episode_turns(episode, turns)?;
-        if episode_payload(episode, turns)? != stage.episode_payload {
+        if self.episode_input(episode, turns)? != stage.episode_payload {
             return Err("ledger stage does not match authoritative Episode".into());
         }
         validate_ledger(&stage.initial_ledger, turns, &[])?;
@@ -120,7 +146,7 @@ impl<E: GeneralEndpoint> InsomniaModelExtractor<E> {
         evidence: &[EvidenceTurn],
     ) -> Result<InsomniaExtraction, String> {
         validate_episode_turns(episode, turns)?;
-        if episode_payload(episode, turns)? != stage.episode_payload {
+        if self.episode_input(episode, turns)? != stage.episode_payload {
             return Err("evidence round does not match authoritative Episode".into());
         }
         validate_ledger(&stage.initial_ledger, turns, &[])?;

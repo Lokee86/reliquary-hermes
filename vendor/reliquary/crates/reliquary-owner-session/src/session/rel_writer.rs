@@ -290,7 +290,7 @@ impl RelWriter {
             .ok_or(OwnerSessionError::Insomnia(InsomniaError::MissingWork))?;
         if stored.state != reliquary_insomnia_store::InsomniaWorkState::Processing
             || stored.attempt_count == 0
-            || stored != &claim.work
+            || !matches_active_work(stored, &claim.work)
             || stored.lease_token.is_none()
             || stored
                 .lease_expires_ns
@@ -778,4 +778,21 @@ impl RelWriter {
                 routed_receipts,
             )
     }
+}
+
+fn matches_active_work(stored: &InsomniaWork, claimed: &InsomniaWork) -> bool {
+    if stored == claimed {
+        return true;
+    }
+    // A retention request can attach to an Episode while this lease is in use.
+    if claimed.retention.is_some()
+        || stored.retention.is_none()
+        || claimed.revision.checked_add(1) != Some(stored.revision)
+    {
+        return false;
+    }
+    let mut before_attachment = stored.clone();
+    before_attachment.retention = None;
+    before_attachment.revision = claimed.revision;
+    before_attachment == *claimed
 }

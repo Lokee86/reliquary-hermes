@@ -47,6 +47,12 @@ def register(context):
     if callable(register_memory_provider):
         provider = ReliquaryMemoryProvider()
         register_middleware = getattr(context, "register_middleware", None)
+        from . import memory_retention
+        if memory_retention.live_capture_witness_supported() and callable(register_middleware):
+            def filter_retention(request, next_call, **kwargs):
+                return memory_retention.filter_request(provider, request, next_call, **kwargs)
+
+            provider._retention_enabled = register_middleware("llm_execution", filter_retention) is not None
         if os.environ.get("RELIQUARY_HERMES_MEMORY_CONTEXT", "1") == "1" and callable(register_middleware):
             from .memory_context import ContextRecall
 

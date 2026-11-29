@@ -2,6 +2,7 @@
 //!
 //! This module validates bytes and cross-record structural invariants only.
 //! Episode admission, source authorization and candidate policy remain above it.
+use reliquary_insomnia_store::{MemoryRetentionOutcome, RetainedMemory};
 use reliquary_memory_core::{
     MemoryBodyId, MemoryRecord, decode_grouped_creation, encode_grouped_creation,
     memory_body_bytes, memory_body_id,
@@ -11,6 +12,7 @@ use std::collections::BTreeSet;
 
 const MAGIC: &[u8; 8] = b"RELINSC7";
 const RETAINED: &[u8; 8] = b"RELINSC8";
+const RETENTION_V1: &[u8; 8] = b"RELRET01";
 
 pub(crate) fn is_grouped_completion(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC) || bytes.starts_with(RETAINED)
@@ -72,6 +74,7 @@ pub struct GroupedInsomniaCompletion {
     pub freshness_birth_turn: Option<u64>,
     pub freshness_policy_version: Option<u64>,
     pub freshness_birth_memory_ids: Vec<[u8; 32]>,
+    pub retention: Option<MemoryRetentionOutcome>,
 }
 
 impl GroupedInsomniaCompletion {
@@ -168,6 +171,16 @@ impl GroupedInsomniaCompletion {
             out.extend_from_slice(&self.freshness_policy_version.unwrap().to_le_bytes());
             put_ids(&mut out, &self.freshness_birth_memory_ids)?;
         }
+        if let Some(outcome) = &self.retention {
+            out.extend_from_slice(RETENTION_V1);
+            out.extend_from_slice(&outcome.request_id);
+            out.push(u8::from(outcome.saved.is_some()));
+            if let Some(saved) = &outcome.saved {
+                out.extend_from_slice(&saved.owner);
+                out.extend_from_slice(&saved.id);
+                out.extend_from_slice(&saved.revision.to_le_bytes());
+            }
+        }
         if out.len() > MAX_CARRIER_BYTES {
             return Err("grouped completion is too large".into());
         }
@@ -257,6 +270,25 @@ impl GroupedInsomniaCompletion {
             } else {
                 (None, None, Vec::new())
             };
+        let retention = if retained.is_none() && r.at < bytes.len() {
+            if r.array::<8>()? != *RETENTION_V1 {
+                return Err("grouped retention outcome version is unsupported".into());
+            }
+            Some(MemoryRetentionOutcome {
+                request_id: r.array()?,
+                saved: match r.u8()? {
+                    0 => None,
+                    1 => Some(RetainedMemory {
+                        owner: r.array()?,
+                        id: r.array()?,
+                        revision: r.u64()?,
+                    }),
+                    _ => return Err("invalid grouped retention outcome".into()),
+                },
+            })
+        } else {
+            None
+        };
         if r.at != bytes.len() {
             return Err("trailing grouped completion bytes".into());
         }
@@ -278,6 +310,7 @@ impl GroupedInsomniaCompletion {
             freshness_birth_turn,
             freshness_policy_version,
             freshness_birth_memory_ids,
+            retention,
         };
         if global_count != value.memory_records.len() {
             return Err("grouped physical range count mismatch".into());
@@ -324,6 +357,21 @@ impl GroupedInsomniaCompletion {
     }
 
     fn validate_structure(&self, retained: bool) -> Result<(), String> {
+        if let Some(outcome) = &self.retention
+            && (retained
+                || outcome.request_id == [0; 32]
+                || outcome.saved.as_ref().is_some_and(|saved| {
+                    saved.owner == [0; 16]
+                        || saved.revision == 0
+                        || (!self.memory_ids.contains(&saved.id)
+                            && !self
+                                .external_memory_refs
+                                .iter()
+                                .any(|reference| reference.memory_id == saved.id))
+                }))
+        {
+            return Err("invalid grouped retention proof".into());
+        }
         if self.attempt == 0 || self.completed_at_ns < self.started_at_ns {
             return Err("invalid grouped completion attempt or timestamps".into());
         }

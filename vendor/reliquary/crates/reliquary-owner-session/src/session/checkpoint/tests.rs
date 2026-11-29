@@ -201,6 +201,7 @@ fn copied_rewind_is_admitted_as_a_verified_checkpoint_suffix() {
                 freshness_birth_turn: None,
                 freshness_policy_version: None,
                 freshness_birth_memory_ids: vec![],
+                retention: None,
             },
             4,
             &[],

@@ -58,6 +58,7 @@ fn receipt(id: EpisodeId) -> AcceptedCompletionState {
             memory_id: MemoryId([6; 32]),
         }],
         rejected_count: 2,
+        retention: None,
     }
 }
 

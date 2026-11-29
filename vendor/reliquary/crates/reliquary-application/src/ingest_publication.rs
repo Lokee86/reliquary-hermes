@@ -559,6 +559,7 @@ fn commit_prepared_scoped_ingest(
         freshness_birth_turn: (record_count > 0).then(|| writer.read_session().rel_turn_count()),
         freshness_policy_version: (record_count > 0).then_some(u64::from(FRESHNESS_POLICY_VERSION)),
         freshness_birth_memory_ids: ids,
+        retention: None,
     };
     let result = match import_id {
         Some(import_id) => writer.commit_native_import_completion_with_routed_receipts(

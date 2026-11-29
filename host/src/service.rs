@@ -627,11 +627,24 @@ impl Service {
 
     fn source_status(&self, instance: &Instance, bytes: &[u8]) -> Result<HttpResponse, HttpError> {
         #[derive(Deserialize)]
+        #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+        enum Retention {
+            Prepare {
+                turn_key: [u8; 32],
+                lease_id: String,
+            },
+            Status {
+                request_id: [u8; 32],
+            },
+        }
+        #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Request {
             profile_id: String,
             principal_id: String,
             session_id: String,
+            #[serde(default)]
+            memory_retention: Option<Retention>,
         }
         let request: Request = decode(bytes).map_err(|_| INVALID)?;
         if request.profile_id != self.discovery.profile_id
@@ -645,6 +658,58 @@ impl Service {
         let registry = self.registry.lock().map_err(|_| UNAVAILABLE)?;
         let sources = self.sources.lock().map_err(|_| UNAVAILABLE)?;
         let mut runtimes = self.runtimes.lock().map_err(|_| UNAVAILABLE)?;
+        if let Some(retention) = request.memory_retention {
+            let owner = registry
+                .source_owner(&request.session_id, true)
+                .map_err(attach_error)?;
+            let phy = registry
+                .session_phy(&request.session_id)
+                .map_err(attach_error)?;
+            if phy != registry.active_phy()
+                || sources
+                    .source_owner(&request.session_id)?
+                    .is_some_and(|current| current != owner)
+            {
+                return Err(FORBIDDEN);
+            }
+            let processor = registry.source_processor();
+            let actor = processor.unwrap_or(instance);
+            let result = match retention {
+                Retention::Prepare { turn_key, lease_id } => {
+                    let (kind, fenced, _) = runtimes
+                        .authorize_scope(&lease_id, &request.principal_id, &request.session_id)
+                        .map_err(runtime_error)?;
+                    if kind != "hermes" || fenced {
+                        return Err(FORBIDDEN);
+                    }
+                    serde_json::to_value(
+                        actor
+                            .prepare_memory_retention(owner, turn_key, processor.map(|_| phy))
+                            .map_err(|_| UNAVAILABLE)?,
+                    )
+                }
+                Retention::Status { request_id } => {
+                    if runtimes
+                        .has_fence("hermes", &request.session_id)
+                        .map_err(runtime_error)?
+                    {
+                        return Err(FORBIDDEN);
+                    }
+                    let conversation = reliquary_memory::HermesCopyScope::new(
+                        request.profile_id,
+                        request.session_id,
+                    )
+                    .map_err(|_| INVALID)?
+                    .conversation_id();
+                    serde_json::to_value(
+                        actor
+                            .memory_retention_status(owner, request_id, Some(&conversation))
+                            .map_err(|_| UNAVAILABLE)?,
+                    )
+                }
+            };
+            return Ok(HttpResponse::ok(result.map_err(|_| UNAVAILABLE)?));
+        }
         let mut status =
             sources.import_status(&request.session_id, instance, &registry, &mut runtimes)?;
         let owner = status["owner_id"]

@@ -1,6 +1,7 @@
 """Hermes MemoryProvider lifecycle for the authenticated local Reliquary host."""
 
 from threading import Event, Lock
+from hashlib import sha256
 import secrets
 
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
@@ -8,11 +9,12 @@ from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_th
 from . import _app_server_turn
 from .capture_policy import capture_cutoff, capture_eligibility
 from .client import HostClient, HostUnavailable
-from .outbox import REMOVAL_PENDING
+from .outbox import REMOVAL_PENDING, SourceOutboxError
 from .projects import routing_available
 from .settings import profile_home, profile_setup_lock, read_settings, read_token
 from .setup import cli_setup
 from .source_capture import capture_snapshot
+from . import memory_retention
 from .source_removals import removals_supported
 from .source_worker import SourceWorker
 from .manual_delivery import ensure_manual_worker
@@ -59,6 +61,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
         self._recall_status = None
         self._recall_generation = 0
         self._context_recall = None
+        self._retention_enabled = False
 
     @property
     def binding(self):
@@ -442,19 +445,55 @@ class ReliquaryMemoryProvider(MemoryProvider):
                 else:
                     source.unavailable(session_id)
                 return
-            source.submit(snapshot)
+            retention_turn = None
+            if isinstance(source_turn, dict) and source_turn.get("profile_owner") is True:
+                retention_turn = self._memory_retention_turn(session_id)
+            if retention_turn is None:
+                source.submit(snapshot)
+            else:
+                source.submit(snapshot, retention_turn=retention_turn)
 
     def get_tool_schemas(self):
         with self._lock:
             if self._status == "non_primary" or _app_server_turn():
                 return []
+            retention = [memory_retention.SCHEMA] if self._retention_enabled else []
             if self._context_recall is not None:
                 from .memory_context import schemas
 
-                return schemas() + tool_schemas()
-            return tool_schemas()
+                return schemas() + tool_schemas() + retention
+            return tool_schemas() + retention
+
+    def _memory_retention_turn(self, session_id):
+        if not self._retention_enabled or _app_server_turn() or self._source is None:
+            return None
+        return memory_retention.admitted_turn(session_id, self._capture_cutoff)
+
+    def _request_memory_retention(self, args, session_id):
+        if type(args) is not dict or args:
+            return canonical({"status": "unavailable", "code": "invalid_arguments"}).decode()
+        with self._lock:
+            turn = self._memory_retention_turn(session_id)
+            if (turn is None or self._binding is None or self._client is None or
+                    session_id != self._session_id or self._binding.session_id != session_id):
+                return canonical({"status": "unavailable", "code": "source_capture_unavailable"}).decode()
+            source, client, lease = self._source, self._client, self._runtime_lease_id
+            epoch = self._scope_epoch
+        try:
+            key = sha256(canonical([session_id, turn])).digest()
+            binding = memory_retention.binding(client.memory_retention(
+                session_id, "prepare", turn_key=list(key), lease_id=identifier(lease)))
+            with self._lock:
+                if self._scope_epoch != epoch or self._session_id != session_id:
+                    raise HostUnavailable("source_scope_changed")
+                source.record_memory_retention(session_id, turn, binding)
+            return canonical({"status": "pending_source", "request_id": bytes(binding["request_id"]).hex()}).decode()
+        except (HostUnavailable, SourceOutboxError, ContractError, OSError, ValueError):
+            return canonical({"status": "unavailable", "code": "source_capture_unavailable"}).decode()
 
     def handle_tool_call(self, tool_name, args, **kwargs):
+        if tool_name == memory_retention.NAME:
+            return self._request_memory_retention(args, kwargs.get("session_id") or self._session_id)
         with self._lock:
             session_id = kwargs.get("session_id") or self._session_id
             if _app_server_turn():

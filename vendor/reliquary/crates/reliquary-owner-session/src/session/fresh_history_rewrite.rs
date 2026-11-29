@@ -144,6 +144,11 @@ pub fn rewrite_memory_history_copy(
                     "fresh-history rewrite cannot preserve cross-REL identity receipts".into(),
                 );
             }
+            if session.insomnia.has_retention_requests() {
+                return Err(
+                    "fresh-history rewrite cannot preserve explicit Memory requests".into(),
+                );
+            }
             (session.common, session.rel_dependencies)
         }
         FileKind::Phylactery => {

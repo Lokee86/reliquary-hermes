@@ -195,6 +195,7 @@ pub(crate) fn complete_authored_native_import(instance: &Instance, cascade: Owne
                 freshness_birth_turn: None,
                 freshness_policy_version: None,
                 freshness_birth_memory_ids: vec![],
+                retention: None,
             };
             writer.commit_native_import_completion_with_routed_receipts(
                 &staged.import_id,
@@ -339,6 +340,7 @@ fn g4_t03_native_import_normalizes_retries_and_rejects_conflicts_after_reopen() 
             freshness_birth_turn: None,
             freshness_policy_version: None,
             freshness_birth_memory_ids: vec![],
+            retention: None,
         };
         assert_eq!(
             writer

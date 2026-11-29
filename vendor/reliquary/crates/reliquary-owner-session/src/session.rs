@@ -418,6 +418,7 @@ pub struct RoutedUserMemoryReceipt {
     source_episode_id: [u8; 32],
     destination_owner_id: [u8; 16],
     memory_id: MemoryId,
+    memory_revision: u64,
     published_draft: MemoryDraft,
 }
 
@@ -1092,6 +1093,8 @@ pub use retired_profile_prune::{RetiredProfilePruneReport, prune_retired_profile
 pub use storage_reclamation::{StorageReclamationReport, reclaim_storage_copy};
 mod native_import;
 pub use native_import::InsomniaEpisodeStatus;
+mod memory_retention;
+pub use memory_retention::{MemoryRetentionBinding, MemoryRetentionStatus};
 mod live_processing;
 mod native_import_checkpoints;
 pub use live_processing::LiveExtractionOutput;

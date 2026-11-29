@@ -33,6 +33,20 @@ pub(super) fn validate_work(w: &InsomniaWork) -> Result<(), InsomniaError> {
     {
         return Err(InsomniaError::CorruptRecord("work lease invariants"));
     }
+    if w.retention.as_ref().is_some_and(|retention| {
+        retention.request_id == [0; 32]
+            || retention.history_generation == [0; 32]
+            || retention.node_id.trim().is_empty()
+            || retention.node_id.len() > MAX_RECEIPT_TEXT_BYTES
+            || retention.phy == Some([0; 16])
+            || retention.copied_source == Some([0; 32])
+            || retention.copied_source.is_some() == retention.native_branch.is_some()
+            || retention.native_branch.as_ref().is_some_and(|branch| {
+                branch.trim().is_empty() || branch.len() > MAX_RECEIPT_TEXT_BYTES
+            })
+    }) {
+        return Err(InsomniaError::InvalidField("retention source binding"));
+    }
     Ok(())
 }
 
@@ -54,6 +68,7 @@ mod tests {
             held_payload: None,
             updated_at_ns: 0,
             revision: 1,
+            retention: None,
         }
     }
 

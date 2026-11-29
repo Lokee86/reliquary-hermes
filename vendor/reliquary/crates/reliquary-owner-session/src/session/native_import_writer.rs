@@ -188,6 +188,25 @@ impl RelWriter {
         end_node_id: &str,
         finalized_at_ns: i64,
     ) -> Result<reliquary_archive::EpisodeId, OwnerSessionError> {
+        self.finalize_native_import_episode_with_boundary(
+            import_id,
+            conversation_id,
+            start_node_id,
+            end_node_id,
+            finalized_at_ns,
+            reliquary_archive::EpisodeBoundary::ImportEnd,
+        )
+    }
+
+    pub fn finalize_native_import_episode_with_boundary(
+        &mut self,
+        import_id: &str,
+        conversation_id: &str,
+        start_node_id: &str,
+        end_node_id: &str,
+        finalized_at_ns: i64,
+        boundary: reliquary_archive::EpisodeBoundary,
+    ) -> Result<reliquary_archive::EpisodeId, OwnerSessionError> {
         self.ensure_import_scope(import_id)?;
         let episode_id = match self.session.archive.put_episode(
             &mut self.container,
@@ -195,7 +214,7 @@ impl RelWriter {
             start_node_id,
             end_node_id,
             reliquary_archive::EpisodeOrigin::Import,
-            reliquary_archive::EpisodeBoundary::ImportEnd,
+            boundary,
             finalized_at_ns,
         ) {
             Ok(id) => id,

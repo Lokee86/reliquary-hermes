@@ -28,6 +28,11 @@ pub(super) fn require_compatible_fixed_state(
     left: &RelSession,
     right: &RelSession,
 ) -> Result<(), RelReconciliationError> {
+    if left.insomnia.has_retention_requests() || right.insomnia.has_retention_requests() {
+        return Err(RelReconciliationError::UnsupportedState(
+            "explicit Memory requests",
+        ));
+    }
     imports::validate(left, right)?;
     // Only completed native-import Episode journals are replayed through
     // destination owner admission. Live Insomnia work must not disappear when

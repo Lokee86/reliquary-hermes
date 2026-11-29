@@ -220,6 +220,12 @@ In the Inspector, open Ego to manage Identities and Pins and inspect the current
 Use `/identity <replacement text>` to preview a change to the active Identity. The command returns a short-lived approval bound to the exact draft, current revision, PHY, and session. Use the displayed `/identity approve <ticket>` command to save it once. Create and select the initial Identity in the Inspector.
 
 
+## Explicit Memory requests
+
+`create_memory` is available in eligible local chats with Hermes' trusted live-capture contract. Ask the assistant to remember something. Reliquary saves the request in the profile's source outbox and waits for the exact completed user message. Insomnia gives that Episode immediate priority. Only a `saved` outcome confirms a Memory. Ordinary retention language can still be processed from eligible captures.
+
+Read the request's outcome through the signed `/v1/source/status` operation with `memory_retention.operation` set to `status` and the 32-byte `request_id` as an array. The handle is bound to the original session and owner. The status lookup grants no Freshness. Use the plugin and compatible bundled host together. Stock v0.23.4 and v0.23.5 lack the completed-turn capability. App Server omits the tool. [Host capability](host-audit.md#source-identity-and-copy-limitations) · [Verification](verification.md#explicit-memory-tool)
+
 ## Memory context retrieval
 
 Context retrieval is the default on the stock Hermes Chat Completions, Responses API, Anthropic Messages and Bedrock Converse transports. The provider's prefetch supplies a short availability notice. The agent asks general questions through `memory_context_retrieval` and receives an attributed package in the outgoing model request. The package can provide exact Archive, Echo, Memory and Graph follow-ups for that turn. An earlier package ID is an optional input to a later Context request in the same conversation. Each new turn starts with the general memory tool alone. Set `RELIQUARY_HERMES_MEMORY_CONTEXT=0` to select direct recall explicitly on the supported transports.

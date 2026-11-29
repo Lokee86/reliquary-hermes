@@ -86,6 +86,7 @@ impl InsomniaStore {
             work_history_digests: self.work_history_digests.clone(),
             orders: self.orders.clone(),
             receipts: self.receipts.clone(),
+            retention_requests: self.retention_requests.clone(),
         }
     }
     pub(super) fn persist_changed(
@@ -137,6 +138,25 @@ impl InsomniaStore {
         {
             return Err(InsomniaError::CorruptRecord("Episode order changed"));
         }
+        if self
+            .work
+            .get(&w.episode_id)
+            .and_then(|old| old.retention.as_ref())
+            .is_some_and(|old| Some(old) != w.retention.as_ref())
+        {
+            return Err(InsomniaError::CorruptRecord("retention binding changed"));
+        }
+        if let Some(retention) = &w.retention {
+            if self
+                .retention_requests
+                .get(&retention.request_id)
+                .is_some_and(|id| *id != w.episode_id)
+            {
+                return Err(InsomniaError::CorruptRecord("duplicate retention request"));
+            }
+            self.retention_requests
+                .insert(retention.request_id, w.episode_id);
+        }
         let bytes = encode_work(self.owner, &order, &w)?;
         let mut hasher = Sha256::new();
         hasher.update(b"reliquary:insomnia-work-history:v1\\0");
@@ -181,6 +201,37 @@ impl InsomniaStore {
             return Err(InsomniaError::CorruptRecord(
                 "receipt predates current attempt",
             ));
+        }
+        let request = self
+            .work
+            .get(&r.episode_id)
+            .and_then(|work| work.retention.as_ref());
+        if request.map(|binding| binding.request_id)
+            != r.retention.as_ref().map(|outcome| outcome.request_id)
+        {
+            return Err(InsomniaError::ReceiptConflict);
+        }
+        if let Some(saved) = r
+            .retention
+            .as_ref()
+            .and_then(|outcome| outcome.saved.as_ref())
+        {
+            let member = if saved.owner == self.owner {
+                r.memory_ids.contains(&MemoryId(saved.id))
+            } else {
+                let owner: String = saved
+                    .owner
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                request.is_some_and(|binding| binding.phy == Some(saved.owner))
+                    && r.external_memory_refs.iter().any(|reference| {
+                        reference.memory_id == MemoryId(saved.id) && reference.owner_id == owner
+                    })
+            };
+            if !member {
+                return Err(InsomniaError::ReceiptConflict);
+            }
         }
         self.receipts.insert((r.episode_id, r.attempt), r.clone());
         self.project_receipt(r.episode_id);

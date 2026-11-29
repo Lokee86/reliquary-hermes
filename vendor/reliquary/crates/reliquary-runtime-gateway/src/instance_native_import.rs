@@ -1,4 +1,5 @@
 use super::*;
+use crate::instance_observation_reads::ObservationRead;
 use crate::instance_owner::RelMount;
 use reliquary_application::native_import_source::{
     HermesCopiedSourceTurn, HermesCopyScope, HermesCopySourceChange, HermesCopySourceChangeReceipt,
@@ -6,8 +7,112 @@ use reliquary_application::native_import_source::{
     apply_hermes_copy_source_change, native_import_status, read_hermes_archive_range,
     read_hermes_copy_active_message_uids, read_hermes_copy_source, tombstone_hermes_copy,
 };
+use reliquary_owner_session::model::MemoryId;
+use reliquary_owner_session::{MemoryRetentionBinding, MemoryRetentionStatus};
+use sha2::{Digest, Sha256};
 
 impl Instance {
+    pub fn prepare_memory_retention(
+        &self,
+        owner: OwnerId,
+        turn_key: [u8; 32],
+        phy: Option<OwnerId>,
+    ) -> Result<MemoryRetentionBinding, GatewayError> {
+        if let Some(phy) = phy {
+            self.authorize_routed_owners(owner, phy)?;
+            self.with_entity_phy_writer(phy, |_| ())?;
+        }
+        self.with_writable_reliquary(owner, |session| {
+            let mut binding = session.memory_retention_binding([0; 32], phy.map(OwnerId::as_bytes));
+            let mut digest = Sha256::new();
+            digest.update(b"reliquary/live-memory-retention/v1\0");
+            digest.update(binding.owner);
+            digest.update(binding.history_generation);
+            digest.update((self.principal().len() as u64).to_le_bytes());
+            digest.update(self.principal().as_bytes());
+            digest.update(turn_key);
+            binding.request_id = digest.finalize().into();
+            binding
+        })
+    }
+
+    pub fn admit_native_memory_retention(
+        &self,
+        owner: OwnerId,
+        binding: MemoryRetentionBinding,
+        conversation: &str,
+        branch: &str,
+        node: &str,
+    ) -> Result<(), GatewayError> {
+        if let Some(phy) = binding.phy.map(OwnerId::from_bytes) {
+            self.authorize_routed_owners(owner, phy)?;
+            self.with_entity_phy_writer(phy, |_| ())?;
+        }
+        Ok(self.with_rel_writer(owner, |writer| {
+            writer.admit_native_memory_retention(
+                binding,
+                conversation,
+                branch,
+                node,
+                self.principal(),
+            )
+        })??)
+    }
+
+    pub fn memory_retention_status(
+        &self,
+        owner: OwnerId,
+        request: [u8; 32],
+        conversation: Option<&str>,
+    ) -> Result<Option<MemoryRetentionStatus>, GatewayError> {
+        let mount = RelMount::capture(self, owner)?;
+        let (mut status, removal_version) = self.with_reliquary(owner, |session| {
+            (
+                session.memory_retention_status(request, self.principal(), conversation),
+                session.archive_source_removal_version(),
+            )
+        })?;
+        if let Some(MemoryRetentionStatus::Saved { memory }) = &status
+            && memory.owner != owner.as_bytes()
+        {
+            let eligible =
+                self.with_observation_read(OwnerId::from_bytes(memory.owner), true, |read| {
+                    let current = match read {
+                        ObservationRead::Phy(phy) => phy.current_memory(MemoryId(memory.id)),
+                        ObservationRead::PhyWriter(phy) => phy.current_memory(MemoryId(memory.id)),
+                        ObservationRead::Rel(_) => return false,
+                    };
+                    current.ok().is_some_and(|current| {
+                        current.record.revision == memory.revision
+                            && !current.record.archived
+                            && current.record.superseded_by.is_none()
+                    })
+                });
+            if !matches!(eligible, Ok(true)) {
+                status = Some(MemoryRetentionStatus::Unavailable {
+                    reason: "memory_unavailable",
+                });
+            }
+        }
+        self.recheck_archive_removal_version(owner, &mount, removal_version)?;
+        Ok(status)
+    }
+
+    pub fn copied_import_destination(
+        &self,
+        owner: OwnerId,
+        import: &str,
+    ) -> Result<Option<OwnerId>, GatewayError> {
+        let destination = self
+            .with_reliquary(owner, |reader| reader.copied_import_destination(import))??
+            .flatten()
+            .map(OwnerId::from_bytes);
+        if let Some(phy) = destination {
+            self.authorize_ego_phy(phy)?;
+        }
+        Ok(destination)
+    }
+
     pub fn stage_native_import(
         &self,
         owner: OwnerId,

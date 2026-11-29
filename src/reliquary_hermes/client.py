@@ -580,6 +580,22 @@ class HostClient:
         except ContractError:
             raise HostUnavailable("invalid_source_status") from None
 
+    def memory_retention(self, session_id, operation, **fields):
+        discovery = self._read_discovery()
+        if discovery is None:
+            raise HostUnavailable("host_unavailable")
+        body = canonical({"profile_id": self._profile_id, "principal_id": self._principal_id,
+                          "session_id": identifier(session_id),
+                          "memory_retention": {"operation": operation, **fields}})
+        result = decode(self._exchange(discovery, "/v1/source/status", body,
+                                      time.monotonic() + _CONNECT_SECONDS + _REQUEST_SECONDS))
+        if (result is None and operation == "status" and
+                (self._state_dir / "source-outbox-v1.sqlite3").is_file()):
+            from .outbox import SourceOutbox
+            result = SourceOutbox(self._state_dir, self._profile_id, self._principal_id).pending_memory_retention(
+                session_id, bytes(fields["request_id"]))
+        return result
+
     def deliver_source_job(self, job) -> str:
         """Deliver only scoped durable outbox work and verify the exact receipt."""
         if job._scope != (self._profile_id, self._principal_id):
@@ -595,6 +611,8 @@ class HostClient:
             view = source_document(source)
             arguments = {"snapshot_digest": job.snapshot.snapshot_digest,
                          "source_json": canonical(view).decode("utf-8")}
+            if job.memory_retention is not None:
+                arguments["memory_retention"] = job.memory_retention
         elif job.kind == "terminal":
             if job.reason != "delete":
                 raise HostUnavailable("source_removal_authority_unavailable")

@@ -128,24 +128,33 @@ impl RelSession {
         import_id: &str,
         destination: Option<[u8; 16]>,
     ) -> Result<bool, OwnerSessionError> {
+        let Some(expected) = self.copied_import_destination(import_id)? else {
+            return Ok(false);
+        };
+        if destination != expected {
+            return Err(OwnerSessionError::ManagementConflict);
+        }
+        Ok(expected.is_some())
+    }
+
+    pub fn copied_import_destination(
+        &self,
+        import_id: &str,
+    ) -> Result<Option<Option<[u8; 16]>>, OwnerSessionError> {
         let Some(ImportEpochStatus::Open(start) | ImportEpochStatus::Completed { start, .. }) =
             self.import_status(import_id)
         else {
             return Err(OwnerSessionError::ManagementMissing);
         };
-        if start.source_format == reliquary_archive::HERMES_COPIED_SOURCE_FORMAT {
-            let key = super::decode_import_key(&start.import_key)
-                .ok_or(OwnerSessionError::ManagementConflict)?;
-            let expected = self
-                .native_import_receipt(&key)?
-                .ok_or(OwnerSessionError::ManagementConflict)?
-                .copied_source_phy;
-            if destination != expected {
-                return Err(OwnerSessionError::ManagementConflict);
-            }
-            return Ok(expected.is_some());
+        if start.source_format != reliquary_archive::HERMES_COPIED_SOURCE_FORMAT {
+            return Ok(None);
         }
-        Ok(false)
+        let key = super::decode_import_key(&start.import_key)
+            .ok_or(OwnerSessionError::ManagementConflict)?;
+        let receipt = self
+            .native_import_receipt(&key)?
+            .ok_or(OwnerSessionError::ManagementConflict)?;
+        Ok(Some(receipt.copied_source_phy))
     }
 
     /// Read the active profile pinned to the import, including after settlement.

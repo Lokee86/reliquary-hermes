@@ -17,6 +17,16 @@ pub(crate) fn process_claim(
     import_id: Option<&str>,
     ownership: Option<&SharedEndpoint>,
 ) -> Result<bool, GatewayError> {
+    let phy = if claim
+        .work
+        .retention
+        .as_ref()
+        .is_some_and(|request| request.phy.is_none())
+    {
+        None
+    } else {
+        phy
+    };
     let destination = phy.map(OwnerId::as_bytes);
     let hold = |claim: &RelInsomniaClaimInput, reason: &str, payload: Option<Vec<u8>>| {
         if let Some(import_id) = import_id {
@@ -34,6 +44,18 @@ pub(crate) fn process_claim(
         }
         Ok(false)
     };
+    if claim
+        .work
+        .retention
+        .as_ref()
+        .is_some_and(|retention| retention.phy != destination)
+    {
+        return hold(
+            &claim,
+            "explicit Memory destination changed",
+            claim.work.held_payload.clone(),
+        );
+    }
     let extraction = match claim.work.held_payload.as_deref() {
         Some(payload) if import_id.is_some() => {
             NativeInsomniaExtraction::reopen_import_checkpoint(&claim, destination, payload)

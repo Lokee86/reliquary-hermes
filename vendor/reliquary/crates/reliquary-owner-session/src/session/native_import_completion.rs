@@ -285,7 +285,7 @@ impl RelSession {
             let work = self.insomnia.work(work_id).ok_or_else(|| {
                 OwnerSessionError::Record("import Episode has no durable Insomnia work".into())
             })?;
-            if work.priority != InsomniaPriority::Import
+            if !work.is_import_work()
                 || work.state != reliquary_insomnia_store::InsomniaWorkState::Complete
             {
                 return Err(OwnerSessionError::Record(

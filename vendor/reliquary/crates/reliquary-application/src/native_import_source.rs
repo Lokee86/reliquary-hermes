@@ -199,6 +199,7 @@ pub struct NativeImportPlan {
     conversations: Vec<ImportedConversation>,
     turns: Vec<(TurnInput, Branch)>,
     episodes: Vec<NativeImportEpisode>,
+    retention: Option<(reliquary_owner_session::MemoryRetentionBinding, String)>,
 }
 
 impl NativeImportPlan {
@@ -258,6 +259,7 @@ impl NativeImportPlan {
             conversations: plan.conversations,
             turns: plan.turns,
             episodes: plan.episodes,
+            retention: None,
         })
     }
 

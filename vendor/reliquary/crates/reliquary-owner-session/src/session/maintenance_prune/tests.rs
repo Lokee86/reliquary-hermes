@@ -549,6 +549,7 @@ fn rel_terminal_memory_prune_reclaims_body_embedded_in_grouped_insomnia_carrier(
                 freshness_birth_turn: Some(writer.read_session().rel_turn_count()),
                 freshness_policy_version: Some(1),
                 freshness_birth_memory_ids: vec![old_id.0, successor_id.0],
+                retention: None,
             },
             completion_at,
         )

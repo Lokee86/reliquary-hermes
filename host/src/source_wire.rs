@@ -3,7 +3,9 @@ use crate::{
     service_http::{HttpError, INVALID, hex},
     service_protocol::{PROTOCOL_VERSION, decode, valid_id},
 };
-use reliquary_memory::{HermesCopiedAuthor, HermesCopiedMessage, HermesCopiedRole, OwnerId};
+use reliquary_memory::{
+    HermesCopiedAuthor, HermesCopiedMessage, HermesCopiedRole, MemoryRetentionBinding, OwnerId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
@@ -104,6 +106,8 @@ impl SourceRequest {
 struct SnapshotArguments {
     snapshot_digest: String,
     source_json: String,
+    #[serde(default)]
+    memory_retention: Option<MemoryRetentionBinding>,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +171,7 @@ pub(crate) struct Snapshot {
     pub(crate) evidence: Vec<Evidence>,
     pub(crate) messages: Vec<HermesCopiedMessage>,
     pub(crate) turn_author: Option<TurnAuthor>,
+    pub(crate) memory_retention: Option<MemoryRetentionBinding>,
 }
 
 #[derive(Deserialize)]
@@ -228,7 +233,9 @@ impl Snapshot {
             &request.session_id,
             &request.principal_id,
         )?;
-        if request.operation.is_manual() && snapshot.turn_author.is_some() {
+        if request.operation.is_manual()
+            && (snapshot.turn_author.is_some() || snapshot.memory_retention.is_some())
+        {
             return Err(INVALID);
         }
         Ok(snapshot)
@@ -314,6 +321,7 @@ impl Snapshot {
             evidence,
             messages,
             turn_author: view.turn_author,
+            memory_retention: arguments.memory_retention,
         })
     }
 }

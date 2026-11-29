@@ -82,21 +82,27 @@ def hosted_model(dimensions, *, perception=None, embed=None, decide=None, comple
 
         def conversation(self, raw, text):
             header = {"id": "live-fixture", "created": 1, "model": raw["model"]}
-            message = {"role": "assistant", "content": text}
+            answer = text(raw) if callable(text) else text
+            message = {"role": "assistant", "content": answer} if isinstance(answer, str) else answer
+            invoked = bool(message.get("tool_calls"))
+            finish = "tool_calls" if invoked else "stop"
             usage = {"prompt_tokens": 100, "completion_tokens": 4, "total_tokens": 104}
             if raw.get("stream"):
+                if invoked:
+                    message = {**message, "tool_calls": [
+                        {"index": i, **call} for i, call in enumerate(message["tool_calls"])]}
                 chunks = [
                     {**header, "object": "chat.completion.chunk",
                      "choices": [{"index": 0, "delta": message, "finish_reason": None}]},
                     {**header, "object": "chat.completion.chunk", "usage": usage,
-                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
                 ]
                 data = ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
                         + "data: [DONE]\n\n").encode()
                 content_type = "text/event-stream"
             else:
                 data = canonical({**header, "object": "chat.completion", "usage": usage,
-                                  "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})
+                                  "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
                 content_type = "application/json"
             self.send_response(200)
             self.send_header("Content-Type", content_type)

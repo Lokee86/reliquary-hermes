@@ -278,6 +278,7 @@ impl RelSession {
                         })
                         .collect(),
                     rejected_count: completion.rejected_count,
+                    retention: completion.retention,
                 }))
             })?;
         if freshness

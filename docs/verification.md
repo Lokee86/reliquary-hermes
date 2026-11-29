@@ -94,6 +94,10 @@ The signed `test_native_active_phy_observation_uses_ordinary_mixed_recall` proce
 
 With Core `da03bac76282152e778f52403b51cd103217d68c` and the audited Hermes SDK, both signed cases passed in 18.79 seconds. The focused registry switch test, all four selected-return cases, all three copied-source cases, and 127 Python protocol and client tests passed. The signed cases also confirmed byte-for-byte preservation of the read-only active PHY.
 
+## Explicit Memory tool
+
+Use the locked host and CLI in `HP03_HOST_BINARY` and `HP03_RELIQUARY_CLI`. Point `HP_PHY_LIVE_CAPTURE_HERMES_CHECKOUT` to the existing disposable live-attribution checkout and `EGO_STOCK_HERMES_CHECKOUT` to an unmodified supported stock checkout. In `tests/test_automatic_phy_memory.py`, the `explicit-live-admission` case makes an ordinary chat model call the tool, observes a pending result, and reopens the saved receipt. The `stock-no-explicit` case checks the outgoing chat schema. The outbox fixture covers delayed arrival with repeated text and invalidation of the pending handle. [Live fixture](../tests/test_automatic_phy_memory.py) · [Outbox fixture](../tests/test_hp04_outbox.py)
+
 ## Automatic personal-memory publication
 
 Run `tests/test_automatic_phy_memory.py` with `HP03_HOST_BINARY`, `HP03_RELIQUARY_CLI` and `HP_INFERENCE_HERMES_CHECKOUT`. The signed switch case stages a receipt before configuring its native embedding route. The signed tests use disposable REL and PHY files and deterministic structured model responses. They cover delivery after a switch, restart between staging and processing, mixed recall after another chat attaches, stable IDs, and explicit holds for unknown, bot and foreign authors.

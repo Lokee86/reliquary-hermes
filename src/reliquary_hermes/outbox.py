@@ -9,6 +9,7 @@ import stat
 import time
 
 from .source import SourceSnapshot
+from .memory_retention import binding as memory_binding
 from .validation import MAX_WIRE_BYTES, canonical, choice, content_digest, decode, identifier, integer, obj, require, sequence
 
 
@@ -58,6 +59,7 @@ class SourceJob:
     manual_owner_id: str | None = None
     manual_phy_id: str | None = None
     removal_json: bytes | None = field(default=None, repr=False)
+    memory_retention: dict | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,14 @@ class SourceCursor:
     snapshot_digest: str | None
     last_message_uid: str | None
 
+
+_RETENTION_SCHEMA = """CREATE TABLE memory_retention (
+    profile TEXT NOT NULL, principal TEXT NOT NULL, session TEXT NOT NULL,
+    turn TEXT NOT NULL, generation INTEGER NOT NULL,
+    binding BLOB NOT NULL, request_id BLOB NOT NULL, job_key TEXT,
+    PRIMARY KEY(profile, principal, session, turn),
+    UNIQUE(profile, principal, session, request_id)
+) WITHOUT ROWID"""
 
 _SCHEMA = (
     """CREATE TABLE source_state (
@@ -160,8 +170,10 @@ class SourceOutbox:
                 for statement in _SCHEMA:
                     db.execute(statement)
                 db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
-                db.execute("PRAGMA user_version = 6")
-            elif application != _APPLICATION_ID or not 1 <= version <= 6:
+                db.execute("ALTER TABLE source_jobs ADD COLUMN memory_retention BLOB")
+                db.execute(_RETENTION_SCHEMA)
+                db.execute("PRAGMA user_version = 7")
+            elif application != _APPLICATION_ID or not 1 <= version <= 7:
                 raise SourceOutboxError(UNAVAILABLE)
             elif version < 5:
                 if version == 1:
@@ -178,6 +190,10 @@ class SourceOutbox:
                 db.execute("ALTER TABLE source_jobs ADD COLUMN manual_phy_id TEXT")
             if 1 <= version < 6:
                 _upgrade_removal_queue(db)
+            if 1 <= version < 7:
+                db.execute("ALTER TABLE source_jobs ADD COLUMN memory_retention BLOB")
+                db.execute(_RETENTION_SCHEMA)
+                db.execute("PRAGMA user_version = 7")
 
     @contextmanager
     def _transaction(self, *, write=False):
@@ -210,7 +226,7 @@ class SourceOutbox:
         )
 
     def _key(self, kind, session_id, generation, snapshot_digest=None, lease_id=None, fence_epoch=None,
-             manual_owner_id=None, manual_phy_id=None):
+             manual_owner_id=None, manual_phy_id=None, memory_retention=None):
         parts = ["hermes-source-outbox-v1", *self._scope, session_id, kind, generation, snapshot_digest]
         if lease_id is not None:
             parts.extend(("reconcile", lease_id, fence_epoch))
@@ -218,7 +234,48 @@ class SourceOutbox:
             parts.extend(("manual", manual_owner_id))
             if manual_phy_id is not None:
                 parts.append(manual_phy_id)
+        if memory_retention is not None:
+            parts.extend(("memory_retention", memory_retention))
         return content_digest(parts)
+
+    def record_memory_retention(self, session_id, turn_id, binding):
+        session, turn = identifier(session_id), identifier(turn_id)
+        binding = memory_binding(binding)
+        payload = canonical(binding)
+        with self._transaction(write=True) as db:
+            generation, terminal = self._state(db, session)
+            if terminal is not None or self._pending_removal(db, session):
+                raise SourceOutboxError(REMOVAL_PENDING)
+            db.execute(
+                "INSERT OR IGNORE INTO memory_retention VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (*self._scope, session, turn, generation, payload, bytes(binding["request_id"])),
+            )
+            previous = db.execute(
+                "SELECT binding, generation FROM memory_retention WHERE profile=? AND principal=? AND session=? AND turn=?",
+                (*self._scope, session, turn),
+            ).fetchone()
+            if (previous is None or previous["binding"] != payload or
+                    previous["generation"] != generation):
+                raise SourceOutboxError(STALE)
+
+    def pending_memory_retention(self, session_id, request_id):
+        session = identifier(session_id)
+        with self._transaction() as db:
+            intent = db.execute(
+                """SELECT r.generation, r.job_key, j.key, j.receipt FROM memory_retention r
+                   LEFT JOIN source_jobs j ON r.job_key=j.key
+                   WHERE r.profile=? AND r.principal=? AND r.session=? AND r.request_id=?""",
+                (*self._scope, session, request_id),
+            ).fetchone()
+            if intent is None:
+                return None
+            generation, terminal = self._state(db, session)
+            if (terminal is not None or generation != intent["generation"] or
+                    self._pending_removal(db, session) or
+                    intent["receipt"] is not None or
+                    (intent["job_key"] is not None and intent["key"] is None)):
+                return {"status": "unavailable", "reason": "source_unavailable"}
+            return {"status": "pending_source"}
 
     def generation(self, session_id: str) -> int:
         with self._transaction() as db:
@@ -285,7 +342,7 @@ class SourceOutbox:
             return generation, "source_reconciliation_required" if generation and rewound is None else None
 
     def enqueue(self, snapshot: SourceSnapshot, *, generation: int, lease_id: str | None = None,
-                fence_epoch: int | None = None) -> str:
+                fence_epoch: int | None = None, retention_turn=None) -> str:
         """Persist a current snapshot for an exact adapter generation."""
         require(type(snapshot) is SourceSnapshot, "invalid_source_snapshot")
         require(snapshot.profile_id == self._scope[0], "source_scope_mismatch")
@@ -298,7 +355,6 @@ class SourceOutbox:
         if fence_epoch is not None:
             fence_epoch = integer(fence_epoch, 1, _MAX_GENERATION)
         require((lease_id is None) == (fence_epoch is None), "invalid_reconciliation_candidate")
-        key = self._key("snapshot", session, generation, snapshot.snapshot_digest, lease_id, fence_epoch)
         with self._transaction(write=True) as db:
             current, terminal = self._state(db, session)
             if terminal is not None:
@@ -306,6 +362,18 @@ class SourceOutbox:
             if self._pending_removal(db, session):
                 raise SourceOutboxError(REMOVAL_PENDING)
             if current != generation:
+                raise SourceOutboxError(STALE)
+            intent = None
+            if retention_turn is not None:
+                intent = db.execute(
+                    "SELECT binding, job_key FROM memory_retention "
+                    "WHERE profile=? AND principal=? AND session=? AND turn=? AND generation=?",
+                    (*self._scope, session, retention_turn, generation),
+                ).fetchone()
+            retention = memory_binding(decode(intent["binding"])) if intent is not None else None
+            key = self._key("snapshot", session, generation, snapshot.snapshot_digest,
+                            lease_id, fence_epoch, memory_retention=retention)
+            if intent is not None and intent["job_key"] not in {None, key}:
                 raise SourceOutboxError(STALE)
             if db.execute("SELECT 1 FROM source_jobs WHERE key=?", (key,)).fetchone():
                 return key
@@ -335,11 +403,16 @@ class SourceOutbox:
             self._ensure_state(db, session)
             db.execute(
                 """INSERT INTO source_jobs(key, profile, principal, session, generation, kind,
-                   payload, snapshot_digest, last_message_uid, lease_id, fence_epoch, manual_owner_id)
-                   VALUES (?, ?, ?, ?, ?, 'snapshot', ?, ?, ?, ?, ?, NULL)""",
+                   payload, snapshot_digest, last_message_uid, lease_id, fence_epoch, manual_owner_id, memory_retention)
+                   VALUES (?, ?, ?, ?, ?, 'snapshot', ?, ?, ?, ?, ?, NULL, ?)""",
                 (key, *self._scope, session, generation, payload, snapshot.snapshot_digest, last_uid,
-                 lease_id, fence_epoch),
+                 lease_id, fence_epoch, intent["binding"] if intent is not None else None),
             )
+            if intent is not None:
+                db.execute(
+                    "UPDATE memory_retention SET job_key=? WHERE profile=? AND principal=? AND session=? AND turn=?",
+                    (key, *self._scope, session, retention_turn),
+                )
         return key
 
     def enqueue_manual(self, snapshot: SourceSnapshot, *, owner_id: str, phy_id: str | None = None) -> str:
@@ -651,14 +724,16 @@ class SourceOutbox:
                 require(kind == "snapshot", "invalid_source_job")
             job_digest = (content_digest(rewind_arguments(decode(payload))) if kind == "rewind"
                           else row["snapshot_digest"])
+            retention = memory_binding(decode(row["memory_retention"])) if row["memory_retention"] is not None else None
             require(row["key"] == self._key(kind, session, generation, job_digest,
                                             lease_id if fence_epoch is not None else None,
-                                            fence_epoch, manual_owner, manual_phy), "invalid_source_job")
+                                            fence_epoch, manual_owner, manual_phy, retention), "invalid_source_job")
         except ValueError:
             raise SourceOutboxError(UNAVAILABLE) from None
         return SourceJob(kind, row["key"], session, generation, snapshot,
                          payload if kind == "snapshot" else None, row["reason"], self._scope,
-                         lease_id, fence_epoch, manual_owner, manual_phy, payload if kind == "rewind" else None)
+                         lease_id, fence_epoch, manual_owner, manual_phy,
+                         payload if kind == "rewind" else None, retention)
 
     def _job_receipt(self, db, job):
         if job._scope != self._scope or (job.kind == "terminal" and job.reason == "archive"):

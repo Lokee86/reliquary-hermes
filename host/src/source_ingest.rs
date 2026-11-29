@@ -524,6 +524,9 @@ impl SourceService {
                 return Err(UNRECONCILED);
             };
             if skip == snapshot.messages.len() {
+                if snapshot.memory_retention.is_some() {
+                    return Err(UNRECONCILED);
+                }
                 let evidence = accepted.receipt.ok_or(UNAVAILABLE)?;
                 self.store
                     .write_receipt(path, &request.idempotency_key, evidence)?;
@@ -1053,9 +1056,16 @@ fn copied_plan(
         None => NativeImportPlan::from_hermes_copy(native),
     }
     .map_err(|_| INVALID)?;
-    match destination {
+    let uid = verified.map(|author| author.message_uid);
+    let plan = match destination {
         Some(phy) => plan
-            .bind_hermes_live_source(phy, verified.map(|author| author.message_uid))
+            .bind_hermes_live_source(phy, uid.clone())
+            .map_err(|_| INVALID)?,
+        None => plan,
+    };
+    match snapshot.memory_retention {
+        Some(binding) => plan
+            .bind_memory_retention(binding, uid.ok_or(FORBIDDEN)?)
             .map_err(|_| INVALID),
         None => Ok(plan),
     }
@@ -1097,6 +1107,12 @@ fn verify_key(request: &SourceRequest, digest: Option<&str>) -> Result<(), HttpE
         if let Some(phy) = &request.expected_phy_id {
             parts.push(json!(phy));
         }
+    }
+    if let Some(retention) = request.arguments.get("memory_retention") {
+        if request.operation != SourceAction::Snapshot || retention.is_null() {
+            return Err(INVALID);
+        }
+        parts.extend([json!("memory_retention"), retention.clone()]);
     }
     let raw = serde_json::to_vec(&parts).map_err(|_| INVALID)?;
     if request.idempotency_key != hex(&Sha256::digest(raw)) {

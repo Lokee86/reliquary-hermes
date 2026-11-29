@@ -8,11 +8,46 @@ impl InsomniaStore {
         priority: InsomniaPriority,
         now: i64,
     ) -> Result<(InsomniaWork, bool), InsomniaError> {
+        self.queue_with_retention(c, order, priority, now, None)
+    }
+
+    pub fn queue_with_retention(
+        &mut self,
+        c: &mut Container,
+        order: AcceptedEpisodeOrder,
+        priority: InsomniaPriority,
+        now: i64,
+        retention: Option<MemoryRetention>,
+    ) -> Result<(InsomniaWork, bool), InsomniaError> {
         self.check_owner(c)?;
         validate_order(&order)?;
         self.accept_order(&order)?;
-        if let Some(w) = self.work.get(&order.episode_id) {
-            return Ok((w.clone(), false));
+        if let Some(request) = &retention
+            && self.retention_work(request.request_id).is_some_and(|work| {
+                work.episode_id != order.episode_id || work.retention.as_ref() != Some(request)
+            })
+        {
+            return Err(InsomniaError::ReceiptConflict);
+        }
+        if let Some(existing) = self.work.get(&order.episode_id) {
+            let mut work = existing.clone();
+            if let Some(request) = retention {
+                match &work.retention {
+                    Some(old) if old != &request => return Err(InsomniaError::ReceiptConflict),
+                    Some(_) => {}
+                    None => {
+                        work.retention = Some(request);
+                        if matches!(
+                            work.state,
+                            InsomniaWorkState::Pending | InsomniaWorkState::Failed
+                        ) {
+                            work.priority = InsomniaPriority::ImmediateLive;
+                        }
+                        return self.persist_changed(c, work).map(|work| (work, true));
+                    }
+                }
+            }
+            return Ok((work, false));
         }
         let latest_receipt = self
             .receipts
@@ -36,6 +71,7 @@ impl InsomniaStore {
             held_payload: None,
             updated_at_ns: latest_receipt.as_ref().map_or(now, |r| r.completed_at_ns),
             revision: 1,
+            retention,
         };
         self.persist_work(c, &order, w.clone())?;
         Ok((w, true))

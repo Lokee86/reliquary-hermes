@@ -29,6 +29,7 @@ pub(super) fn grouped_completion_receipt(
             })
             .collect(),
         rejected_count: completion.rejected_count,
+        retention: completion.retention.clone(),
     }
 }
 

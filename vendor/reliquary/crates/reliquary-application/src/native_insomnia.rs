@@ -36,6 +36,9 @@ pub fn extract_native_insomnia_with_ownership<E: GeneralEndpoint + Clone + 'stat
 ) -> Result<NativeInsomniaExtraction, String> {
     let model = endpoint.model().to_owned();
     let mut extractor = InsomniaModelExtractor::new(endpoint);
+    if let Some(retention) = &claim.work.retention {
+        extractor = extractor.with_retention_anchor(retention.node_id.clone());
+    }
     if let Some(ownership) = ownership {
         extractor = extractor.with_ownership_endpoint(ownership);
     }

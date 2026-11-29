@@ -229,6 +229,7 @@ fn suspended_import_checkpoint_replays_large_native_dream_population() {
                 freshness_birth_turn: Some(writer.read_session().rel_turn_count()),
                 freshness_policy_version: Some(1),
                 freshness_birth_memory_ids: vec![sibling_id.0, id.0],
+                retention: None,
             },
             204,
             &[],

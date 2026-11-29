@@ -5,6 +5,7 @@ use std::fmt;
 
 const WORK_MAGIC: &[u8; 8] = b"RELINSW1";
 const WORK_MAGIC_V2: &[u8; 8] = b"RELINSW2";
+const RETENTION_V1: &[u8; 8] = b"RELRET01";
 const RECEIPT_MAGIC: &[u8; 8] = b"RELINSR1";
 pub const MAX_RECEIPT_IDS: usize = 100_000;
 pub const MAX_RECEIPT_TEXT_BYTES: usize = 4096;
@@ -50,6 +51,29 @@ pub struct AcceptedEpisodeOrder {
     pub start_node_id: String,
 }
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRetention {
+    pub request_id: [u8; 32],
+    pub node_id: String,
+    pub history_generation: [u8; 32],
+    pub phy: Option<[u8; 16]>,
+    pub copied_source: Option<[u8; 32]>,
+    pub native_branch: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RetainedMemory {
+    pub owner: [u8; 16],
+    pub id: [u8; 32],
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRetentionOutcome {
+    pub request_id: [u8; 32],
+    pub saved: Option<RetainedMemory>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InsomniaWork {
     pub episode_id: EpisodeId,
     pub priority: InsomniaPriority,
@@ -64,7 +88,19 @@ pub struct InsomniaWork {
     pub held_payload: Option<Vec<u8>>,
     pub updated_at_ns: i64,
     pub revision: u64,
+    #[serde(default)]
+    pub retention: Option<MemoryRetention>,
 }
+impl InsomniaWork {
+    pub fn is_import_work(&self) -> bool {
+        self.priority == InsomniaPriority::Import
+            || self
+                .retention
+                .as_ref()
+                .is_some_and(|request| request.copied_source.is_some())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AcceptedCompletionState {
     pub episode_id: EpisodeId,
@@ -76,6 +112,8 @@ pub struct AcceptedCompletionState {
     pub memory_ids: Vec<MemoryId>,
     pub external_memory_refs: Vec<ExternalMemoryRef>,
     pub rejected_count: u32,
+    #[serde(default)]
+    pub retention: Option<MemoryRetentionOutcome>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompletionCheck {
@@ -134,6 +172,8 @@ pub struct InsomniaStore {
     work_history_digests: BTreeMap<EpisodeId, [u8; 32]>,
     orders: BTreeMap<EpisodeId, AcceptedEpisodeOrder>,
     receipts: BTreeMap<(EpisodeId, u32), AcceptedCompletionState>,
+    #[serde(default)]
+    retention_requests: BTreeMap<[u8; 32], EpisodeId>,
 }
 
 mod completion;

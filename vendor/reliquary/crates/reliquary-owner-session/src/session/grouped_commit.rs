@@ -46,7 +46,7 @@ impl RelSession {
         &mut self,
         container: &mut Container,
         token: InsomniaLeaseToken,
-        completion: GroupedInsomniaCompletion,
+        mut completion: GroupedInsomniaCompletion,
         now_ns: i64,
         routed_receipts: &[RoutedUserMemoryReceipt],
         import_id: Option<&str>,
@@ -105,7 +105,9 @@ impl RelSession {
         let episode_id = WorkEpisodeId(completion.episode_id);
         let key = (episode_id, completion.attempt);
         if let Some(accepted) = self.grouped_completions.get(&key) {
-            return if self.load_grouped_completion(key, accepted)?.as_ref() == &completion {
+            let retained = self.load_grouped_completion(key, accepted)?;
+            completion.retention = retained.retention.clone();
+            return if retained.as_ref() == &completion {
                 Ok(CompletionCheck::AlreadyAccepted)
             } else {
                 Err(OwnerSessionError::Insomnia(InsomniaError::ReceiptConflict))
@@ -128,7 +130,7 @@ impl RelSession {
                 || self
                     .insomnia
                     .work(episode_id)
-                    .is_none_or(|work| work.priority != InsomniaPriority::Import))
+                    .is_none_or(|work| !work.is_import_work()))
         {
             return Err(OwnerSessionError::Record(
                 "import-scoped completion requires import-priority Archive work".into(),
@@ -174,6 +176,8 @@ impl RelSession {
             ));
         }
 
+        completion.retention =
+            self.retention_completion(archive_episode, &completion, routed_receipts)?;
         let receipt = grouped_completion_receipt(&completion);
         let birth_ids = completion
             .memory_records

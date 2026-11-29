@@ -59,6 +59,31 @@ def test_pending_snapshot_and_receipt_survive_reopen(tmp_path):
         assert db.execute("SELECT payload FROM source_jobs").fetchone() == (None,)
 
 
+def test_explicit_memory_tags_only_its_delayed_capture_after_reopen(tmp_path):
+    session = "session-a"
+    binding = {"request_id": [1] * 32, "owner": [2] * 16, "history_generation": [3] * 32,
+               "phy": None}
+    queue(tmp_path).record_memory_retention(session, "requesting-turn", binding)
+    reopened = queue(tmp_path)
+    request_id = bytes(binding["request_id"])
+    assert reopened.pending_memory_retention(session, request_id) == {"status": "pending_source"}
+    earlier = snapshot(uid="earlier")
+    target = snapshot(uid="target")
+    unrelated = reopened.enqueue(earlier, generation=0, retention_turn="earlier-turn")
+    key = reopened.enqueue(target, generation=0, retention_turn="requesting-turn")
+    assert reopened.enqueue(target, generation=0, retention_turn="requesting-turn") == key
+    assert key != unrelated
+    job = reopened.next_job(session)
+    assert job.idempotency_key == unrelated and job.memory_retention is None
+    assert reopened.acknowledge(job, RECEIPT)
+    job = queue(tmp_path).next_job(session)
+    assert job.idempotency_key == key and job.memory_retention == binding
+    assert job.snapshot == target
+    reopened.invalidate(session)
+    assert reopened.pending_memory_retention(session, request_id) == {
+        "status": "unavailable", "reason": "source_unavailable"}
+
+
 def test_invalidation_fences_older_work_and_coalesces_pending_fences(tmp_path):
     feed = queue(tmp_path)
     source = snapshot()
@@ -364,6 +389,8 @@ def test_v4_pending_manual_import_reopens_with_its_legacy_key(tmp_path):
     with closing(sqlite3.connect(tmp_path / "source-outbox-v1.sqlite3")) as db:
         db.execute("ALTER TABLE source_jobs DROP COLUMN manual_phy_id")
         db.execute("DROP TABLE source_removal_cursor")
+        db.execute("ALTER TABLE source_jobs DROP COLUMN memory_retention")
+        db.execute("DROP TABLE memory_retention")
         db.execute("PRAGMA user_version = 4")
         db.commit()
 

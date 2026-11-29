@@ -53,6 +53,7 @@ fn grouped_memory_publication_has_no_queryable_interior_cut() {
         freshness_birth_turn: None,
         freshness_policy_version: None,
         freshness_birth_memory_ids: vec![],
+        retention: None,
     };
     let stored = StoredGroupedCompletion::from_admitted(completion, None).unwrap();
     let completions = [((WorkEpisodeId([3; 32]), 1), stored)]

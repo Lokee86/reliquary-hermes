@@ -122,6 +122,10 @@ Runtime lifecycle uses the existing authenticated, instance-bound loopback trans
 
 Expiry durably records an unclean runtime and establishes a fence for each affected integration source scope. A replacement runtime sees the required recovery scopes and their fence epochs. Only the current lease for that scope can supply reconciliation evidence for the observed epoch. A clean detach releases only its exact lease. The host begins graceful shutdown when a clean detach leaves neither live leases nor unresolved crash fences.
 
+## Explicit Memory binding
+
+The signed source status route accepts a `memory_retention` operation alongside the existing profile, principal, and session fields. `prepare` takes the current Hermes runtime lease and the SHA-256 key derived from the trusted turn admission. It returns the request ID, recording owner, history generation, and eligible PHY. The adapter records those fields in its outbox and sends them with the exact completed source snapshot. `status` takes the opaque request ID and reads its outcome under the original session binding. [Service workflow](local-service.md#explicit-memory-requests)
+
 ## HP04 private source adapter
 
 The provider admits new automatic snapshots only when the owned Hermes row carries native original-creation and root provenance beyond the profile enrollment cutoff. Legacy and restored rows cannot gain that proof on resume. The normal Hermes egress callback supplies copied bytes, original timestamps and logical message IDs. Existing outbox jobs retain their original session, generation and digest.
