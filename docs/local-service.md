@@ -212,7 +212,7 @@ Use `/identity <replacement text>` to preview a change to the active Identity. T
 
 ## Memory context retrieval
 
-Enable `RELIQUARY_HERMES_MEMORY_CONTEXT=1` for a stock Hermes profile using Chat Completions. The provider's prefetch supplies a short availability notice. The agent asks general questions through `memory_context_retrieval` and receives an attributed package in the outgoing model request. The package can provide exact Archive, Echo, Memory and Graph follow-ups for that turn. An earlier package ID is an optional input to a later Context request in the same conversation.
+Context retrieval is the default for stock Hermes Chat Completions. The provider's prefetch supplies a short availability notice. The agent asks general questions through `memory_context_retrieval` and receives an attributed package in the outgoing model request. The package can provide exact Archive, Echo, Memory and Graph follow-ups for that turn. An earlier package ID is an optional input to a later Context request in the same conversation. Each new turn starts with the general memory tool alone. Other stock transports that expose tools through the Hermes middleware use the direct memory tools. Set `RELIQUARY_HERMES_MEMORY_CONTEXT=0` to select direct recall explicitly.
 
 The plugin uses the stock `llm_execution` middleware and the selected MemoryProvider. It retains the model handoff status under the profile's Reliquary state so Core can replay the accepted-use receipt after a restart. The existing direct mode is selected by the absence of the opt-in. [Protocol](protocol.md#context-retrieval)
 

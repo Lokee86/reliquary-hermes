@@ -38,7 +38,7 @@ def register(context):
     if callable(register_memory_provider):
         provider = ReliquaryMemoryProvider()
         register_middleware = getattr(context, "register_middleware", None)
-        if os.environ.get("RELIQUARY_HERMES_MEMORY_CONTEXT") == "1" and callable(register_middleware):
+        if os.environ.get("RELIQUARY_HERMES_MEMORY_CONTEXT", "1") == "1" and callable(register_middleware):
             from .memory_context import ContextRecall
 
             recall = ContextRecall(provider)

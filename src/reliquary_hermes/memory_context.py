@@ -11,6 +11,7 @@ CONTEXT = "memory_context_retrieval"
 EXACT = {"archive_read": "archive", "echo_read": "echo",
          "memory_read": "memory", "memory_traverse": "traverse"}
 TOOL_NAMES = {CONTEXT, *EXACT}
+DIRECT_TOOLS = {"memory_query", "refine_query", "traverse_graph"}
 _MARKER = "reliquary_context_pending"
 _NOTICE = "Information relevant to this prompt may be available in memory."
 
@@ -39,6 +40,10 @@ def schemas():
 class ContextRecall:
     def __init__(self, provider):
         self.provider = provider
+        self._route = None
+
+    def is_direct_turn(self, session, turn):
+        return self._route == (session, turn, False)
 
     def call(self, session, turn, action, *, explicit=False):
         provider = self.provider
@@ -79,14 +84,23 @@ class ContextRecall:
             return _unavailable()
 
     def execute(self, request, next_call, session_id, api_mode, **_):
-        tools = request.get("tools")
-        if not isinstance(tools, list) or CONTEXT not in {_tool_name(tool) for tool in tools}:
+        tool_config = request.get("toolConfig")
+        tools = (tool_config if isinstance(tool_config, dict) else request).get("tools")
+        if not isinstance(tools, list) or not (TOOL_NAMES | DIRECT_TOOLS).intersection(map(_tool_name, tools)):
             return next_call(request)
+        supports_context = api_mode == "chat_completions" and isinstance(request.get("messages"), list)
         with self.provider._lock:
             own_session, turn = self.provider._session_id, self.provider._turn_id
+            if session_id and session_id == own_session:
+                if self._route is None or self._route[:2] != (session_id, turn):
+                    # Keep one retrieval path for the turn, including provider retries.
+                    self._route = (session_id, turn, supports_context)
+                context_mode = self._route[2]
         if not session_id or session_id != own_session:
             return next_call(request)
-        if api_mode != "chat_completions" or not isinstance(request.get("messages"), list):
+        if not context_mode:
+            return next_call(_with_tools(request, DIRECT_TOOLS))
+        if not supports_context:
             return next_call(_with_tools(request, set()))
 
         safe = _with_tools(request, {CONTEXT})
@@ -136,14 +150,22 @@ def _permitted_egress(content):
 
 def _tool_name(tool):
     if isinstance(tool, dict):
-        function = tool.get("function")
+        function = tool.get("function") or tool.get("toolSpec")
         value = function.get("name") if isinstance(function, dict) else tool.get("name")
-        return value if isinstance(value, str) else None
+        return value.removeprefix("mcp__") if isinstance(value, str) else None
     return None
 
 
 def _with_tools(request, allowed):
-    tools = [tool for tool in request["tools"] if _tool_name(tool) not in TOOL_NAMES or _tool_name(tool) in allowed]
+    tool_config = request.get("toolConfig")
+    bedrock = isinstance(tool_config, dict)
+    from_tools = tool_config["tools"] if bedrock else request["tools"]
+    hidden = (TOOL_NAMES | DIRECT_TOOLS) - allowed
+    tools = [tool for tool in from_tools if _tool_name(tool) not in hidden]
+    if bedrock:
+        if tools:
+            return dict(request, toolConfig=dict(tool_config, tools=tools))
+        return {key: value for key, value in request.items() if key != "toolConfig"}
     if tools:
         return dict(request, tools=tools)
     return {key: value for key, value in request.items() if key not in {"tools", "tool_choice"}}

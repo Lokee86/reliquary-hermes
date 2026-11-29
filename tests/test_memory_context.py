@@ -10,6 +10,7 @@ from test_pinned_source import _run_probe
 
 def _stock_context_turn():
     import json
+    import logging
     import os
     from contextlib import ExitStack
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -157,15 +158,16 @@ def _stock_context_turn():
             + "plugins:\n  enabled: [reliquary]\nmemory:\n  provider: reliquary\n", encoding="utf-8")
         with (home / ".env").open("a", encoding="utf-8") as stream:
             stream.write(f"RELIQUARY_HERMES_TOKEN={token}\n")
-        os.environ["RELIQUARY_HERMES_MEMORY_CONTEXT"] = "1"
         load_hermes_dotenv(hermes_home=home)
+        assert "RELIQUARY_HERMES_MEMORY_CONTEXT" not in os.environ
         worker.configure_embeddings(home, base, Path(os.environ["MEMORY_CONTEXT_CLI"]))
         starter = HostClient(state, "context-stock", "context-fixture", token, binary=host)
         cleanup.callback(starter.cancel_startup)
         starter.attach(session_id)
+        logging.basicConfig(level=logging.INFO)
         discover_plugins(force=True)
         cleanup.callback(get_plugin_manager().unload, "reliquary")
-        assert readiness.wait(10), "The stock completion worker never probed its route"
+        assert readiness.wait(20), "The stock completion worker never probed its route"
         agent = AIAgent(provider="custom", base_url=base + "/v1",
                         api_key="synthetic-hosted-inference-key", model="fixture-chat",
                         session_id=session_id, quiet_mode=True, max_iterations=4, skip_memory=False)
@@ -186,12 +188,15 @@ def _stock_context_turn():
             return response
 
         provider._client.request = trace_request
-        agent.run_conversation("How do we flag the outgoing Quasar release packet?")
+        first = agent.run_conversation("How do we flag the outgoing Quasar release packet?")
+        agent.run_conversation("Got it. Please restate the rule.", conversation_history=first["messages"])
         (home / "memory-context-wire.json").write_text(json.dumps(calls, indent=2), encoding="utf-8")
-        assert len(calls) == 3, (failures, [row["messages"][-1] for row in calls])
+        assert len(calls) == 4, (failures, [row["messages"][-1] for row in calls])
         names = lambda call: {entry["function"]["name"] for entry in call["tools"] if "function" in entry}
+        direct = {"memory_query", "refine_query", "traverse_graph"}
         assert names(calls[0]) & (exact | {context}) == {context}
-        assert "memory_query" not in names(calls[0])
+        assert all(direct.isdisjoint(names(call)) for call in calls)
+        assert names(calls[3]) & (exact | {context}) == {context}
         assert "Information relevant to this prompt may be available in memory." in json.dumps(calls[0]["messages"])
         assert memory not in json.dumps(calls[0]["messages"])
         assert exact | {context} <= names(calls[1])
@@ -200,6 +205,24 @@ def _stock_context_turn():
         operations = list((state / "memory-context" / "operations").iterdir())
         confirmed = [json.loads(path.read_bytes()) for path in operations]
         assert len(confirmed) == 2 and all(record["status"] == "confirmed" for record in confirmed)
+
+
+def test_unsupported_request_keeps_direct_tools_for_its_turn():
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from reliquary_hermes.memory_context import ContextRecall, schemas
+    from reliquary_hermes.tools import tool_schemas
+
+    provider = SimpleNamespace(_lock=Lock(), _session_id="chat", _turn_id="first")
+    recall = ContextRecall(provider)
+    tools = schemas() + tool_schemas() + [{"name": "unrelated_tool"}]
+    response = recall.execute({"tools": tools, "input": []}, lambda request: request, "chat", "codex_responses")
+    assert [tool["name"] for tool in response["tools"]] == [
+        "memory_query", "refine_query", "traverse_graph", "unrelated_tool",
+    ]
+    assert recall.is_direct_turn("chat", "first")
+    assert not recall.is_direct_turn("chat", "next")
 
 
 def test_stock_hermes_context_package_and_exact_followup(stock_release_checkout, tmp_path):

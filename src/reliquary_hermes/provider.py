@@ -441,23 +441,22 @@ class ReliquaryMemoryProvider(MemoryProvider):
             if self._context_recall is not None:
                 from .memory_context import schemas
 
-                return schemas()
+                return schemas() + tool_schemas()
             return tool_schemas()
 
     def handle_tool_call(self, tool_name, args, **kwargs):
-        if self._context_recall is not None:
-            with self._lock:
-                session = kwargs.get("session_id") or self._session_id
-                turn = self._turn_id
-            return self._context_recall.invoke(tool_name, args, session, turn)
+        with self._lock:
+            session_id = kwargs.get("session_id") or self._session_id
+            turn_id = self._turn_id
+            recall = self._context_recall
+            use_context = recall is not None and not recall.is_direct_turn(session_id, turn_id)
+        if use_context:
+            return recall.invoke(tool_name, args, session_id, turn_id)
         operation = {"memory_query": "memory_query", "refine_query": "refine_query",
                      "traverse_graph": "traverse_graph"}.get(tool_name)
         if operation is None:
             return canonical({"status": "unavailable", "code": "unknown_tool"}).decode("utf-8")
         try:
-            session_id = kwargs.get("session_id") or self._session_id
-            with self._lock:
-                turn_id = self._turn_id
             client, raw, epoch = self._request_bytes(operation, args, session_id=session_id, turn_id=turn_id, current_turn=True)
             source, cut = self._source_disclosure()
             response = client.request(raw, recall_tool=True)

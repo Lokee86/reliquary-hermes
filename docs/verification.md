@@ -808,9 +808,9 @@ The focused stock fixture runs the normal agent against a loopback Chat Completi
 
 ## Stock Memory Context turn
 
-Run `tests/test_memory_context.py` with the stock v0.23.4 checkout, the locked native host in `MEMORY_CONTEXT_HOST_BINARY`, and the CLI in `MEMORY_CONTEXT_CLI`. Set `MEMORY_CONTEXT_FIXTURE` to the pair produced by the Core Context fixture's optional export. The stock agent uses a loopback Chat Completions endpoint. It checks the initial notice and tool list, then the package and exact tool schemas in the next outgoing request, followed by an exact Memory read. The profile retains the two confirmed delivery records. The Python direct-provider and transport checks cover the existing mode. [Fixture](../tests/test_memory_context.py)
+Run `tests/test_memory_context.py` with the stock v0.23.4 checkout, the locked native host in `MEMORY_CONTEXT_HOST_BINARY`, and the CLI in `MEMORY_CONTEXT_CLI`. Set `MEMORY_CONTEXT_FIXTURE` to the pair produced by the Core Context fixture's optional export. The stock agent uses a loopback Chat Completions endpoint with the default Reliquary settings. It checks the initial notice and tool list, then the package and exact tool schemas in the next outgoing request, followed by an exact Memory read. The next turn in the same session starts with the general memory tool alone. The profile retains the two confirmed delivery records. A focused request check covers the direct tools on a Responses API request. The Python direct-provider and transport checks cover direct mode. [Fixture](../tests/test_memory_context.py)
 
-The Windows run against stock v0.23.4 captured three provider requests and two confirmed deliveries. The isolated profile exercised a delivery-record path longer than 260 characters after the native host switched to Windows verbatim paths.
+The Windows run against stock v0.23.4 captured four provider requests across two turns and two confirmed deliveries. The isolated profile exercised a delivery-record path longer than 260 characters after the native host switched to Windows verbatim paths.
 
 ## Related docs
 
