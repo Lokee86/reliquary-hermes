@@ -68,7 +68,7 @@ impl Instance {
         revision: Option<u64>,
     ) -> Result<Option<EgoPhySummary>, GatewayError> {
         self.with_ego_phy(phy, |read| match read {
-            EgoPhyRead::Session(owner) => redact_phy(
+            PhyRead::Session(owner) => redact_phy(
                 match revision {
                     Some(revision) => owner.ego_phy_summary_revision(revision),
                     None => owner.ego_phy_summary(),
@@ -78,7 +78,7 @@ impl Instance {
                     None => owner.ego_citation_current(citation),
                 },
             ),
-            EgoPhyRead::Writer(owner) => redact_phy(
+            PhyRead::Writer(owner) => redact_phy(
                 match revision {
                     Some(revision) => owner.ego_phy_summary_revision(revision),
                     None => owner.ego_phy_summary(),
@@ -297,7 +297,7 @@ fn redact_phy(
     Some(summary)
 }
 
-impl EgoPhyRead<'_> {
+impl PhyRead<'_> {
     fn rel_summary(
         self,
         source: OwnerId,

@@ -1,5 +1,4 @@
 use super::*;
-use crate::instance_ego::EgoPhyRead;
 use reliquary_application::{AgenticMemory, AgenticObservation, inspection::inspection_cut};
 use reliquary_owner_session::model::{CompatibilityProfileId, MemoryBody, MemoryBodyId, MemoryId};
 use reliquary_owner_session::observation::{
@@ -197,8 +196,8 @@ impl Instance {
         if phy {
             self.with_ego_phy(owner, |read| {
                 operation(match read {
-                    EgoPhyRead::Session(phy) => ObservationRead::Phy(phy),
-                    EgoPhyRead::Writer(phy) => ObservationRead::PhyWriter(phy),
+                    PhyRead::Session(phy) => ObservationRead::Phy(phy),
+                    PhyRead::Writer(phy) => ObservationRead::PhyWriter(phy),
                 })
             })
         } else {

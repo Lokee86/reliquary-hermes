@@ -6,6 +6,8 @@ pub enum OwnerMountMode {
     WritableRel,
     ReadOnlyPhy,
     WritablePhy,
+    SharedReadOnlyPhy,
+    SharedWritablePhy,
 }
 
 /// An admitted owner whose state and lease have not been installed in a Gateway.
@@ -96,7 +98,10 @@ impl Gateway {
         )?);
         let owner = OwnerId(session.owner_id());
         self.check_admission(owner, graph_admission)?;
-        self.insert(owner, MountedOwner::Phy(session))?;
+        self.insert(
+            owner,
+            MountedOwner::Phy(Arc::new(MountedPhyReader::Held(session))),
+        )?;
         Ok(owner)
     }
 
@@ -124,9 +129,7 @@ impl Gateway {
         self.check_admission(owner, graph_admission)?;
         self.insert(
             owner,
-            MountedOwner::PhyWriter(Arc::new(MountedPhyWriter {
-                writer: std::sync::Mutex::new(writer),
-            })),
+            MountedOwner::PhyWriter(Arc::new(MountedPhyWriter::Held(Mutex::new(writer)))),
         )?;
         Ok(owner)
     }
@@ -165,16 +168,27 @@ impl Gateway {
             }
             ReadOnlyPhy => {
                 let session = PhySession::open_path_for_owner(path, expected)?;
-                (session.owner_id(), MountedOwner::Phy(Arc::new(session)))
+                (
+                    session.owner_id(),
+                    MountedOwner::Phy(Arc::new(MountedPhyReader::Held(Arc::new(session)))),
+                )
             }
             WritablePhy => {
                 let writer = PhyWriter::open_path_for_owner(path, expected)?;
                 (
                     writer.owner_id(),
-                    MountedOwner::PhyWriter(Arc::new(MountedPhyWriter {
-                        writer: std::sync::Mutex::new(writer),
-                    })),
+                    MountedOwner::PhyWriter(Arc::new(MountedPhyWriter::Held(Mutex::new(writer)))),
                 )
+            }
+            SharedReadOnlyPhy | SharedWritablePhy => {
+                let mount = SharedPhy::admit(path.as_ref(), expected)?;
+                let owner = mount.id();
+                let state = if matches!(mode, SharedWritablePhy) {
+                    MountedOwner::PhyWriter(Arc::new(MountedPhyWriter::Shared(mount)))
+                } else {
+                    MountedOwner::Phy(Arc::new(MountedPhyReader::Shared(mount)))
+                };
+                (owner, state)
             }
         };
         Ok(PreparedOwnerMount {

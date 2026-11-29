@@ -104,6 +104,14 @@ impl Instance {
         let phy = turn.phy.as_ref();
         let phy_owner = phy.map(|binding| binding.owner().as_bytes());
         let phy_owner_text = phy_owner.as_ref().map(|owner| hex(owner));
+        let dependencies = turn
+            .dependency_owners()
+            .map(|id| (hex(&id.as_bytes()), id))
+            .collect::<BTreeMap<_, _>>();
+        let dependency_ids = dependencies
+            .values()
+            .map(|id| id.as_bytes())
+            .collect::<BTreeSet<_>>();
         let is_phy_memory =
             |memory: &ManifestMemory| phy_owner_text.as_ref() == Some(&memory.owner_id);
         if manifest.phy_generation != phy.map(scoped::PhyRecallBinding::history_generation)
@@ -111,8 +119,13 @@ impl Instance {
             || (phy.is_none() && (!manifest.ranked.is_empty() || manifest.phy_graph.is_some()))
             || manifest.memories.iter().any(|memory| {
                 !is_phy_memory(memory)
+                    && !dependencies.contains_key(&memory.owner_id)
                     && (turn.mount.is_none() || memory.owner_id != manifest.owner_id)
             })
+            || manifest
+                .dependency_graphs
+                .keys()
+                .any(|owner| !dependencies.contains_key(owner))
         {
             return Err(GatewayError::InvalidHandoffReceipt);
         }
@@ -126,6 +139,8 @@ impl Instance {
                         phy_owner.ok_or(GatewayError::InvalidHandoffReceipt)?,
                         id,
                     )
+                } else if let Some(owner) = dependencies.get(&memory.owner_id) {
+                    scoped::dependency_memory_key(owner.as_bytes(), id)
                 } else {
                     id
                 })
@@ -161,6 +176,8 @@ impl Instance {
                     if Some(cite.owner_id) == phy_owner {
                         Some(cite.history_generation) != manifest.phy_generation
                             || !matches!(cite.source, ObservationSource::Observation(_))
+                    } else if dependency_ids.contains(&cite.owner_id) {
+                        !matches!(cite.source, ObservationSource::Observation(_))
                     } else {
                         turn.mount.is_none() || cite.owner_id != owner.as_bytes()
                     }
@@ -172,12 +189,15 @@ impl Instance {
             .memories
             .iter()
             .zip(&ids)
-            .filter(|(memory, _)| !is_phy_memory(memory))
+            .filter(|(memory, _)| memory.owner_id == manifest.owner_id && !is_phy_memory(memory))
             .collect::<Vec<_>>();
         let rel_observations = manifest
             .observations
             .iter()
-            .filter(|claim| Some(claim.citation.owner_id) != phy_owner)
+            .filter(|claim| {
+                claim.citation.owner_id == owner.as_bytes()
+                    && Some(claim.citation.owner_id) != phy_owner
+            })
             .collect::<Vec<_>>();
         let mut sources = rel_memories
             .iter()
@@ -199,6 +219,31 @@ impl Instance {
                     .iter()
                     .filter(|memory| is_phy_memory(memory)),
             )?;
+            if !dependencies.is_empty() {
+                let graphs = manifest
+                    .dependency_graphs
+                    .iter()
+                    .map(|(id, version)| (dependencies[id], *version))
+                    .collect();
+                let memories = manifest
+                    .memories
+                    .iter()
+                    .filter(|row| dependencies.contains_key(&row.owner_id))
+                    .map(|row| RetrievalMemoryReference {
+                        owner_id: row.owner_id.clone(),
+                        memory_id: row.memory_id.clone(),
+                        revision: row.revision,
+                        body_id: row.body_id.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let observations = manifest
+                    .observations
+                    .iter()
+                    .map(|observation| observation.citation)
+                    .filter(|citation| dependency_ids.contains(&citation.owner_id))
+                    .collect::<Vec<_>>();
+                self.check_dependency_selection(turn, &graphs, &memories, &observations)?;
+            }
         }
         if !sources.is_empty() && !can_record_rel {
             return Err(GatewayError::UnauthorizedRel {
@@ -227,7 +272,9 @@ impl Instance {
             if manifest
                 .selected_observations
                 .iter()
-                .filter(|cite| Some(cite.owner_id) != phy_owner)
+                .filter(|cite| {
+                    cite.owner_id == owner.as_bytes() && Some(cite.owner_id) != phy_owner
+                })
                 .any(|cite| !observation_cut.contains(cite))
             {
                 return Err(GatewayError::InvalidHandoffReceipt);

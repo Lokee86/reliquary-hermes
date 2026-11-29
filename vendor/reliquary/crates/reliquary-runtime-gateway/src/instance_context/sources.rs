@@ -69,15 +69,10 @@ impl Instance {
                     .get(&source.owner)
                     .cloned()
                     .ok_or(GatewayError::UnknownOwner(source.owner))?;
-                match mounted {
-                    MountedOwner::Phy(session) => session.memory_history(id)?,
-                    MountedOwner::PhyWriter(writer) => writer
-                        .writer
-                        .lock()
-                        .map_err(|_| GatewayError::RegistryPoisoned)?
-                        .memory_history(id)?,
-                    _ => return Err(GatewayError::WrongOwnerKind(source.owner)),
-                }
+                mounted.with_phy_read(source.owner, |read| match read {
+                    PhyRead::Session(session) => session.memory_history(id),
+                    PhyRead::Writer(writer) => writer.memory_history(id),
+                })??
             }
         }
         .ok_or_else(|| GatewayError::ProjectSource("selected Memory is unavailable".into()))?;

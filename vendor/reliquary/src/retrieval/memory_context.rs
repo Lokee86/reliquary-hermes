@@ -3,7 +3,7 @@
 use super::{ActivePhyRecall, ChatRetrieval, RetrievalMemoryReference, unavailable, validate_text};
 use crate::{
     CapabilityRouter, ConfiguredRuntime, Instance, MemoryDeliveryOperation, OwnerGrant, OwnerId,
-    ProductError, ProductErrorKind,
+    ProductError, ProductErrorKind, RelDependencyScope,
 };
 use reliquary_application::memory_context::{
     ContextAnswer, ContextInvestigationError, ContextLookupResult, investigate_memory_context,
@@ -68,6 +68,8 @@ pub enum MemoryContextDeliveryOutcome {
 pub struct MemoryContextTurn {
     instance: Instance,
     chat: ChatRetrieval,
+    knowledge: BTreeMap<OwnerId, ChatRetrieval>,
+    dependency_scope: Option<(OwnerId, RelDependencyScope)>,
     conversation: String,
     disclosed: BTreeMap<String, Binding>,
     credited: BTreeSet<(String, String)>,
@@ -93,6 +95,29 @@ impl Instance {
         conversation: &str,
         turn: &str,
     ) -> Result<MemoryContextTurn, ProductError> {
+        self.begin_bound_memory_context_turn(rel, phy, conversation, turn, None)
+    }
+
+    /// Assemble a Context turn with read-only evidence from the host's granted dependencies.
+    pub fn begin_memory_context_turn_with_dependencies(
+        &self,
+        primary: OwnerId,
+        phy: Option<ActivePhyRecall>,
+        conversation: &str,
+        turn: &str,
+        scope: RelDependencyScope,
+    ) -> Result<MemoryContextTurn, ProductError> {
+        self.begin_bound_memory_context_turn(Some(primary), phy, conversation, turn, Some(scope))
+    }
+
+    fn begin_bound_memory_context_turn(
+        &self,
+        rel: Option<OwnerId>,
+        phy: Option<ActivePhyRecall>,
+        conversation: &str,
+        turn: &str,
+        scope: Option<RelDependencyScope>,
+    ) -> Result<MemoryContextTurn, ProductError> {
         if conversation.trim().is_empty() || conversation.len() > 1024 {
             return Err(ProductError::invalid(
                 "invalid Context conversation binding",
@@ -100,14 +125,28 @@ impl Instance {
         }
         let chat = match phy {
             Some(phy) => self.begin_scoped_chat_retrieval(rel, phy, turn)?,
+            None if scope.is_some() && rel.is_some() => {
+                self.begin_dependency_chat_retrieval(rel.expect("checked above"), turn)?
+            }
             None => self.begin_chat_retrieval(
                 rel.ok_or_else(|| ProductError::invalid("Context requires a mounted owner"))?,
                 turn,
             )?,
         };
+        let dependency_scope = rel.zip(scope);
+        let mut knowledge = BTreeMap::new();
+        if let Some((primary, scope)) = dependency_scope {
+            for owner in self.scoped_rel_dependencies(primary, scope)? {
+                if owner != primary {
+                    knowledge.insert(owner, self.begin_dependency_chat_retrieval(owner, turn)?);
+                }
+            }
+        }
         Ok(MemoryContextTurn {
             instance: self.clone(),
             chat,
+            knowledge,
+            dependency_scope,
             conversation: conversation.to_owned(),
             disclosed: BTreeMap::new(),
             credited: BTreeSet::new(),
@@ -130,11 +169,17 @@ impl MemoryContextTurn {
         prompt: &str,
         runtime: &ConfiguredRuntime,
     ) -> Result<Option<&'static str>, ProductError> {
-        let result = self.chat.query_memory(prompt, runtime)?;
-        Ok(result
-            .preview
-            .is_some_and(|preview| !preview.memories.is_empty() || !preview.observations.is_empty())
-            .then_some(MEMORY_CONTEXT_NOTICE))
+        self.validate_dependencies()?;
+        for chat in std::iter::once(&mut self.chat).chain(self.knowledge.values_mut()) {
+            let result = chat.query_memory(prompt, runtime)?;
+            if result.preview.is_some_and(|preview| {
+                !preview.memories.is_empty() || !preview.observations.is_empty()
+            }) {
+                self.validate_dependencies()?;
+                return Ok(Some(MEMORY_CONTEXT_NOTICE));
+            }
+        }
+        Ok(None)
     }
 
     /// Investigate a question. The returned ID can travel through a tool result
@@ -153,6 +198,7 @@ impl MemoryContextTurn {
             return Err(ProductError::invalid("too many earlier Context packages"));
         }
         self.instance.validate_retrieval(self.chat.session())?;
+        self.validate_dependencies()?;
         let endpoint = runtime
             .general_endpoint()
             .ok_or_else(|| unavailable("Context requires a configured General endpoint"))?;
@@ -183,8 +229,14 @@ impl MemoryContextTurn {
                 missing += 1;
             }
         }
-        let mut investigation =
-            ContextInvestigation::new(&self.instance, &mut self.chat, runtime, clock);
+        let mut investigation = ContextInvestigation::new(
+            &self.instance,
+            &mut self.chat,
+            &mut self.knowledge,
+            self.dependency_scope,
+            runtime,
+            clock,
+        );
         let mut earlier_evidence = ContextLookupResult::default();
         for (reference, binding) in previous {
             match investigation.reopen(reference, binding) {
@@ -227,6 +279,7 @@ impl MemoryContextTurn {
             return Err(error);
         }
         let (bindings, used_memories) = investigation.answer_bindings(&answer)?;
+        self.validate_dependencies()?;
         let id = new_reference();
         let evidence = bindings
             .iter()
@@ -259,7 +312,8 @@ impl MemoryContextTurn {
             return Err(locked());
         }
         let binding = self.disclosed.get(reference).ok_or_else(locked)?.clone();
-        let exact = evidence::ExactEvidence::new(&self.instance, self.chat.session());
+        self.validate_dependencies()?;
+        let exact = self.exact_evidence();
         let (content, mut bindings, used_memories) =
             exact.follow_up(follow_up, reference, binding.clone())?;
         bindings.insert(reference.to_owned(), binding);
@@ -408,6 +462,14 @@ impl MemoryContextTurn {
         self.credited
             .extend(confirmed.award().iter().map(memory_key));
         for result in batch {
+            if self.dependency_scope.is_some()
+                && result
+                    .bindings
+                    .values()
+                    .any(|binding| !self.exact_evidence().allows(binding))
+            {
+                continue;
+            }
             self.exact_tools |= result.package;
             self.disclosed.extend(result.bindings.clone());
             self.results.remove(&result.projection.result_id);
@@ -439,13 +501,40 @@ impl MemoryContextTurn {
     }
 
     fn check_evidence(&self, result: &ContextResult) -> Result<(), ProductError> {
+        self.validate_dependencies()?;
         self.instance.validate_retrieval(self.chat.session())?;
-        let exact = evidence::ExactEvidence::new(&self.instance, self.chat.session());
+        let exact = self.exact_evidence();
         for binding in result.bindings.values() {
             exact.read(binding, false)?;
         }
         Ok(())
     }
+
+    fn exact_evidence(&self) -> evidence::ExactEvidence<'_> {
+        evidence::ExactEvidence::new(&self.instance, self.chat.session(), &self.knowledge)
+    }
+
+    fn validate_dependencies(&self) -> Result<(), ProductError> {
+        validate_dependencies(&self.instance, self.dependency_scope, &self.knowledge)
+    }
+}
+
+fn validate_dependencies(
+    instance: &Instance,
+    scope: Option<(OwnerId, RelDependencyScope)>,
+    knowledge: &BTreeMap<OwnerId, ChatRetrieval>,
+) -> Result<(), ProductError> {
+    if let Some((primary, scope)) = scope {
+        let owners = instance
+            .scoped_rel_dependencies(primary, scope)?
+            .into_iter()
+            .filter(|owner| *owner != primary)
+            .collect::<BTreeSet<_>>();
+        if !owners.iter().eq(knowledge.keys()) {
+            return Err(stale());
+        }
+    }
+    Ok(())
 }
 
 fn memory_key(reference: &RetrievalMemoryReference) -> (String, String) {

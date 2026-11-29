@@ -55,6 +55,7 @@ impl Instance {
             }),
             mount,
             phy,
+            dependencies: None,
             mode,
             delivery: Mutex::new(()),
         };
@@ -170,6 +171,7 @@ impl Instance {
                     embedding.map(|(profile, vector)| MemoryQueryEmbedding {
                         rel_profile: Some(profile),
                         phy_profile: Some(profile),
+                        dependencies: BTreeMap::new(),
                         vector,
                     })
                 })
@@ -210,16 +212,17 @@ impl Instance {
                 state.provided_observations.clone(),
             )
         };
-        let (profile, phy_profile, query_vector) = match &action {
+        let (profile, phy_profile, dependency_profiles, query_vector) = match &action {
             RetrievalAction::Query(_) => match embed_query()? {
                 Some(embedding) => (
                     embedding.rel_profile,
                     embedding.phy_profile,
+                    embedding.dependencies,
                     Some(embedding.vector),
                 ),
-                None => (None, None, None),
+                None => (None, None, BTreeMap::new(), None),
             },
-            _ => (prior_profile, None, None),
+            _ => (prior_profile, None, BTreeMap::new(), None),
         };
         validate_turn_binding(self, turn, owner, turn_id)?;
         let include_vectors = query_vector.is_some();
@@ -230,12 +233,14 @@ impl Instance {
             endpoint: route.0.as_ref(),
             current_cut: None,
         };
+        let dependency_graphs;
         let (evaluation, preview, snapshot, removal_cut, phy_memories, phy_graph) =
             if turn.phy.is_some() {
                 let traverse = matches!(action, RetrievalAction::Traverse(_));
                 let captured = self.capture_scoped_recall(
                     turn,
                     (profile, phy_profile),
+                    &dependency_profiles,
                     include_vectors,
                     &provided_observations,
                     traverse,
@@ -247,6 +252,7 @@ impl Instance {
                     let current = self.capture_scoped_recall(
                         turn,
                         (profile, phy_profile),
+                        &dependency_profiles,
                         include_vectors,
                         &provided_observations,
                         traverse,
@@ -269,6 +275,7 @@ impl Instance {
                 );
                 scoped_route.check()?;
                 let evaluated = evaluated?;
+                dependency_graphs = evaluated.dependency_graphs;
                 let phy_graph = if traverse {
                     evaluated
                         .preview
@@ -287,6 +294,7 @@ impl Instance {
                     phy_graph,
                 )
             } else {
+                dependency_graphs = BTreeMap::new();
                 let (snapshot, removal_cut, observation_cut, mut observation_candidates) =
                     self.with_reliquary(owner, |rel| -> Result<_, GatewayError> {
                         let candidates = if matches!(action, RetrievalAction::Traverse(_)) {
@@ -452,6 +460,10 @@ impl Instance {
                 .phy
                 .as_ref()
                 .map(|binding| hex(&binding.owner().as_bytes())),
+            dependency_graphs: dependency_graphs
+                .iter()
+                .map(|(id, &version)| (hex(&id.as_bytes()), version))
+                .collect(),
             ranked: preview.ranked.clone(),
         })
         .map_err(|error| GatewayError::Retrieval(error.to_string()))?;
@@ -501,6 +513,7 @@ impl Instance {
                 phy_generation,
                 phy_graph,
                 phy_memories,
+                dependency_graphs,
             }),
         })
     }

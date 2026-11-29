@@ -137,6 +137,8 @@ The accepted G4 product exposes opaque owner handles, trusted host admission, ma
 
 Hermes v0.23.0 calls `ContextEngine.select_context` after assembling the system prompt, transcript and prefill. The Reliquary directory plugin registers its engine through the general plugin API on opted-in profiles. The memory collector still recognizes the same standalone MemoryProvider entry point. The engine inherits the stock compressor and changes its request copy only. It reuses Hermes' SOUL loader for the exact prefix and preserves the existing prompt suffix. It uses a conservative UTF-8 byte counter, output reservation and tool allowance because the stock selection hook receives messages and the context window.
 
+The audited stock releases call `MemoryProvider.on_profile_created` after publishing the profile directory and `on_profile_renamed` after moving it. The persistent-agent provider uses these hooks for registration and path relocation. The hook runs with the target profile's secret scope. The native owner registry checks both the registered profile identity and its current home before admitting a persistent-agent mount.
+
 
 ## Related docs
 

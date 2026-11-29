@@ -40,6 +40,7 @@ struct MountedOwnerRecord {
     path: PathBuf,
     kind: OwnerKind,
     writable: bool,
+    shared_phy: bool,
     mounted: bool,
 }
 
@@ -154,8 +155,35 @@ impl Gateway {
         writable: bool,
         expected_owner: Option<OwnerId>,
     ) -> Result<OwnerId, ProductError> {
-        let path = path.as_ref();
-        let prepared = prepare_owner_mount(path, kind, writable, expected_owner)?;
+        self.mount_path(path.as_ref(), kind, writable, false, expected_owner)
+    }
+
+    /// A trusted host registers a PHY shared with other host processes. Each
+    /// read or write acquires the existing file lease for that operation.
+    pub fn mount_shared_phylactery_path(
+        &self,
+        path: impl AsRef<Path>,
+        writable: bool,
+        expected_owner: Option<OwnerId>,
+    ) -> Result<OwnerId, ProductError> {
+        self.mount_path(
+            path.as_ref(),
+            OwnerKind::Phylactery,
+            writable,
+            true,
+            expected_owner,
+        )
+    }
+
+    fn mount_path(
+        &self,
+        path: &Path,
+        kind: OwnerKind,
+        writable: bool,
+        shared_phy: bool,
+        expected_owner: Option<OwnerId>,
+    ) -> Result<OwnerId, ProductError> {
+        let prepared = prepare_owner_mount(path, kind, writable, shared_phy, expected_owner)?;
         let mut mounted = self.mounted.lock().map_err(|_| {
             ProductError::new(
                 ProductErrorKind::Unavailable,
@@ -169,6 +197,7 @@ impl Gateway {
                 path: path.to_path_buf(),
                 kind,
                 writable,
+                shared_phy,
                 mounted: true,
             },
         );
@@ -239,8 +268,13 @@ impl Gateway {
                 "owner is already mounted",
             ));
         }
-        let prepared =
-            prepare_owner_mount(&record.path, record.kind, record.writable, Some(owner))?;
+        let prepared = prepare_owner_mount(
+            &record.path,
+            record.kind,
+            record.writable,
+            record.shared_phy,
+            Some(owner),
+        )?;
         let mut mounted = self.mounted.lock().map_err(|_| {
             ProductError::new(
                 ProductErrorKind::Unavailable,
@@ -287,14 +321,17 @@ fn prepare_owner_mount(
     path: &Path,
     kind: OwnerKind,
     writable: bool,
+    shared_phy: bool,
     expected: Option<OwnerId>,
 ) -> Result<runtime::PreparedOwnerMount, ProductError> {
     use runtime::OwnerMountMode::*;
-    let mode = match (kind, writable) {
-        (OwnerKind::Rel, false) => ReadOnlyRel,
-        (OwnerKind::Rel, true) => WritableRel,
-        (OwnerKind::Phylactery, false) => ReadOnlyPhy,
-        (OwnerKind::Phylactery, true) => WritablePhy,
+    let mode = match (kind, writable, shared_phy) {
+        (OwnerKind::Rel, false, _) => ReadOnlyRel,
+        (OwnerKind::Rel, true, _) => WritableRel,
+        (OwnerKind::Phylactery, false, false) => ReadOnlyPhy,
+        (OwnerKind::Phylactery, true, false) => WritablePhy,
+        (OwnerKind::Phylactery, false, true) => SharedReadOnlyPhy,
+        (OwnerKind::Phylactery, true, true) => SharedWritablePhy,
     };
     Ok(runtime::Gateway::prepare_owner_mount(
         path,

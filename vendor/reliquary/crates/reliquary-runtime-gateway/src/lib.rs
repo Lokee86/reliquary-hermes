@@ -202,15 +202,14 @@ impl From<conversation_queue::QueueError> for GatewayError {
 enum MountedOwner {
     Rel(Arc<RelSession>),
     RelWriter(Arc<MountedRelWriter>),
-    Phy(Arc<PhySession>),
+    Phy(Arc<MountedPhyReader>),
     PhyWriter(Arc<MountedPhyWriter>),
 }
 struct MountedRelWriter {
     writer: std::sync::Mutex<RelWriter>,
 }
-struct MountedPhyWriter {
-    writer: std::sync::Mutex<PhyWriter>,
-}
+mod mounted_phy;
+use mounted_phy::{MountedPhyReader, MountedPhyWriter, PhyRead, SharedPhy};
 
 impl MountedOwner {
     fn is_rel(&self) -> bool {
@@ -444,9 +443,9 @@ mod instance_conversation;
 mod instance_dream;
 mod instance_ego;
 pub use instance_ego::{
-    EgoContext, EgoContextBinding, EgoIdentityDraft, EgoPinPatch, EgoPointInspection,
-    EgoQueryVector, EgoRelInspection, EgoRoutes, EgoScope, EgoSummaryEdit, EgoSummaryItemId,
-    EgoTopicInspection, EgoWorkerHandle, PreparedEgoIdentity,
+    EgoContext, EgoContextBinding, EgoContextOptions, EgoIdentityDraft, EgoIdentityPolicy,
+    EgoPinPatch, EgoPointInspection, EgoQueryVector, EgoRelInspection, EgoRoutes, EgoScope,
+    EgoSummaryEdit, EgoSummaryItemId, EgoTopicInspection, EgoWorkerHandle, PreparedEgoIdentity,
 };
 pub use reliquary_owner_session::{
     EgoAnchor, EgoAnchorId, EgoAnchorPriority, EgoCitation, EgoIdentity, EgoIdentityId,
@@ -465,6 +464,7 @@ mod instance_owner;
 mod instance_passive_retrieval;
 mod instance_rel_dependencies;
 pub use instance_passive_retrieval::{MemoryTemporalMatch, SearchMode, SearchResult};
+pub use instance_rel_dependencies::RelDependencyScope;
 mod instance_processing;
 mod live_processing;
 mod processing_stages;

@@ -179,6 +179,33 @@ impl Instance {
                 .iter()
                 .map(|hit| hit.claim.citation),
         )?;
+        if let Some(phy) = turn.phy.as_ref().filter(|_| turn.dependencies.is_some()) {
+            let primary = hex(&prepared.owner.as_bytes());
+            let private = hex(&phy.owner().as_bytes());
+            let memories = prepared
+                .preview
+                .memories
+                .iter()
+                .filter(|row| row.owner_id != primary && row.owner_id != private)
+                .map(RetrievalMemory::reference)
+                .collect::<Vec<_>>();
+            let observations = prepared
+                .preview
+                .observations
+                .iter()
+                .map(|hit| hit.claim.citation)
+                .filter(|cite| {
+                    cite.owner_id != prepared.owner.as_bytes()
+                        && cite.owner_id != phy.owner().as_bytes()
+                })
+                .collect::<Vec<_>>();
+            self.check_dependency_selection(
+                turn,
+                &prepared.dependency_graphs,
+                &memories,
+                &observations,
+            )?;
+        }
         if turn.mount.is_none() {
             return Ok(());
         }

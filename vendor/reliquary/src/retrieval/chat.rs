@@ -78,6 +78,16 @@ impl Instance {
         Ok(self.chat_retrieval(session))
     }
 
+    pub(super) fn begin_dependency_chat_retrieval(
+        &self,
+        owner: OwnerId,
+        turn_id: &str,
+    ) -> Result<ChatRetrieval, ProductError> {
+        let mut session = self.begin_retrieval(owner, turn_id, RetrievalMode::Inspect)?;
+        session.dependency = true;
+        Ok(self.chat_retrieval(session))
+    }
+
     pub fn begin_scoped_chat_retrieval(
         &self,
         rel: Option<OwnerId>,
@@ -85,6 +95,24 @@ impl Instance {
         turn_id: &str,
     ) -> Result<ChatRetrieval, ProductError> {
         let session = self.begin_scoped_retrieval(rel, phy, turn_id, RetrievalMode::Inspect)?;
+        Ok(self.chat_retrieval(session))
+    }
+
+    /// Create an inspecting chat controller with the host's authorized project scope.
+    pub fn begin_scoped_chat_retrieval_with_dependencies(
+        &self,
+        primary: OwnerId,
+        phy: ActivePhyRecall,
+        turn_id: &str,
+        scope: crate::RelDependencyScope,
+    ) -> Result<ChatRetrieval, ProductError> {
+        let session = self.begin_scoped_retrieval_with_dependencies(
+            primary,
+            phy,
+            turn_id,
+            RetrievalMode::Inspect,
+            scope,
+        )?;
         Ok(self.chat_retrieval(session))
     }
 

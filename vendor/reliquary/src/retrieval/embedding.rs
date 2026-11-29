@@ -7,7 +7,7 @@ use reliquary_switchboard::EmbeddingEndpoint;
 use reliquary_vectors::{
     CompatibilityProfileId, SwitchboardEmbeddingEndpoint, compare_profiles, embed_batch_bounded,
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) enum EmbeddingScope {
     Memory,
@@ -18,17 +18,34 @@ impl Instance {
     pub(super) fn embed_scoped_query(
         &self,
         session: &RetrievalSession,
-        phy: OwnerId,
         query: &str,
         endpoint: Arc<dyn EmbeddingEndpoint>,
     ) -> Result<Option<MemoryQueryEmbedding>, GatewayError> {
-        let phy_profiles = self.inner.phy_retrieval_embedding_profiles(phy.into())?;
+        let phy_profiles = session
+            .phy
+            .map(|phy| self.inner.phy_retrieval_embedding_profiles(phy.into()))
+            .transpose()?
+            .unwrap_or_default();
         let rel_profiles = session
             .rel
             .map(|rel| self.inner.scoped_rel_embedding_profiles(rel.into()))
             .transpose()?
             .unwrap_or_default();
-        if phy_profiles.is_empty() && rel_profiles.is_empty() {
+        let dependency_profiles = session
+            .inner
+            .dependency_owners()
+            .map(|id| {
+                self.inner
+                    .scoped_rel_embedding_profiles(id)
+                    .map(|profiles| (id, profiles))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if phy_profiles.is_empty()
+            && rel_profiles.is_empty()
+            && dependency_profiles
+                .iter()
+                .all(|(_, profiles)| profiles.is_empty())
+        {
             return Ok(None);
         }
 
@@ -38,7 +55,13 @@ impl Instance {
         let ambiguous = "embedding route matches multiple active Memory profiles in one owner";
         let rel_profile = matching_profile(&rel_profiles, &observed, ambiguous)?;
         let phy_profile = matching_profile(&phy_profiles, &observed, ambiguous)?;
-        if phy_profile.is_none() && rel_profile.is_none() {
+        let mut dependencies = BTreeMap::new();
+        for (id, profiles) in dependency_profiles {
+            if let Some(profile) = matching_profile(&profiles, &observed, ambiguous)? {
+                dependencies.insert(id, profile);
+            }
+        }
+        if phy_profile.is_none() && rel_profile.is_none() && dependencies.is_empty() {
             return Ok(None);
         }
         self.inner.validate_memory_retrieval(&session.inner)?;
@@ -47,6 +70,7 @@ impl Instance {
         Ok(Some(MemoryQueryEmbedding {
             rel_profile,
             phy_profile,
+            dependencies,
             vector,
         }))
     }

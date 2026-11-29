@@ -505,3 +505,13 @@ class ReliquaryMemoryProvider(MemoryProvider):
     def post_setup(self, hermes_home, _config):
         """Run the supported CLI setup hook for both picker and named setup."""
         cli_setup(hermes_home)
+
+    def on_profile_created(self, _profile_name, hermes_home):
+        from .profile_lifecycle import profile_created
+
+        profile_created(hermes_home)
+
+    def on_profile_renamed(self, old_name, _new_name, hermes_home):
+        from .profile_lifecycle import profile_renamed
+
+        profile_renamed(old_name, hermes_home)

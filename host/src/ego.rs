@@ -5,8 +5,8 @@ use crate::{
     service_protocol::{decode, valid_id},
 };
 use reliquary_memory::{
-    EgoIdentityDraft, EgoIdentityId, EgoPinId, EgoPinPatch, EgoPinPriority, EgoScope,
-    EgoSummaryEdit, OwnerId, PreparedEgoIdentity,
+    EgoContextOptions, EgoIdentityDraft, EgoIdentityId, EgoIdentityPolicy, EgoPinId, EgoPinPatch,
+    EgoPinPriority, EgoScope, EgoSummaryEdit, OwnerId, PreparedEgoIdentity,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -161,12 +161,20 @@ fn context(registry: &Registry, input: Context) -> Result<Value, RegistryError> 
     let actor = registry.ego_actor()?;
     let rel = registry.source_owner(&input.session_id, true)?;
     let result = actor
-        .ego_context(
+        .ego_context_with_options(
             Some(rel),
             registry.active_phy(),
             &input.query,
             None,
-            input.budget,
+            EgoContextOptions {
+                budget: input.budget,
+                identity: if registry.persistent_agent() {
+                    EgoIdentityPolicy::Exclude
+                } else {
+                    EgoIdentityPolicy::Include
+                },
+                dependencies: registry.knowledge_scope(&input.session_id)?,
+            },
             str::len,
         )
         .map_err(owner_error)?;

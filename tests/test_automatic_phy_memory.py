@@ -269,10 +269,12 @@ def test_signed_unverified_personal_memory_is_held(automatic_profile, inference_
     assert phy_path.read_bytes() == original
 
 
-@pytest.mark.parametrize("checkout_var", [
-    "HP_PHY_ATTRIBUTION_HERMES_CHECKOUT", "HP_PHY_LIVE_CAPTURE_HERMES_CHECKOUT",
-], ids=["history-export", "live-admission"])
-def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile, checkout_var):
+@pytest.mark.parametrize("checkout_var,persistent_agent", [
+    ("HP_PHY_ATTRIBUTION_HERMES_CHECKOUT", False),
+    ("HP_PHY_LIVE_CAPTURE_HERMES_CHECKOUT", False),
+    ("HP_PHY_LIVE_CAPTURE_HERMES_CHECKOUT", True),
+], ids=["history-export", "live-admission", "persistent-live-admission"])
+def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile, checkout_var, persistent_agent):
     checkout = os.environ.get(checkout_var)
     if not checkout:
         pytest.skip(f"Set {checkout_var} to the Hermes checkout with completed-turn attribution")
@@ -293,6 +295,11 @@ def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile, checkou
     copytree(package / "src" / "reliquary_hermes", plugin / "src" / "reliquary_hermes",
              ignore=ignore_patterns("__pycache__"))
     state = home / "reliquary"
+    if persistent_agent:
+        config_path = state / "owners.json"
+        owners = decode(config_path.read_bytes())
+        owners.update(persistent_agent=True, agent_home=str(home.resolve()))
+        config_path.write_bytes(canonical(owners))
     (state / capture_policy.ENROLLMENT_FILE).write_bytes(canonical({"version": 1, "cutoff": time() - 30}))
     process_variables = {"path", "systemroot", "windir", "comspec", "lang", "lc_all"}
     environment = {key: value for key, value in os.environ.items() if key.lower() in process_variables}
@@ -361,7 +368,9 @@ def test_ordinary_hermes_chat_publishes_both_memories(automatic_profile, checkou
             assert reader._process is None
             reader.attach_runtime(None)
         [route] = list((state / "sessions-v1").glob("*.json"))
-        session = json.loads(route.read_bytes())["session_id"]
+        saved = json.loads(route.read_bytes())
+        session = saved["session_id"]
+        assert saved["rel_id"] == rel and saved["phy_id"] == phy
         def diagnostic():
             log = home / "logs" / "gateway.log"
             return (reader.read_source_status(session), live.stdout, live.stderr,

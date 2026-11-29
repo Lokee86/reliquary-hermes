@@ -405,7 +405,7 @@ impl Instance {
             .map_err(|_| GatewayError::RegistryPoisoned)?;
         match owners.get(&owner) {
             None => Err(GatewayError::UnknownOwner(owner)),
-            Some(MountedOwner::Phy(session)) => Ok(Arc::clone(session)),
+            Some(MountedOwner::Phy(mount)) => mount.open(),
             Some(MountedOwner::Rel(_)) => Err(GatewayError::WrongOwnerKind(owner)),
             Some(MountedOwner::RelWriter(_)) => Err(GatewayError::WrongOwnerKind(owner)),
             Some(MountedOwner::PhyWriter(_)) => Err(GatewayError::WriterUnavailable),

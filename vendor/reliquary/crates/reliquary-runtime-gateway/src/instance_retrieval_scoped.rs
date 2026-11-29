@@ -47,7 +47,7 @@ impl ActivePhyRecall {
 }
 
 enum PhyMount {
-    Read(Weak<PhySession>),
+    Read(Weak<MountedPhyReader>),
     Write(Weak<MountedPhyWriter>),
 }
 
@@ -101,6 +101,33 @@ impl PhyRecallBinding {
     }
 }
 
+#[derive(PartialEq)]
+pub(super) struct DependencyRecallBinding {
+    scope: RelDependencyScope,
+    mounts: BTreeMap<OwnerId, RelMount>,
+}
+
+impl DependencyRecallBinding {
+    fn capture(
+        instance: &Instance,
+        primary: OwnerId,
+        scope: RelDependencyScope,
+    ) -> Result<Self, GatewayError> {
+        let mounts = instance.with_scoped_rel_dependency_order(primary, scope, |order| {
+            order
+                .into_iter()
+                .filter(|&owner| owner != primary)
+                .map(|owner| RelMount::capture(instance, owner).map(|mount| (owner, mount)))
+                .collect::<Result<BTreeMap<_, _>, _>>()
+        })?;
+        Ok(Self { scope, mounts })
+    }
+
+    pub(super) fn owners(&self) -> impl Iterator<Item = OwnerId> + '_ {
+        self.mounts.keys().copied()
+    }
+}
+
 impl Instance {
     pub fn begin_scoped_memory_retrieval(
         &self,
@@ -123,12 +150,32 @@ impl Instance {
         self.begin_bound_memory_retrieval(rel, Some(phy), turn_id, mode)
     }
 
+    pub fn begin_scoped_memory_retrieval_with_dependencies(
+        &self,
+        primary: OwnerId,
+        active: ActivePhyRecall,
+        turn_id: &str,
+        mode: RetrievalMode,
+        scope: RelDependencyScope,
+    ) -> Result<MemoryRetrievalTurn, GatewayError> {
+        let mut turn = self.begin_scoped_memory_retrieval(Some(primary), active, turn_id, mode)?;
+        turn.dependencies = Some(DependencyRecallBinding::capture(self, primary, scope)?);
+        self.validate_memory_retrieval(&turn)?;
+        Ok(turn)
+    }
+
     /// Recheck the scoped mount and credential before any external use.
     pub fn validate_memory_retrieval(
         &self,
         turn: &MemoryRetrievalTurn,
     ) -> Result<(), GatewayError> {
-        validate_turn_binding(self, turn, turn.owner, &turn.turn_id)
+        validate_turn_binding(self, turn, turn.owner, &turn.turn_id)?;
+        if let Some(previous) = &turn.dependencies
+            && *previous != DependencyRecallBinding::capture(self, turn.owner, previous.scope)?
+        {
+            return Err(GatewayError::StaleRetrieval);
+        }
+        Ok(())
     }
 
     pub fn phy_retrieval_embedding_profiles(
@@ -164,6 +211,7 @@ impl Instance {
             Option<CompatibilityProfileId>,
             Option<CompatibilityProfileId>,
         ),
+        dependency_profiles: &BTreeMap<OwnerId, CompatibilityProfileId>,
         include_vectors: bool,
         excluded: &BTreeSet<ObservationCitation>,
         traverse: bool,
@@ -173,11 +221,9 @@ impl Instance {
             .as_ref()
             .ok_or(GatewayError::InvalidPreparedRetrieval)?;
         self.validate_memory_retrieval(turn)?;
-        let rel = if turn.mount.is_some() {
-            Some(self.with_reliquary(turn.owner, |rel| {
-                let profile = profiles
-                    .0
-                    .filter(|id| rel.active_compatibility_profile(*id).is_some());
+        let capture_rel = |owner, profile: Option<CompatibilityProfileId>| {
+            self.with_reliquary(owner, |rel| {
+                let profile = profile.filter(|id| rel.active_compatibility_profile(*id).is_some());
                 Ok::<_, GatewayError>(OwnerRecall {
                     snapshot: capture_memory_snapshot(rel, profile, include_vectors)?,
                     profile,
@@ -193,10 +239,17 @@ impl Instance {
                         )?
                     },
                 })
-            })??)
-        } else {
-            None
+            })?
         };
+        let rel = turn
+            .mount
+            .as_ref()
+            .map(|_| capture_rel(turn.owner, profiles.0))
+            .transpose()?;
+        let dependencies = turn
+            .dependency_owners()
+            .map(|owner| capture_rel(owner, dependency_profiles.get(&owner).copied()))
+            .collect::<Result<Vec<_>, _>>()?;
         let (phy_cut, phy) = self.with_observation_read(binding.owner(), true, |read| {
             let phy_cut = read_phy!(read, phy_audit_cut());
             if phy_cut.history_generation != binding.history_generation {
@@ -259,7 +312,12 @@ impl Instance {
             ))
         })??;
         self.validate_memory_retrieval(turn)?;
-        Ok(ScopedRecall { rel, phy, phy_cut })
+        Ok(ScopedRecall {
+            rel,
+            phy,
+            phy_cut,
+            dependencies,
+        })
     }
 
     pub(super) fn check_phy_delivery(
@@ -362,6 +420,58 @@ impl Instance {
         self.validate_memory_retrieval(turn)
     }
 
+    pub(super) fn check_dependency_selection(
+        &self,
+        turn: &MemoryRetrievalTurn,
+        graphs: &BTreeMap<OwnerId, u64>,
+        memories: &[RetrievalMemoryReference],
+        observations: &[ObservationCitation],
+    ) -> Result<(), GatewayError> {
+        if graphs.is_empty() && memories.is_empty() && observations.is_empty() {
+            return Ok(());
+        }
+        self.validate_memory_retrieval(turn)?;
+        let owners = turn.dependency_owners().collect::<BTreeSet<_>>();
+        if graphs.keys().any(|id| !owners.contains(id)) {
+            return Err(GatewayError::InvalidPreparedRetrieval);
+        }
+        let mut checked_memories = 0;
+        let mut checked_observations = 0;
+        for owner in owners {
+            let owner_text = hex(&owner.as_bytes());
+            let exact = memories
+                .iter()
+                .filter(|row| row.owner_id == owner_text)
+                .collect::<Vec<_>>();
+            let citations = observations
+                .iter()
+                .filter(|row| row.owner_id == owner.as_bytes())
+                .collect::<Vec<_>>();
+            let graph = graphs.get(&owner);
+            if exact.is_empty() && citations.is_empty() && graph.is_none() {
+                continue;
+            }
+            self.with_reliquary(owner, |rel| {
+                let snapshot = capture_memory_snapshot(rel, None, false)?;
+                if graph.is_some_and(|version| *version != snapshot.graph_version)
+                    || !exact.iter().all(|row| memory_is_current(&snapshot, row))
+                    || citations
+                        .iter()
+                        .any(|cite| rel.observation_citation_text(cite).is_err())
+                {
+                    return Err(GatewayError::StaleRetrieval);
+                }
+                Ok(())
+            })??;
+            checked_memories += exact.len();
+            checked_observations += citations.len();
+        }
+        if checked_memories != memories.len() || checked_observations != observations.len() {
+            return Err(GatewayError::InvalidPreparedRetrieval);
+        }
+        self.validate_memory_retrieval(turn)
+    }
+
     pub fn validate_inspected_scoped_selection(
         &self,
         turn: &MemoryRetrievalTurn,
@@ -375,18 +485,27 @@ impl Instance {
             .ok_or(GatewayError::InvalidPreparedRetrieval)?;
         let phy_owner = hex(&binding.owner().as_bytes());
         let rel_owner = hex(&turn.owner.as_bytes());
-        let (phy, rel): (Vec<_>, Vec<_>) = memories
+        let (phy, rel_and_dependencies): (Vec<_>, Vec<_>) = memories
             .iter()
             .cloned()
             .partition(|memory| memory.owner_id == phy_owner);
-        if rel.iter().any(|memory| memory.owner_id != rel_owner)
-            || observations.iter().any(|cite| {
+        let (rel, dependencies): (Vec<_>, Vec<_>) = rel_and_dependencies
+            .into_iter()
+            .partition(|memory| turn.mount.is_some() && memory.owner_id == rel_owner);
+        let dependency_citations = observations
+            .iter()
+            .copied()
+            .filter(|cite| {
                 cite.owner_id != binding.owner().as_bytes()
                     && (turn.mount.is_none() || cite.owner_id != turn.owner.as_bytes())
             })
-        {
-            return Err(GatewayError::InvalidPreparedRetrieval);
-        }
+            .collect::<Vec<_>>();
+        self.check_dependency_selection(
+            turn,
+            &BTreeMap::new(),
+            &dependencies,
+            &dependency_citations,
+        )?;
         self.check_phy_delivery(
             turn,
             Some(binding.history_generation),
@@ -397,14 +516,9 @@ impl Instance {
         if turn.mount.is_some() {
             self.with_reliquary(turn.owner, |owner| {
                 let snapshot = capture_memory_snapshot(owner, None, false)?;
-                let rel_current = rel.iter().all(|memory| {
-                    snapshot.memories.iter().any(|row| {
-                        let record = &row.revision.record;
-                        memory.memory_id == hex(&record.id.0)
-                            && memory.revision == record.revision
-                            && memory.body_id == hex(&record.body_id.0)
-                    })
-                });
+                let rel_current = rel
+                    .iter()
+                    .all(|memory| memory_is_current(&snapshot, memory));
                 let observations_current = observations
                     .iter()
                     .filter(|cite| cite.owner_id == turn.owner.as_bytes())
@@ -420,11 +534,17 @@ impl Instance {
             .iter()
             .map(|memory| {
                 let id = parse_memory_id(&memory.memory_id)?;
-                Ok(if memory.owner_id == phy_owner {
-                    phy_memory_key(binding.owner().as_bytes(), id)
+                if memory.owner_id == phy_owner {
+                    Ok(phy_memory_key(binding.owner().as_bytes(), id))
+                } else if memory.owner_id == rel_owner {
+                    Ok(id)
                 } else {
-                    id
-                })
+                    let owner = turn
+                        .dependency_owners()
+                        .find(|owner| hex(&owner.as_bytes()) == memory.owner_id)
+                        .ok_or(GatewayError::InvalidPreparedRetrieval)?;
+                    Ok(dependency_memory_key(owner.as_bytes(), id))
+                }
             })
             .collect()
     }
@@ -465,6 +585,15 @@ impl Instance {
     }
 }
 
+fn memory_is_current(snapshot: &RelRetrievalSnapshot, memory: &RetrievalMemoryReference) -> bool {
+    snapshot.memories.iter().any(|row| {
+        let record = &row.revision.record;
+        memory.memory_id == hex(&record.id.0)
+            && memory.revision == record.revision
+            && memory.body_id == hex(&record.body_id.0)
+    })
+}
+
 /// Remap only internal turn keys. Model requests, result references and host
 /// manifests retain the original Memory ID and its native owner.
 pub(super) fn phy_memory_key(owner: [u8; 16], id: MemoryId) -> MemoryId {
@@ -475,11 +604,20 @@ pub(super) fn phy_memory_key(owner: [u8; 16], id: MemoryId) -> MemoryId {
     MemoryId(key.finalize().into())
 }
 
+pub(super) fn dependency_memory_key(owner: [u8; 16], id: MemoryId) -> MemoryId {
+    let mut key = Sha256::new();
+    key.update(b"reliquary/dependency-recall-memory/v1\0");
+    key.update(owner);
+    key.update(id.0);
+    MemoryId(key.finalize().into())
+}
+
 #[derive(PartialEq)]
 pub(super) struct ScopedRecall {
     rel: Option<OwnerRecall>,
     phy: OwnerRecall,
     phy_cut: PhyAuditCut,
+    dependencies: Vec<OwnerRecall>,
 }
 
 #[derive(PartialEq)]
@@ -495,6 +633,7 @@ pub(super) struct ScopedEvaluation {
     pub evaluation: RetrievalEvaluation,
     pub preview: RetrievalPreview,
     pub phy_memories: Vec<RetrievalMemoryReference>,
+    pub dependency_graphs: BTreeMap<OwnerId, u64>,
     pub rel_memory: RelRetrievalSnapshot,
     pub removal_cut: u64,
 }
@@ -511,7 +650,10 @@ impl ScopedRecall {
     }
 
     fn owners(&self) -> impl Iterator<Item = &OwnerRecall> {
-        self.rel.iter().chain(std::iter::once(&self.phy))
+        self.rel
+            .iter()
+            .chain(std::iter::once(&self.phy))
+            .chain(&self.dependencies)
     }
 
     pub(super) fn evaluate(
@@ -527,40 +669,50 @@ impl ScopedRecall {
         let mut combined = primary.snapshot.clone();
         let phy = &self.phy.snapshot;
         let mut identities = BTreeMap::new();
-        let mut phy_keys = BTreeMap::new();
+        let mut secondary_keys = BTreeMap::new();
         if self.rel.is_none() {
             combined.memories.clear();
             combined.active_relations.clear();
             combined.vectors.clear();
         }
-        for row in &phy.memories {
-            let mut row = row.clone();
-            let id = row.revision.record.id;
-            let key = phy_memory_key(phy.owner_id, id);
-            identities.insert(key, (phy.owner_id, id));
-            phy_keys.insert(key, id);
-            row.revision.record.id = key;
-            let original_body = row.revision.record.body_id;
-            let body_key = MemoryBodyId(phy_memory_key(phy.owner_id, MemoryId(original_body.0)).0);
-            if let Some(vector) = phy.vectors.get(&original_body) {
-                combined.vectors.insert(body_key, vector.clone());
+        for secondary in std::iter::once(&self.phy).chain(&self.dependencies) {
+            let snapshot = &secondary.snapshot;
+            let key_for = if std::ptr::eq(secondary, &self.phy) {
+                phy_memory_key
+            } else {
+                dependency_memory_key
+            };
+            let key = |id| key_for(snapshot.owner_id, id);
+            for row in &snapshot.memories {
+                let mut row = row.clone();
+                let id = row.revision.record.id;
+                let internal = key(id);
+                identities.insert(internal, (snapshot.owner_id, id));
+                secondary_keys.insert(internal, (snapshot, id));
+                row.revision.record.id = internal;
+                row.freshness = None;
+                let original_body = row.revision.record.body_id;
+                let body_key = MemoryBodyId(key(MemoryId(original_body.0)).0);
+                if let Some(vector) = snapshot.vectors.get(&original_body) {
+                    combined.vectors.insert(body_key, vector.clone());
+                }
+                row.revision.record.body_id = body_key;
+                combined.memories.push(row);
             }
-            row.revision.record.body_id = body_key;
-            combined.memories.push(row);
+            combined
+                .active_relations
+                .extend(snapshot.active_relations.iter().filter_map(|relation| {
+                    let (NodeRef::Memory(source), NodeRef::Memory(target)) =
+                        (relation.source, relation.target)
+                    else {
+                        return None;
+                    };
+                    let mut relation = *relation;
+                    relation.source = NodeRef::Memory(key(MemoryId(source)).0);
+                    relation.target = NodeRef::Memory(key(MemoryId(target)).0);
+                    Some(relation)
+                }));
         }
-        combined
-            .active_relations
-            .extend(phy.active_relations.iter().filter_map(|relation| {
-                let (NodeRef::Memory(source), NodeRef::Memory(target)) =
-                    (relation.source, relation.target)
-                else {
-                    return None;
-                };
-                let mut relation = *relation;
-                relation.source = NodeRef::Memory(phy_memory_key(phy.owner_id, MemoryId(source)).0);
-                relation.target = NodeRef::Memory(phy_memory_key(phy.owner_id, MemoryId(target)).0);
-                Some(relation)
-            }));
         let observations = self
             .owners()
             .flat_map(|owner| owner.observations.iter())
@@ -572,6 +724,7 @@ impl ScopedRecall {
             .values()
             .map(|row| row.input.clone())
             .collect::<Vec<_>>();
+        let traverse = matches!(action, RetrievalAction::Traverse(_));
         let mut evaluation = evaluate_scoped_snapshot_retrieval(
             endpoint,
             prior,
@@ -606,11 +759,10 @@ impl ScopedRecall {
                 selected_observations.push(result);
                 continue;
             }
-            let (owner, id) = if let Some(id) = phy_keys.get(&row.id) {
-                (phy, *id)
-            } else {
-                (&primary.snapshot, row.id)
-            };
+            let (owner, id) = secondary_keys
+                .get(&row.id)
+                .copied()
+                .unwrap_or((&primary.snapshot, row.id));
             let mut result = project_memories(owner, [id])?
                 .pop()
                 .ok_or(GatewayError::StaleRetrieval)?;
@@ -620,7 +772,7 @@ impl ScopedRecall {
                 result.combined_score = Some(scores.combined);
             }
             let reference = result.reference();
-            if phy_keys.contains_key(&row.id) {
+            if owner.owner_id == phy.owner_id {
                 phy_memories.push(reference.clone());
             }
             ranked.push(RetrievalRankedHit::Memory { reference });
@@ -659,6 +811,12 @@ impl ScopedRecall {
             evaluation,
             preview,
             phy_memories,
+            dependency_graphs: self
+                .dependencies
+                .iter()
+                .filter(|_| traverse)
+                .map(|row| (OwnerId(row.snapshot.owner_id), row.snapshot.graph_version))
+                .collect(),
             rel_memory: primary.snapshot.clone(),
             removal_cut: primary.removal_cut,
         })

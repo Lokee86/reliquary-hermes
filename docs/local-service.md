@@ -49,6 +49,16 @@ Paths are absolute. Configuration is scoped to the `hermes_home` that the pinned
 
 `provider.json` stores the absolute `binary` path. Hermes stores `RELIQUARY_HERMES_TOKEN` in the active profile's private secret scope. Both JSON configuration files contain only nonsecret settings. The client starts the binary as `reliquary-hermes-host --state-dir <absolute-directory>` with a bounded JSON token bootstrap over standard input. The child inherits only the OS variables needed for startup and uses the state directory for its temporary files.
 
+### Persistent agent profiles
+
+For a new persistent agent, set `reliquary.persistent_agent: true` in its Hermes `config.yaml` before running Memory Setup. Select a dedicated main REL and the authorized active PHY. Setup records the stable profile ID and the profile's home with the existing owner registration. An existing stopped profile can be enrolled through its trusted `owners.json` by setting `persistent_agent` to `true` and `agent_home` to the absolute profile home. The committed primary REL becomes the agent's durable Archive and experience destination. Start a new chat when a historical session was recorded in a different REL.
+
+Register shared project knowledge through the existing `projects` map. The service declares these project RELs on the agent's primary REL and grants read access. An authenticated project selection changes the authorized branch for Ego, Context and ordinary recall. The stock provider can use the local `session_projects` map when the Hermes build lacks project attribution. Selecting a project leaves the session's Archive REL and source-time PHY binding intact. A normal Setup owner switch can change the available project RELs or active PHY. The registered agent primary REL stays fixed.
+
+Persistent profiles use operation-scoped leases for the registered PHY. Enable `reliquary.shared_phy: true` before ordinary profile Setup, or set `shared_phy` in its `owners.json` before restart, to share that PHY with an ordinary assistant. Every profile still needs its own authorized PHY registration. When Ego is enabled, persistent agents retain their Hermes personality and receive Pins and verified summaries without spending any budget on the PHY Identity. Ordinary assistants continue to receive the approved Identity.
+
+Hermes profile rename moves profile-local paths and keeps the accepted owner IDs. The clone hook enrolls a fresh profile ID, service credential and empty dedicated REL. It carries the configured shared owner choices into the new profile and starts its own source and delivery history.
+
 The graph uses the authenticated Web SDK byte transport. For Desktop graph support, build Hermes Desktop with the [bounded plugin REST byte bridge](../patches/hermes-45882968-plugin-rest-bytes.patch) on an isolated checkout at `458829681db8761e50b8242aa034d23ae9bcdcd5`. The SDK forwards bounded `application/octet-stream` bytes over its existing profile-aware REST and Electron IPC path. On a stock Desktop build, List and the inspector remain available and Graph explains the required host capability.
 
 ### Platform installation

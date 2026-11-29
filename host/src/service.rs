@@ -208,8 +208,18 @@ impl Service {
     // Finish owner responses before publishing a different grant set. Model
     // callbacks and heartbeats remain available while owner work drains.
     fn with_owner_admission(&self, path: &str, run: impl FnOnce()) -> Result<(), HttpError> {
+        let project_attach = path == ATTACH
+            && self
+                .registry
+                .lock()
+                .map_err(|_| UNAVAILABLE)?
+                .persistent_agent();
         if path == SETUP_APPLY {
             let _permit = self.owner_requests.try_write().map_err(owner_gate_error)?;
+            run();
+        } else if project_attach {
+            // Complete authorized replies before publishing a new session project.
+            let _permit = self.owner_requests.write().map_err(|_| UNAVAILABLE)?;
             run();
         } else if path == RUNTIME_HEARTBEAT
             || (path.starts_with("/v1/inference/") && path != IDENTITY)
@@ -592,9 +602,15 @@ impl Service {
             return Err(FORBIDDEN);
         }
         let mut registry = self.registry.lock().map_err(|_| UNAVAILABLE)?;
+        let prior_scope = registry.knowledge_scope(&request.session_id).ok();
         let binding = registry
             .bind_session(&request.session_id, request.project_id.as_deref())
             .map_err(attach_error)?;
+        if prior_scope.is_some()
+            && prior_scope != registry.knowledge_scope(&request.session_id).ok()
+        {
+            self.invalidate_retrieval(instance, &request.session_id);
+        }
         if let Ok(mut sources) = self.sources.try_lock() {
             sources.resume(instance, &registry, &request.session_id, |owner, phy| {
                 self.ensure_source_embedding_owners(instance, &registry, owner, phy)
@@ -808,13 +824,16 @@ impl Service {
             .source_owner(&request.session_id, true)
             .map_err(attach_error)?;
         let phy = registry.active_phy_recall();
+        let scope = registry
+            .knowledge_scope(&request.session_id)
+            .map_err(attach_error)?;
         drop(registry);
         self.ensure_embedding_owner(instance, owner)?;
         let permit = RetrievalPermit::acquire(&self.retrieval_busy).ok_or(RETRIEVAL_BUSY)?;
         let mut slot = self.retrieval.try_lock().map_err(|_| UNAVAILABLE)?;
         let mut work = slot.take_for_work();
         drop(slot);
-        let response = work.prepare(&request, bytes, instance, owner, phy);
+        let response = work.prepare(&request, bytes, instance, owner, phy, scope);
         self.restore_retrieval(instance, work)?;
         drop(permit);
         response
@@ -896,6 +915,16 @@ impl Service {
                         }
                     };
                     let phy = registry.active_phy_recall();
+                    let scope = match registry.knowledge_scope(&request.session_id) {
+                        Ok(scope) => scope,
+                        Err(error) => {
+                            return Ok(HttpResponse::ok(request.error(
+                                error.status(),
+                                error.code(),
+                                error.retryable(),
+                            )));
+                        }
+                    };
                     drop(registry);
                     let context_access = request.operation == Operation::MemoryContext
                         && matches!(
@@ -944,6 +973,7 @@ impl Service {
                         &self.registry,
                         owner,
                         phy,
+                        scope,
                         &self.sources,
                         &self.runtimes,
                         retrieval_deadline,

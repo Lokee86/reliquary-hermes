@@ -190,6 +190,89 @@ impl TrustedHostAdapter for Host {
 }
 
 #[test]
+fn selected_dependency_delivery_recovers_without_project_credit() {
+    let fixture = Fixture::new();
+    let gateway = &fixture.gateway;
+    gateway.quiesce_owner(fixture.owner).unwrap();
+    let project = gateway.mount_reliquary_current(&fixture.path).unwrap();
+    let private_path = fixture.path.with_extension("phy");
+    let primary_path = fixture.path.with_extension("primary.rel");
+    drop(PhyWriter::create_path(&private_path, [134; 16]).unwrap());
+    drop(RelWriter::create_current_path(&primary_path, [135; 16]).unwrap());
+    let private = gateway.mount_phylactery_current(&private_path).unwrap();
+    let primary = gateway
+        .mount_writable_reliquary_current(&primary_path)
+        .unwrap();
+    let agent = gateway
+        .instance("agent", [primary, project], [private])
+        .unwrap();
+    agent
+        .replace_rel_dependencies(primary, 0, vec![project.as_bytes()])
+        .unwrap();
+    let host = connect(gateway, Arc::new(Host::default()));
+    let create_turn = |scope| {
+        agent
+            .begin_scoped_memory_retrieval_with_dependencies(
+                primary,
+                ActivePhyRecall::new(private),
+                "project-turn",
+                RetrievalMode::Deliver,
+                scope,
+            )
+            .unwrap()
+    };
+    let scope = RelDependencyScope::Project(project);
+    let turn = create_turn(scope);
+    let prepared = agent
+        .prepare_agentic_memory_delivery(
+            &turn,
+            &route(),
+            RetrievalAction::Query("needle".into()),
+            None,
+            None,
+        )
+        .unwrap()
+        .prepared
+        .unwrap();
+    let preview = agent
+        .preview_agentic_memory_delivery(&turn, &prepared)
+        .unwrap();
+    assert_eq!(preview.memories.len(), 1);
+    assert_eq!(preview.memories[0].owner_id, hex(&project.as_bytes()));
+    assert!(!prepared.has_rel_memories());
+    assert_eq!(
+        agent
+            .deliver_agentic_memory_confirmed(&turn, &prepared, &host)
+            .unwrap(),
+        RetrievalDeliveryOutcome::Confirmed {
+            recorded_memory_use: false
+        }
+    );
+    let recovered = create_turn(scope);
+    assert!(
+        !agent
+            .recover_agentic_memory_delivery(&recovered, prepared.stable_id(), &host)
+            .unwrap()
+    );
+    assert!(
+        agent
+            .recover_agentic_memory_delivery(
+                &create_turn(RelDependencyScope::PrimaryOnly),
+                prepared.stable_id(),
+                &host
+            )
+            .is_err()
+    );
+    assert!(
+        agent
+            .with_reliquary(primary, |rel| rel
+                .accepted_external_use(prepared.stable_id())
+                .is_none())
+            .unwrap()
+    );
+}
+
+#[test]
 fn passive_reads_and_preparation_never_credit_and_confirmed_retry_does_once() {
     let fixture = Fixture::new();
     let alice = fixture.alice();

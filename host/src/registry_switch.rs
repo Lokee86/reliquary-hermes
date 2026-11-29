@@ -174,7 +174,8 @@ impl Registry {
                     &self.gateway,
                     owner,
                     &next.owners[&owner],
-                    self.writable_phy(),
+                    next.writable_rel(owner),
+                    false,
                 )?);
             }
         }
@@ -184,6 +185,7 @@ impl Registry {
                 next.active_phy,
                 &next.owners[&next.active_phy],
                 self.writable_phy(),
+                self.shared_phy,
             )?);
         }
         let admissions = Admissions::new(
@@ -193,6 +195,7 @@ impl Registry {
             &self.credential,
             self.writable_phy(),
         )?;
+        admissions.declare_project_dependencies(next)?;
         Ok((mounted_rels, admissions))
     }
 
@@ -217,18 +220,30 @@ impl Admissions {
             TrustedHostAdmission::new([HostCredentialBinding::new(
                 topology.active_phy.to_string(),
                 credential,
-                rels.iter().copied().map(OwnerGrant::ManageRel),
+                rels.iter().copied().map(|id| {
+                    if topology.writable_rel(id) {
+                        OwnerGrant::ManageRel(id)
+                    } else {
+                        OwnerGrant::ViewRel(id)
+                    }
+                }),
             )])
             .install(gateway)
             .map_err(owner_error)?;
         let dashboard_actor = dashboard.authenticate(credential).map_err(owner_error)?;
+        let rel_grants = || {
+            rels.iter().copied().map(|id| {
+                if topology.writable_rel(id) {
+                    OwnerGrant::OperateRel(id)
+                } else {
+                    OwnerGrant::ViewRel(id)
+                }
+            })
+        };
         let (provider, provider_control) = TrustedHostAdmission::new([HostCredentialBinding::new(
             &topology.principal_id,
             credential,
-            rels.iter()
-                .copied()
-                .map(OwnerGrant::OperateRel)
-                .chain([OwnerGrant::ViewPhylactery(topology.active_phy)]),
+            rel_grants().chain([OwnerGrant::ViewPhylactery(topology.active_phy)]),
         )])
         .install(gateway)
         .map_err(owner_error)?;
@@ -237,10 +252,7 @@ impl Admissions {
             let (admission, control) = TrustedHostAdmission::new([HostCredentialBinding::new(
                 &topology.principal_id,
                 credential,
-                rels.iter()
-                    .copied()
-                    .map(OwnerGrant::OperateRel)
-                    .chain([OwnerGrant::OperatePhylactery(topology.active_phy)]),
+                rel_grants().chain([OwnerGrant::OperatePhylactery(topology.active_phy)]),
             )])
             .install(gateway)
             .map_err(owner_error)?;
@@ -261,6 +273,35 @@ impl Admissions {
         })
     }
 
+    pub(super) fn declare_project_dependencies(
+        &self,
+        topology: &Topology,
+    ) -> Result<(), RegistryError> {
+        if !topology.persistent_agent() || topology.projects.is_empty() {
+            return Ok(());
+        }
+        let primary = self
+            .dashboard_actor
+            .workspace_management(topology.main_rel)
+            .map_err(owner_error)?;
+        let current = primary.rel_dependencies().map_err(owner_error)?;
+        let mut dependencies = current
+            .dependencies
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        dependencies.extend(topology.projects.values().map(|owner| owner.rel_id));
+        if dependencies.len() != current.dependencies.len() {
+            primary
+                .replace_rel_dependencies(
+                    current.generation,
+                    &dependencies.into_iter().collect::<Vec<_>>(),
+                )
+                .map_err(owner_error)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn revoke(&self, credential: &str) -> Result<(), RegistryError> {
         let provider = self.provider_control.revoke(credential);
         let dashboard = self.dashboard_control.revoke(credential);
@@ -276,19 +317,21 @@ pub(super) fn mount_on_startup(
     gateway: &Gateway,
     topology: &Topology,
     writable_phy: bool,
+    shared_phy: bool,
 ) -> Result<BTreeSet<OwnerId>, RegistryError> {
     mount_registered(
         gateway,
         topology.active_phy,
         &topology.owners[&topology.active_phy],
         writable_phy,
+        shared_phy,
     )?;
     let mut rels = BTreeSet::new();
     for (&owner, entry) in &topology.owners {
         if entry.kind != OwnerKind::Rel {
             continue;
         }
-        match mount_registered(gateway, owner, entry, writable_phy) {
+        match mount_registered(gateway, owner, entry, topology.writable_rel(owner), false) {
             Ok(_) => {
                 rels.insert(owner);
             }
@@ -303,23 +346,22 @@ fn mount_registered(
     gateway: &Gateway,
     expected: OwnerId,
     owner: &RegisteredOwner,
-    writable_phy: bool,
+    writable: bool,
+    shared_phy: bool,
 ) -> Result<StagedMount, RegistryError> {
     let path = owner_file(&owner.path)?;
     if path != owner.path {
         return Err(CHANGED);
     }
-    let mounted = gateway
-        .mount_owner_path(
-            &path,
-            owner.kind,
-            owner.kind == OwnerKind::Rel || writable_phy,
-            Some(expected),
-        )
-        .map_err(|error| match error.kind() {
-            ProductErrorKind::Admission => CHANGED,
-            _ => owner_error(error),
-        })?;
+    let mounted = if shared_phy {
+        gateway.mount_shared_phylactery_path(&path, writable, Some(expected))
+    } else {
+        gateway.mount_owner_path(&path, owner.kind, writable, Some(expected))
+    }
+    .map_err(|error| match error.kind() {
+        ProductErrorKind::Admission => CHANGED,
+        _ => owner_error(error),
+    })?;
     Ok((mounted, owner.kind))
 }
 

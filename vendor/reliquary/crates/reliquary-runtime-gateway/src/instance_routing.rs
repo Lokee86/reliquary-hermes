@@ -74,10 +74,7 @@ impl Instance {
             .writer
             .lock()
             .map_err(|_| GatewayError::RegistryPoisoned)?;
-        let mut phy = phy
-            .writer
-            .lock()
-            .map_err(|_| GatewayError::RegistryPoisoned)?;
+        let mut phy = phy.write()?;
         let _publication = self
             .credential_publication
             .read()

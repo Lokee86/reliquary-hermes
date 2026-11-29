@@ -22,7 +22,7 @@ use reliquary_switchboard::{
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_AGENTIC_OBSERVATIONS: usize = reliquary_application::MAX_AGENTIC_CANDIDATES;
 
@@ -47,6 +47,7 @@ pub struct PreparedMemoryDelivery {
     pub(super) phy_generation: Option<[u8; 32]>,
     pub(super) phy_graph: Option<u64>,
     pub(super) phy_memories: Vec<RetrievalMemoryReference>,
+    pub(super) dependency_graphs: BTreeMap<OwnerId, u64>,
     pub(super) body_bindings: Vec<(
         reliquary_owner_session::model::MemoryId,
         u64,
@@ -103,6 +104,7 @@ pub struct MemoryRetrievalRoute(Arc<dyn DecisionEndpoint>);
 pub struct MemoryQueryEmbedding {
     pub rel_profile: Option<CompatibilityProfileId>,
     pub phy_profile: Option<CompatibilityProfileId>,
+    pub dependencies: BTreeMap<OwnerId, CompatibilityProfileId>,
     pub vector: Vec<f32>,
 }
 impl MemoryRetrievalRoute {
@@ -157,8 +159,17 @@ pub struct MemoryRetrievalTurn {
     pub(super) state: std::sync::Mutex<TurnState>,
     mount: Option<RelMount>,
     phy: Option<scoped::PhyRecallBinding>,
+    dependencies: Option<scoped::DependencyRecallBinding>,
     mode: RetrievalMode,
     delivery: Mutex<()>,
+}
+
+impl MemoryRetrievalTurn {
+    pub fn dependency_owners(&self) -> impl Iterator<Item = OwnerId> + '_ {
+        self.dependencies
+            .iter()
+            .flat_map(scoped::DependencyRecallBinding::owners)
+    }
 }
 
 #[derive(Serialize)]
@@ -195,6 +206,8 @@ struct DeliveryPayload<'a> {
     pub(super) phy_graph: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) phy_owner_id: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) dependency_graphs: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) ranked: Vec<RetrievalRankedHit>,
 }
@@ -225,6 +238,8 @@ pub(super) struct DeliveryManifest {
     pub(super) phy_graph: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) phy_owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) dependency_graphs: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) ranked: Vec<RetrievalRankedHit>,
 }

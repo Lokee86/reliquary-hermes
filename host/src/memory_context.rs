@@ -9,7 +9,7 @@ use reliquary_memory::{
     ActivePhyRecall, CapabilityRouter, ConfiguredRuntime, EarlierMemoryContextPackage, Instance,
     MemoryContextClock, MemoryContextDeliveryOutcome, MemoryContextFollowUp,
     MemoryContextProjection, MemoryContextTurn, MemoryDeliveryOperation, MemoryDeliveryStatus,
-    OwnerId,
+    OwnerId, RelDependencyScope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -231,6 +231,7 @@ impl History {
 
 struct State {
     turn: MemoryContextTurn,
+    scope: RelDependencyScope,
     router: CapabilityRouter,
     touched: Instant,
     pending: Option<String>,
@@ -281,12 +282,34 @@ impl ContextService {
     ) -> Result<Value, HttpError> {
         let turn_id = root_turn_id(&key);
         let now = Instant::now();
+        let scope = registry
+            .lock()
+            .map_err(|_| UNAVAILABLE)?
+            .knowledge_scope(&key.2)
+            .map_err(|error| HttpError::new(409, error.code(), error.retryable()))?;
         self.turns
             .retain(|_, state| now.duration_since(state.touched) <= TURN_TTL);
+        if self
+            .turns
+            .get(&key)
+            .is_some_and(|state| state.scope != scope)
+        {
+            self.turns.remove(&key);
+        }
         if !self.turns.contains_key(&key) {
-            let mut turn = instance
-                .begin_memory_context_turn(Some(owner), Some(phy), &key.2, &turn_id)
-                .map_err(product_error)?;
+            let mut turn = match scope {
+                RelDependencyScope::All => {
+                    instance.begin_memory_context_turn(Some(owner), Some(phy), &key.2, &turn_id)
+                }
+                _ => instance.begin_memory_context_turn_with_dependencies(
+                    owner,
+                    Some(phy),
+                    &key.2,
+                    &turn_id,
+                    scope,
+                ),
+            }
+            .map_err(product_error)?;
             let history = self.history.clone();
             let router = registry
                 .lock()
@@ -317,6 +340,7 @@ impl ContextService {
                 key.clone(),
                 State {
                     turn,
+                    scope,
                     router,
                     touched: now,
                     pending,
