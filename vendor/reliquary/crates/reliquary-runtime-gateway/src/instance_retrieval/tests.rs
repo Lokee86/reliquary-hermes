@@ -946,3 +946,237 @@ fn temporal_recovery_rejects_a_manifest_without_an_exact_memory_revision_and_bod
     assert_eq!(state.turn.query(), None);
     assert!(state.turn.selected().is_empty());
 }
+
+#[test]
+fn scoped_recall_excludes_rewound_phy_memory_before_ranking() {
+    use reliquary_application::native_import_source::{
+        HermesCopiedMessage, HermesCopiedRole, HermesCopiedSnapshot, HermesCopyScope,
+        HermesCopySourceChange, NativeImportPlan,
+    };
+    use reliquary_application::native_import_workflow::settle_native_import;
+    use reliquary_owner_session::{
+        model::{EpisodeId, MemorySourceRef},
+        records::GroupedInsomniaCompletion,
+    };
+
+    let fixture = Fixture::new();
+    let phy_path = fixture.path.with_extension("phy");
+    let scope = HermesCopyScope::new("recall-fixture".into(), "chat".into()).unwrap();
+    let sources = [
+        (
+            "kept",
+            "Earlier needle preference",
+            "I prefer a brief needle update.",
+        ),
+        (
+            "rewound",
+            "Needle target",
+            "My needle target is the long version.",
+        ),
+    ];
+    let plan = NativeImportPlan::from_hermes_copy(HermesCopiedSnapshot {
+        scope: scope.clone(),
+        branch_id: None,
+        source_revision: None,
+        messages: sources
+            .iter()
+            .enumerate()
+            .map(|(index, (node, _, content))| HermesCopiedMessage {
+                message_uid: (*node).into(),
+                role: HermesCopiedRole::User,
+                timestamp_ns: index as i64 + 1,
+                content: (*content).into(),
+                author: None,
+            })
+            .collect(),
+    })
+    .unwrap();
+    let actor = fixture.alice();
+    let staged = actor.stage_native_import(fixture.owner, plan).unwrap();
+    let [episode] = staged.episode_ids.as_slice() else {
+        panic!("both copied turns should be in one Episode");
+    };
+    let at = actor
+        .native_import_status(fixture.owner, &staged.import_id)
+        .unwrap()
+        .unwrap()
+        .started_at_ns;
+    actor
+        .with_rel_writer(fixture.owner, |writer| {
+            let claim = writer
+                .claim_native_import_episode(
+                    &staged.import_id,
+                    EpisodeId(*episode),
+                    "recall-fixture",
+                    at,
+                    100,
+                )
+                .unwrap();
+            writer
+                .commit_native_import_completion_with_routed_receipts(
+                    &staged.import_id,
+                    claim.work.lease_token.unwrap(),
+                    GroupedInsomniaCompletion {
+                        episode_id: *episode,
+                        attempt: claim.work.attempt_count,
+                        started_at_ns: claim.started_at_ns,
+                        completed_at_ns: at + 1,
+                        transaction_time_ns: at + 1,
+                        extractor_model: "fixture".into(),
+                        extractor_version: "v1".into(),
+                        rejected_count: 0,
+                        memory_ids: vec![],
+                        external_memory_refs: vec![],
+                        global_version_start: writer.next_global_version().unwrap(),
+                        bodies: vec![],
+                        memory_records: vec![],
+                        routing_metadata: vec![],
+                        freshness_birth_turn: None,
+                        freshness_policy_version: None,
+                        freshness_birth_memory_ids: vec![],
+                        retention: None,
+                    },
+                    at + 1,
+                    &[],
+                )
+                .unwrap();
+            settle_native_import(writer, &staged.import_id).unwrap();
+            writer
+                .complete_native_import(&staged.import_id, at + 2)
+                .unwrap();
+        })
+        .unwrap();
+
+    drop(PhyWriter::create_path(&phy_path, [134; 16]).unwrap());
+    let [kept, rewound] = {
+        let mut container = Container::open_writer(&phy_path).unwrap();
+        let mut memories = MemoryStore::open(&container).unwrap();
+        sources.map(|(node, title, content)| {
+            memories
+                .publish_versioned_creation(
+                    &mut container,
+                    MemoryDraft {
+                        title: title.into(),
+                        content: content.into(),
+                        category: "fact".into(),
+                        memory_type: "semantic".into(),
+                        authority_kind: "direct".into(),
+                        temporal_status: "current".into(),
+                        scope: "user".into(),
+                        lifecycle_state: "knowledge".into(),
+                        archived: false,
+                        parent_id: None,
+                        superseded_by: None,
+                        source_node_id: None,
+                        content_source_conversation_id: None,
+                        content_source_node_id: None,
+                        grounding_source_conversation_id: None,
+                        grounding_source_node_id: None,
+                        source_episode_id: None,
+                        source_ref: Some(MemorySourceRef {
+                            owner_id: hex(&fixture.owner.as_bytes()),
+                            principal_id: None,
+                            source_episode_id: *episode,
+                            source_node_id: node.into(),
+                            content_source_conversation_id: None,
+                            content_source_node_id: None,
+                            grounding_source_conversation_id: None,
+                            grounding_source_node_id: None,
+                        }),
+                        source_time_ns: None,
+                        temporal_inference: None,
+                        mutation_id: format!("retained-{node}"),
+                        created_at_ns: 3,
+                        updated_at_ns: 3,
+                    },
+                    3,
+                )
+                .unwrap()
+                .revision
+                .record
+                .id
+        })
+    };
+    let phy = fixture
+        .gateway
+        .mount_writable_phylactery_current(&phy_path)
+        .unwrap();
+    let instance = fixture
+        .gateway
+        .instance("alice", [fixture.owner], [phy])
+        .unwrap();
+    let active = ActivePhyRecall::new(phy);
+    let start = |owner, id, mode| {
+        instance
+            .begin_scoped_memory_retrieval(owner, active.clone(), id, mode)
+            .unwrap()
+    };
+    let query = |turn: &MemoryRetrievalTurn, limit| {
+        instance
+            .evaluate_agentic_memory_with_policy(
+                turn,
+                &route(),
+                RetrievalAction::Query("needle target".into()),
+                None,
+                RetrievalConfig {
+                    result_limit: limit,
+                    ..RetrievalConfig::default()
+                },
+                || Ok(None),
+            )
+            .unwrap()
+    };
+    let before = query(
+        &start(Some(fixture.owner), "before", RetrievalMode::Inspect),
+        2,
+    )
+    .preview
+    .unwrap();
+    assert!(
+        before
+            .memories
+            .iter()
+            .any(|row| row.memory_id == hex(&rewound.0))
+    );
+    let prior = start(None, "prepared-before-rewind", RetrievalMode::Deliver);
+    let prepared = query(&prior, 2).prepared.unwrap();
+
+    instance
+        .apply_hermes_copy_source_change(
+            fixture.owner,
+            &scope,
+            staged.source_sha256,
+            "rewind",
+            HermesCopySourceChange::Rewind {
+                last_surviving_message_uid: Some("kept".into()),
+            },
+        )
+        .unwrap();
+
+    let after = query(
+        &start(Some(fixture.owner), "after", RetrievalMode::Inspect),
+        2,
+    )
+    .preview
+    .unwrap();
+    let rel_id = hex(&fixture.owner.as_bytes());
+    let phy_id = hex(&phy.as_bytes());
+    assert_eq!(after.ranked.len(), 2);
+    assert_eq!(after.memories.len(), 2);
+    assert!(
+        after
+            .memories
+            .iter()
+            .any(|row| { row.owner_id == rel_id && row.content == "needle first exact body" })
+    );
+    assert!(
+        after
+            .memories
+            .iter()
+            .any(|row| { row.owner_id == phy_id && row.memory_id == hex(&kept.0) })
+    );
+    assert!(matches!(
+        instance.preview_agentic_memory_delivery(&prior, &prepared),
+        Err(GatewayError::StaleRetrieval)
+    ));
+}

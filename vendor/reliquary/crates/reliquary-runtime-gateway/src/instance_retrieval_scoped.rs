@@ -6,7 +6,9 @@ use crate::instance_retrieval::preview::project_memories;
 use reliquary_application::{AgenticScope, RetrievalConfig, evaluate_scoped_snapshot_retrieval};
 use reliquary_owner_session::{
     PhyAuditCut, RelRetrievalMemory, RelRetrievalSnapshot,
-    model::{CompatibilityProfile, MemoryBodyId, MemoryRevision, NodeRef, PayloadState},
+    model::{
+        CompatibilityProfile, MemoryBodyId, MemoryRecord, MemoryRevision, NodeRef, PayloadState,
+    },
 };
 use std::collections::BTreeMap;
 use std::sync::{Weak, atomic::AtomicBool};
@@ -250,7 +252,7 @@ impl Instance {
             .dependency_owners()
             .map(|owner| capture_rel(owner, dependency_profiles.get(&owner).copied()))
             .collect::<Result<Vec<_>, _>>()?;
-        let (phy_cut, phy) = self.with_observation_read(binding.owner(), true, |read| {
+        let (phy_cut, mut phy) = self.with_observation_read(binding.owner(), true, |read| {
             let phy_cut = read_phy!(read, phy_audit_cut());
             if phy_cut.history_generation != binding.history_generation {
                 return Err(GatewayError::StaleRetrieval);
@@ -311,6 +313,9 @@ impl Instance {
                 },
             ))
         })??;
+        // Resolve REL provenance after releasing the PHY read guard. Routed
+        // publication can hold the REL writer while acquiring the PHY writer.
+        self.filter_withdrawn_phy_memories(&mut phy.snapshot)?;
         self.validate_memory_retrieval(turn)?;
         Ok(ScopedRecall {
             rel,
@@ -318,6 +323,64 @@ impl Instance {
             phy_cut,
             dependencies,
         })
+    }
+
+    fn withdrawn_phy_memories<'a>(
+        &self,
+        memories: impl IntoIterator<Item = &'a MemoryRecord>,
+    ) -> Result<BTreeSet<MemoryId>, GatewayError> {
+        let mut source_owners = BTreeMap::<_, Vec<_>>::new();
+        for record in memories {
+            if let Some(source) = &record.source_ref
+                && let Some(owner) = OwnerId::from_hex(&source.owner_id)
+                && self.rel_grants.contains(&owner)
+            {
+                source_owners
+                    .entry(owner)
+                    .or_default()
+                    .push((record.id, source));
+            }
+        }
+        let mut withdrawn = BTreeSet::new();
+        for (owner, sources) in source_owners {
+            match self.with_reliquary(owner, |rel| {
+                for (id, source) in sources {
+                    if rel.routed_memory_source_removed(source) {
+                        withdrawn.insert(id);
+                    }
+                }
+            }) {
+                Ok(()) | Err(GatewayError::UnknownOwner(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(withdrawn)
+    }
+
+    fn filter_withdrawn_phy_memories(
+        &self,
+        snapshot: &mut RelRetrievalSnapshot,
+    ) -> Result<(), GatewayError> {
+        let withdrawn =
+            self.withdrawn_phy_memories(snapshot.memories.iter().map(|row| &row.revision.record))?;
+        if withdrawn.is_empty() {
+            return Ok(());
+        }
+        snapshot
+            .memories
+            .retain(|row| !withdrawn.contains(&row.revision.record.id));
+        snapshot.active_relations.retain(|relation| {
+            [relation.source, relation.target].into_iter().all(
+                |node| !matches!(node, NodeRef::Memory(id) if withdrawn.contains(&MemoryId(id))),
+            )
+        });
+        let bodies = snapshot
+            .memories
+            .iter()
+            .map(|row| row.revision.record.body_id)
+            .collect::<BTreeSet<_>>();
+        snapshot.vectors.retain(|body, _| bodies.contains(body));
+        Ok(())
     }
 
     pub(super) fn check_phy_delivery(
@@ -339,24 +402,26 @@ impl Instance {
         if generation != Some(binding.history_generation) {
             return Err(GatewayError::StaleRetrieval);
         }
-        self.with_observation_read(owner, true, |read| {
+        let records = self.with_observation_read(owner, true, |read| {
             let cut = read_phy!(read, phy_audit_cut());
             if cut.history_generation != binding.history_generation
                 || graph.is_some_and(|graph| cut.graph != graph)
             {
                 return Err(GatewayError::StaleRetrieval);
             }
+            let mut records = Vec::with_capacity(memories.len());
             for memory in memories {
                 let id = parse_memory_id(&memory.memory_id)?;
-                let exact =
-                    read_phy!(read, phy_audit_evidence(cut, id))?.is_some_and(|(record, _)| {
-                        memory.owner_id == hex(&owner.as_bytes())
-                            && memory.revision == record.revision
-                            && memory.body_id == hex(&record.body_id.0)
-                    });
-                if !exact {
+                let Some((record, _)) = read_phy!(read, phy_audit_evidence(cut, id))? else {
+                    return Err(GatewayError::StaleRetrieval);
+                };
+                if memory.owner_id != hex(&owner.as_bytes())
+                    || memory.revision != record.revision
+                    || memory.body_id != hex(&record.body_id.0)
+                {
                     return Err(GatewayError::StaleRetrieval);
                 }
+                records.push(record);
             }
             for citation in observations
                 .into_iter()
@@ -366,10 +431,14 @@ impl Instance {
                     return Err(GatewayError::StaleRetrieval);
                 }
             }
-            Ok(())
+            Ok(records)
         })??;
+        if !self.withdrawn_phy_memories(&records)?.is_empty() {
+            return Err(GatewayError::StaleRetrieval);
+        }
         self.validate_memory_retrieval(turn)
     }
+
     pub(super) fn revalidate_recovered_phy<'a>(
         &self,
         turn: &MemoryRetrievalTurn,
@@ -380,25 +449,27 @@ impl Instance {
             .phy
             .as_ref()
             .ok_or(GatewayError::InvalidPreparedRetrieval)?;
-        self.with_observation_read(binding.owner(), true, |read| {
+        let records = self.with_observation_read(binding.owner(), true, |read| {
             let cut = read_phy!(read, phy_audit_cut());
             if Some(cut.history_generation) != manifest.phy_generation
                 || manifest.phy_graph.is_some_and(|graph| cut.graph != graph)
             {
                 return Err(GatewayError::StaleRetrieval);
             }
+            let mut records = Vec::new();
             for memory in memories {
                 let id = parse_memory_id(&memory.memory_id)?;
-                let exact =
-                    read_phy!(read, phy_audit_evidence(cut, id))?.is_some_and(|(record, body)| {
-                        record.revision == memory.revision
-                            && hex(&record.body_id.0) == memory.body_id
-                            && body.title == memory.title
-                            && body.content == memory.content
-                    });
-                if !exact {
+                let Some((record, body)) = read_phy!(read, phy_audit_evidence(cut, id))? else {
+                    return Err(GatewayError::StaleRetrieval);
+                };
+                if record.revision != memory.revision
+                    || hex(&record.body_id.0) != memory.body_id
+                    || body.title != memory.title
+                    || body.content != memory.content
+                {
                     return Err(GatewayError::StaleRetrieval);
                 }
+                records.push(record);
             }
             for claim in manifest
                 .observations
@@ -415,8 +486,11 @@ impl Instance {
                     return Err(GatewayError::StaleRetrieval);
                 }
             }
-            Ok(())
+            Ok(records)
         })??;
+        if !self.withdrawn_phy_memories(&records)?.is_empty() {
+            return Err(GatewayError::StaleRetrieval);
+        }
         self.validate_memory_retrieval(turn)
     }
 

@@ -1,6 +1,6 @@
 use super::*;
 use reliquary_archive::EpisodeId;
-use reliquary_memory_core::MemoryRecord;
+use reliquary_memory_core::{MemoryRecord, MemorySourceRef};
 
 /// Check exact stored provenance against the Archive at the specified cut.
 /// Memory and Archive clocks are independent. Historical publication replay
@@ -131,6 +131,35 @@ impl RelSession {
             .memories
             .revision_record(id, Some(revision))
             .is_ok_and(|record| self.source_eligibility().allows(record))
+    }
+
+    /// Check the cited turns of a Memory routed from this REL to a PHY.
+    pub fn routed_memory_source_removed(&self, source: &MemorySourceRef) -> bool {
+        if self.archive_source_removal_version() == 0
+            || !matches_owner(&source.owner_id, &self.owner_id)
+        {
+            return false;
+        }
+        let episode_conversation = self
+            .archive
+            .episode(EpisodeId(source.source_episode_id))
+            .map(|episode| episode.conversation_id.as_str());
+        [
+            (episode_conversation, Some(source.source_node_id.as_str())),
+            (
+                source.content_source_conversation_id.as_deref(),
+                source.content_source_node_id.as_deref(),
+            ),
+            (
+                source.grounding_source_conversation_id.as_deref(),
+                source.grounding_source_node_id.as_deref(),
+            ),
+        ]
+        .into_iter()
+        .any(|(conversation, node)| {
+            matches!((conversation, node), (Some(conversation), Some(node))
+                if self.archive_source_removed(conversation, node))
+        })
     }
 
     pub(super) fn memory_source_removed(&self, id: MemoryId) -> bool {

@@ -56,6 +56,17 @@ impl OwnerId {
     pub const fn as_bytes(self) -> [u8; 16] {
         self.0
     }
+
+    fn from_hex(value: &str) -> Option<Self> {
+        if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut id = [0; 16];
+        for (index, byte) in id.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+        }
+        Some(Self(id))
+    }
 }
 
 #[derive(Debug)]

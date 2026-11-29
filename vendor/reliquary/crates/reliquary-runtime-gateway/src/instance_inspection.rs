@@ -85,7 +85,7 @@ impl Instance {
             .with_management_read(owner, phy, |read| inspect(read, query, cursor, limit))?
             .map_err(management_error)?;
         if let [InspectionItem::Provenance(result)] = page.items.as_mut_slice() {
-            if let Some(source) = result.source_owner().and_then(owner_id_from_hex) {
+            if let Some(source) = result.source_owner().and_then(OwnerId::from_hex) {
                 if source != owner && self.rel_grants.contains(&source) {
                     match self.with_reliquary(source, |rel| resolve_provenance(rel, result)) {
                         Ok(resolved) => resolved.map_err(management_error)?,
@@ -224,15 +224,4 @@ impl Instance {
             }))
         })?
     }
-}
-
-fn owner_id_from_hex(value: &str) -> Option<OwnerId> {
-    if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut id = [0; 16];
-    for (index, byte) in id.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(OwnerId::from_bytes(id))
 }
