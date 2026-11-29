@@ -81,6 +81,14 @@ _RETENTION_SCHEMA = """CREATE TABLE memory_retention (
     UNIQUE(profile, principal, session, request_id)
 ) WITHOUT ROWID"""
 
+_STOCK_SOURCE_SCHEMA = """CREATE TABLE IF NOT EXISTS stock_source_rows (
+    profile TEXT NOT NULL, principal TEXT NOT NULL, session TEXT NOT NULL,
+    rewind_count INTEGER NOT NULL, rows BLOB, observations BLOB,
+    PRIMARY KEY(profile, principal, session),
+    FOREIGN KEY(profile, principal, session) REFERENCES source_state(profile, principal, session)
+) WITHOUT ROWID"""
+
+
 _SCHEMA = (
     """CREATE TABLE source_state (
         profile TEXT NOT NULL, principal TEXT NOT NULL, session TEXT NOT NULL,
@@ -173,7 +181,7 @@ class SourceOutbox:
                 db.execute("ALTER TABLE source_jobs ADD COLUMN memory_retention BLOB")
                 db.execute(_RETENTION_SCHEMA)
                 db.execute("PRAGMA user_version = 7")
-            elif application != _APPLICATION_ID or not 1 <= version <= 7:
+            elif application != _APPLICATION_ID or not 1 <= version <= 8:
                 raise SourceOutboxError(UNAVAILABLE)
             elif version < 5:
                 if version == 1:
@@ -194,6 +202,12 @@ class SourceOutbox:
                 db.execute("ALTER TABLE source_jobs ADD COLUMN memory_retention BLOB")
                 db.execute(_RETENTION_SCHEMA)
                 db.execute("PRAGMA user_version = 7")
+            if version < 8:
+                db.execute(_STOCK_SOURCE_SCHEMA)
+                columns = {column["name"] for column in db.execute("PRAGMA table_info(memory_retention)")}
+                if "stock_call" not in columns:
+                    db.execute("ALTER TABLE memory_retention ADD COLUMN stock_call BLOB")
+                db.execute("PRAGMA user_version = 8")
 
     @contextmanager
     def _transaction(self, *, write=False):
@@ -238,7 +252,7 @@ class SourceOutbox:
             parts.extend(("memory_retention", memory_retention))
         return content_digest(parts)
 
-    def record_memory_retention(self, session_id, turn_id, binding):
+    def record_memory_retention(self, session_id, turn_id, binding, *, stock_call=None):
         session, turn = identifier(session_id), identifier(turn_id)
         binding = memory_binding(binding)
         payload = canonical(binding)
@@ -247,8 +261,11 @@ class SourceOutbox:
             if terminal is not None or self._pending_removal(db, session):
                 raise SourceOutboxError(REMOVAL_PENDING)
             db.execute(
-                "INSERT OR IGNORE INTO memory_retention VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-                (*self._scope, session, turn, generation, payload, bytes(binding["request_id"])),
+                """INSERT OR IGNORE INTO memory_retention
+                   (profile, principal, session, turn, generation, binding, request_id, stock_call)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*self._scope, session, turn, generation, payload, bytes(binding["request_id"]),
+                 canonical(stock_call) if stock_call is not None else None),
             )
             previous = db.execute(
                 "SELECT binding, generation FROM memory_retention WHERE profile=? AND principal=? AND session=? AND turn=?",
@@ -257,6 +274,47 @@ class SourceOutbox:
             if (previous is None or previous["binding"] != payload or
                     previous["generation"] != generation):
                 raise SourceOutboxError(STALE)
+
+    def memory_retention_request(self, session_id, turn_id):
+        session, turn = identifier(session_id), identifier(turn_id)
+        with self._transaction() as db:
+            generation, terminal = self._state(db, session)
+            if terminal is not None or self._pending_removal(db, session):
+                return None
+            intent = db.execute(
+                """SELECT request_id, stock_call, rows, observations FROM memory_retention
+                   LEFT JOIN stock_source_rows USING(profile, principal, session)
+                   WHERE profile=? AND principal=? AND session=? AND turn=? AND generation=?
+                     AND job_key IS NULL AND stock_call IS NOT NULL""",
+                (*self._scope, session, turn, generation),
+            ).fetchone()
+        if intent is None:
+            return None
+        prior = intent["observations"] or intent["rows"]
+        history = decode(prior)["messages"] if prior is not None else []
+        return intent["request_id"].hex(), decode(intent["stock_call"]), history, intent["rows"] is not None
+
+    def stock_history(self, session_id):
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT COALESCE(observations, rows) FROM stock_source_rows "
+                "WHERE profile=? AND principal=? AND session=?",
+                (*self._scope, identifier(session_id)),
+            ).fetchone()
+        return decode(row[0])["messages"] if row is not None and row[0] is not None else []
+
+    def observe_stock_rows(self, session_id, rewind_count, rows):
+        with self._transaction(write=True) as db:
+            session = identifier(session_id)
+            if self._state(db, session)[1] is not None:
+                return
+            self._ensure_state(db, session)
+            db.execute(
+                """INSERT INTO stock_source_rows(profile, principal, session, rewind_count, observations)
+                   VALUES (?, ?, ?, ?, ?) ON CONFLICT(profile, principal, session)
+                   DO UPDATE SET observations=excluded.observations""",
+                (*self._scope, session, rewind_count, canonical({"messages": rows})),
+            )
 
     def pending_memory_retention(self, session_id, request_id):
         session = identifier(session_id)
@@ -342,7 +400,7 @@ class SourceOutbox:
             return generation, "source_reconciliation_required" if generation and rewound is None else None
 
     def enqueue(self, snapshot: SourceSnapshot, *, generation: int, lease_id: str | None = None,
-                fence_epoch: int | None = None, retention_turn=None) -> str:
+                fence_epoch: int | None = None, retention_turn=None, stock_capture=None) -> str:
         """Persist a current snapshot for an exact adapter generation."""
         require(type(snapshot) is SourceSnapshot, "invalid_source_snapshot")
         require(snapshot.profile_id == self._scope[0], "source_scope_mismatch")
@@ -370,6 +428,8 @@ class SourceOutbox:
                     "WHERE profile=? AND principal=? AND session=? AND turn=? AND generation=?",
                     (*self._scope, session, retention_turn, generation),
                 ).fetchone()
+            if stock_capture is not None and intent is None:
+                raise SourceOutboxError(STALE)
             retention = memory_binding(decode(intent["binding"])) if intent is not None else None
             key = self._key("snapshot", session, generation, snapshot.snapshot_digest,
                             lease_id, fence_epoch, memory_retention=retention)
@@ -408,6 +468,19 @@ class SourceOutbox:
                 (key, *self._scope, session, generation, payload, snapshot.snapshot_digest, last_uid,
                  lease_id, fence_epoch, intent["binding"] if intent is not None else None),
             )
+            if stock_capture is not None:
+                rewind_count, rows = stock_capture
+                changed = db.execute(
+                    """INSERT INTO stock_source_rows
+                       (profile, principal, session, rewind_count, rows, observations)
+                       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(profile, principal, session) DO UPDATE SET
+                         rewind_count=excluded.rewind_count, rows=excluded.rows, observations=excluded.observations
+                       WHERE stock_source_rows.rows IS NULL OR
+                             stock_source_rows.rewind_count = excluded.rewind_count""",
+                    (*self._scope, session, rewind_count, canonical({"messages": rows}), canonical({"messages": rows})),
+                ).rowcount
+                if not changed:
+                    raise SourceOutboxError(STALE)
             if intent is not None:
                 db.execute(
                     "UPDATE memory_retention SET job_key=? WHERE profile=? AND principal=? AND session=? AND turn=?",
@@ -552,6 +625,9 @@ class SourceOutbox:
                AND kind NOT IN ('rewind', 'terminal')""",
             (*self._scope, session_id),
         )
+        if reason == "delete":
+            db.execute("DELETE FROM stock_source_rows WHERE profile=? AND principal=? AND session=?",
+                       (*self._scope, session_id))
         if arguments is None:
             key = self._key(kind, session_id, generation)
             payload = last_uid = None
@@ -603,6 +679,34 @@ class SourceOutbox:
         row = db.execute("SELECT sequence, event_id FROM source_removal_cursor WHERE profile=? AND principal=?",
                          self._scope).fetchone()
         return (0, None) if row is None else tuple(row)
+
+    def stock_sources(self, session_id=None):
+        query = """SELECT session, rewind_count, rows FROM stock_source_rows
+                   JOIN source_state USING(profile, principal, session)
+                   WHERE profile=? AND principal=? AND terminal_reason IS NULL AND rows IS NOT NULL"""
+        values = self._scope
+        if session_id is not None:
+            query += " AND session=?"
+            values = (*values, identifier(session_id))
+        with self._transaction() as db:
+            return db.execute(query, values).fetchall()
+
+    def apply_stock_rewind(self, session, before, payload, after, kept, rewind):
+        """Queue the proven cut and advance its metadata together."""
+        with self._transaction(write=True) as db:
+            generation, terminal = self._state(db, session)
+            if terminal is not None:
+                return
+            changed = db.execute(
+                """UPDATE stock_source_rows SET rewind_count=?, rows=?,
+                     observations=CASE WHEN ? THEN NULL ELSE observations END
+                   WHERE profile=? AND principal=? AND session=? AND rewind_count=? AND rows=?""",
+                (after, canonical({"messages": kept}), rewind is not None, *self._scope, session, before, payload),
+            ).rowcount
+            if not changed:
+                raise SourceOutboxError(REMOVAL_PENDING)
+            if rewind is not None:
+                self._rewind(db, session, generation, rewind)
 
     def removal_cursor(self):
         with self._transaction() as db:

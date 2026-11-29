@@ -48,7 +48,7 @@ def _completed_author(source_turn, turn_author, principal_id, rows):
 
 
 def capture_snapshot(profile_id: str, session_id: str, messages, *, after=None, source_turn=None,
-                     turn_author=None, principal_id=None) -> SourceSnapshot:
+                     turn_author=None, principal_id=None, stock_owner_uid=None) -> SourceSnapshot:
     """Copy one callback's text and logical markers without inventing source evidence."""
     profile_id, session_id = identifier(profile_id), identifier(session_id)
     rows = []
@@ -77,6 +77,11 @@ def capture_snapshot(profile_id: str, session_id: str, messages, *, after=None, 
     source = {"profile_id": profile_id, "session_id": session_id, "branch_id": None,
               "source_revision": None, "messages": rows}
     witness = _completed_author(source_turn, turn_author, principal_id, rows)
+    if stock_owner_uid is not None:
+        require(any(row["message_uid"] == stock_owner_uid and row["role"] == "user" for row in rows),
+                "invalid_source_message")
+        witness = {"message_uid": stock_owner_uid, "id": identifier(principal_id),
+                   "is_bot": False, "profile_owner": True}
     if witness is not None:
         source["turn_author"] = witness
     source_json = canonical(source)

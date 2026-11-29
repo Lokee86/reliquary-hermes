@@ -7,6 +7,7 @@ from time import monotonic
 from agent.memory_provider import spawn_context_thread
 
 from .client import HostUnavailable
+from . import stock_retention
 from .outbox import REMOVAL_PENDING, SourceOutbox, SourceOutboxError
 from .source_removals import reconcile_configured_removals
 from .validation import ContractError
@@ -68,10 +69,19 @@ class SourceWorker:
                 if self._session == session_id:
                     self._status = "source_reconciliation_required"
 
-    def record_memory_retention(self, session_id, turn_id, binding):
-        self._outbox().record_memory_retention(session_id, turn_id, binding)
+    def record_memory_retention(self, session_id, turn_id, binding, *, stock_call=None):
+        self._outbox().record_memory_retention(session_id, turn_id, binding, stock_call=stock_call)
 
-    def submit(self, snapshot, *, retention_turn=None):
+    def memory_retention_request(self, session_id, turn_id):
+        return self._outbox().memory_retention_request(session_id, turn_id)
+
+    def observe_stock_rows(self, home, session_id, turn, messages):
+        outbox = self._outbox()
+        prior = outbox.stock_history(session_id)
+        _, (_, rows) = stock_retention.capture_rows(home, session_id, turn.rewind_count, messages, prior)
+        outbox.observe_stock_rows(session_id, turn.rewind_count, rows)
+
+    def submit(self, snapshot, *, retention_turn=None, stock_capture=None):
         with self._lock:
             if self._stopped or not self._capture_allowed or snapshot.session_id != self._session:
                 return
@@ -85,7 +95,7 @@ class SourceWorker:
             candidate = (self._runtime_lease, epoch) if epoch is not None else (None, None)
             # Hermes may commit its session row during the first turn. If activation
             # just became possible, enqueue still checks the initial generation atomically.
-            self._captures.append((snapshot, self._generation or 0, *candidate, retention_turn))
+            self._captures.append((snapshot, self._generation or 0, *candidate, retention_turn, stock_capture))
             self._status = "source_reconciliation_required" if epoch is not None else "source_capture_pending"
         self._wake.set()
 
@@ -123,6 +133,7 @@ class SourceWorker:
         try:
             outbox = self._outbox()
             reconcile_configured_removals(outbox, self._settings)
+            stock_retention.reconcile_rewinds(outbox, self._settings.state_dir.parent)
             return outbox.disclosure_cut()
         except (OSError, SourceOutboxError, ContractError) as error:
             raise HostUnavailable(str(error) if isinstance(error, SourceOutboxError)
@@ -142,19 +153,22 @@ class SourceWorker:
                 self._status = status
 
     def _persist(self, outbox):
+        stock_sessions = set()
         while True:
             with self._lock:
                 if not self._captures:
-                    return
-                snapshot, generation, lease_id, fence_epoch, retention_turn = self._captures[0]
+                    return stock_sessions
+                snapshot, generation, lease_id, fence_epoch, retention_turn, stock_capture = self._captures[0]
             try:
                 outbox.enqueue(snapshot, generation=generation, lease_id=lease_id, fence_epoch=fence_epoch,
-                               retention_turn=retention_turn)
+                               retention_turn=retention_turn, stock_capture=stock_capture)
             except (SourceOutboxError, ContractError) as error:
                 self._report(snapshot.session_id, str(error))
                 if str(error) in {"source_outbox_unavailable", "source_outbox_full"}:
-                    return
+                    return stock_sessions
             else:
+                if stock_capture is not None:
+                    stock_sessions.add(snapshot.session_id)
                 self._report(snapshot.session_id, "source_queued_durable")
             with self._lock:
                 if self._captures and self._captures[0][0] is snapshot:
@@ -306,13 +320,17 @@ class SourceWorker:
                 if outbox is None:
                     outbox = self._outbox()
                 reconcile_configured_removals(outbox, self._settings)
+                if session is not None:
+                    stock_retention.reconcile_rewinds(outbox, self._settings.state_dir.parent, session)
                 with self._lock:
                     self._fenced.difference_update(self._recheck)
                     self._recheck.clear()
                 if session is not None and capture_allowed:
                     self._update_capture(outbox, session)
-                self._persist(outbox)
+                stock_sessions = self._persist(outbox)
                 if not stopped:
+                    for captured in stock_sessions:
+                        stock_retention.reconcile_rewinds(outbox, self._settings.state_dir.parent, captured)
                     self._deliver(outbox)
                 if self._manual_only and not self._manual_work_remains(outbox):
                     return

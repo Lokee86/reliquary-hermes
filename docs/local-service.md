@@ -222,9 +222,9 @@ Use `/identity <replacement text>` to preview a change to the active Identity. T
 
 ## Explicit Memory requests
 
-`create_memory` is available in eligible local chats with Hermes' trusted live-capture contract. Ask the assistant to remember something. Reliquary saves the request in the profile's source outbox and waits for the exact completed user message. Insomnia gives that Episode immediate priority. Only a `saved` outcome confirms a Memory. Ordinary retention language can still be processed from eligible captures.
+Ask the assistant to remember something in a local chat opened by the profile owner after capture enrollment. Stock Hermes and builds with the live-capture contract offer `create_memory` on these turns. Reliquary saves the request in the profile's outbox and waits for the exact committed user message. Insomnia gives that Episode immediate priority. Only a `saved` outcome confirms a Memory. A personal result uses the authorized active PHY. Ordinary background capture continues to require the separate automatic-capture capabilities.
 
-Read the request's outcome through the signed `/v1/source/status` operation with `memory_retention.operation` set to `status` and the 32-byte `request_id` as an array. The handle is bound to the original session and owner. The status lookup grants no Freshness. Use the plugin and compatible bundled host together. Stock v0.23.4 and v0.23.5 lack the completed-turn capability. App Server omits the tool. [Host capability](host-audit.md#source-identity-and-copy-limitations) · [Verification](verification.md#explicit-memory-tool)
+Read the request's outcome through the signed `/v1/source/status` operation with `memory_retention.operation` set to `status` and the 32-byte `request_id` as an array. The handle is bound to the original session and owner. The status lookup grants no Freshness. Use the plugin and compatible bundled host together. Rewinding a stock chat withdraws the affected copied source when Hermes' row metadata proves the cut. Pending or ambiguous cuts block affected status reads. App Server omits the tool. [Host capability](host-audit.md#source-identity-and-copy-limitations) · [Verification](verification.md#explicit-memory-tool)
 
 ## Memory context retrieval
 

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The package retains the signed wire protocol and profile-fenced Hermes secret reads for its local transport token. For the stock Hermes v0.23.4 target, ordinary/structured completions use the registered plugin's `ctx.llm` in a separate context-bound worker; embeddings use an explicitly selected native Reliquary Switchboard route. The native process reads only that route's protected embedding credential locally; endpoint secrets never cross the broker. The unified root entry registers the worker, provider and `on_session_delete` hook. See [current installation and disclosure](../README.md). This target awaits assembled verification; historical evidence is scoped separately in [verification](verification.md#stock-hermes-native-embedding-target).
+The package retains the signed wire protocol and profile-fenced Hermes secret reads for its local transport token. For the stock Hermes v0.23.4 target, ordinary/structured completions use the registered plugin's `ctx.llm` in a separate context-bound worker; embeddings use an explicitly selected native Reliquary Switchboard route. The native process reads only that route's protected embedding credential locally; endpoint secrets never cross the broker. The unified root entry registers the worker, provider and `on_session_delete` hook. The stock explicit save path also uses `pre_llm_call` and `tool_execution`. See [current installation and disclosure](../README.md). This target awaits assembled verification; historical evidence is scoped separately in [verification](verification.md#stock-hermes-native-embedding-target).
 
 Freeze the bounded HP01 transport, copied-source and server-owned authority DTOs for the standalone integration.
 
@@ -129,6 +129,8 @@ The signed source status route accepts a `memory_retention` operation alongside 
 ## HP04 private source adapter
 
 The provider admits new automatic snapshots only when the owned Hermes row carries native original-creation and root provenance beyond the profile enrollment cutoff. Legacy and restored rows cannot gain that proof on resume. The normal Hermes egress callback supplies copied bytes, original timestamps and logical message IDs. Existing outbox jobs retain their original session, generation and digest.
+
+Stock explicit Memory saves use the same signed outbox and native retention binding as the live-capture path. The plugin records the authenticated admission, exact tool call and opaque receipt, then attaches the requirement to its committed user message from `sync_turn`. Stock rewind proofs travel as the existing signed source rewind operation. [Host source proof](host-audit.md#source-identity-and-copy-limitations)
 
 A confirmed manual import uses the same copied snapshot and outbox. Hermes v1 history export applies whole-transcript provider scrubbing before Reliquary receives any message fields. The source request carries the explicitly selected configured REL ID under the authenticated profile and scoped lease. The host pins the accepted source owner and returns a receipt using the same public Root importer. Status distinguishes the durable queue and receipt from native processing completion.
 

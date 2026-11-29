@@ -29,6 +29,7 @@ PERSONAL = "I prefer peppermint tea."
 PROMPT = PROJECT + " " + PERSONAL
 RETENTION_QUOTE = "Remember that I prefer peppermint tea."
 RETENTION_PROMPT = PROJECT + " " + RETENTION_QUOTE
+CHECK_IN = "Are you still there?"
 RESPONSE = "I have the Lantern checklist and your preference."
 
 
@@ -46,8 +47,8 @@ def _answer(request):
             if row["id"] in turns and PROMPT in row["content"]:
                 turns[row["id"]] = [retain(PROJECT, "fact", "project"),
                                     retain(PERSONAL, "preference", "communication")]
-            if row["id"] in turns and RETENTION_PROMPT in row["content"]:
-                assert payload["explicit_retention"]["source_node_id"] == row["id"]
+            if (row["id"] in turns and RETENTION_PROMPT in row["content"] and
+                    (payload.get("explicit_retention") or {}).get("source_node_id") == row["id"]):
                 turns[row["id"]] = [retain(PROJECT, "fact", "project"),
                                     retain(PERSONAL, "preference", "communication", "retention")]
         return {"turns": turns, "evidence_requests": []}
@@ -281,15 +282,16 @@ def test_signed_unverified_personal_memory_is_held(automatic_profile, inference_
     ("HP_PHY_LIVE_CAPTURE_HERMES_CHECKOUT", False, None),
     ("HP_PHY_LIVE_CAPTURE_HERMES_CHECKOUT", True, None),
     ("HP_PHY_LIVE_CAPTURE_HERMES_CHECKOUT", False, True),
-    ("EGO_STOCK_HERMES_CHECKOUT", False, False),
+    ("EGO_STOCK_HERMES_CHECKOUT", False, True),
 ], ids=["history-export", "live-admission", "persistent-live-admission",
-        "explicit-live-admission", "stock-no-explicit"])
+        "explicit-live-admission", "stock-explicit"])
 def test_ordinary_hermes_chat_publishes_both_memories(
         automatic_profile, checkout_var, persistent_agent, retention_enabled):
     checkout = os.environ.get(checkout_var)
     if not checkout:
         pytest.skip(f"Set {checkout_var} to the Hermes checkout with completed-turn attribution")
     legacy = checkout_var == "HP_PHY_ATTRIBUTION_HERMES_CHECKOUT"
+    stock = checkout_var == "EGO_STOCK_HERMES_CHECKOUT"
     checkout = Path(checkout).resolve(strict=True)
     home, binary, cli, rel, _phy_path, phy, _other_path, _other = automatic_profile
     plugin = home / "plugins" / "reliquary"
@@ -320,14 +322,20 @@ def test_ordinary_hermes_chat_publishes_both_memories(
     hermes = [sys.executable, "-B", "-m", "hermes_cli.main"]
 
     requested = []
+    anchors = set()
+
+    def complete(raw):
+        if raw["schema_name"] == "insomnia_authority_disposition_ledger":
+            evidence = raw["payload"].get("explicit_retention")
+            if evidence:
+                anchors.add(evidence["source_node_id"])
+        return _answer(raw)
 
     def conversation(raw):
         last = raw["messages"][-1]
-        names = {tool["function"]["name"] for tool in raw.get("tools", [])}
-        if retention_enabled is False:
-            assert "create_memory" not in names
-            requested.append(None)
+        if last["role"] == "user" and CHECK_IN in last["content"]:
             return RESPONSE
+        names = {tool["function"]["name"] for tool in raw.get("tools", [])}
         if last["role"] == "tool":
             result = json.loads(last["content"])
             assert result["status"] == "pending_source", result
@@ -340,7 +348,7 @@ def test_ordinary_hermes_chat_publishes_both_memories(
 
     chat = conversation if retention_enabled is not None else RESPONSE
     prompt = RETENTION_PROMPT if retention_enabled else PROMPT
-    with hosted_model(2, complete=_answer, chat=chat) as (url, model), ExitStack() as cleanup:
+    with hosted_model(2, complete=complete, chat=chat) as (url, model), ExitStack() as cleanup:
         configure_embeddings(home, url, cli)
         reader = _client(home, binary)
         cleanup.callback(reader.cancel_startup)
@@ -388,13 +396,14 @@ def test_ordinary_hermes_chat_publishes_both_memories(
             wait_for(stopped, seconds=80, diagnostic=lambda: "native runtime leases did not close")
 
         cleanup.callback(stop_services)
-        live = subprocess.run([*hermes, "chat", "-q", prompt, "--quiet", "--max-turns", "3"],
-                              cwd=home, env=environment, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=85)
-        assert live.returncode == 0 and RESPONSE in live.stdout, (live.stdout, live.stderr, model["calls"], model["errors"])
-        if retention_enabled is False:
-            assert requested
-            return
+        def run_chat(message, *args):
+            run = subprocess.run([*hermes, "chat", "-q", message, "--quiet", "--max-turns", "3", *args],
+                                 cwd=home, env=environment, capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=85)
+            assert run.returncode == 0 and RESPONSE in run.stdout, (run.stdout, run.stderr, model["errors"])
+            return run
+
+        live = run_chat(prompt)
         if not legacy:
             # The ordinary CLI must discover, start and authorize the native
             # service using the real host capability before the observer joins.
@@ -425,6 +434,33 @@ def test_ordinary_hermes_chat_publishes_both_memories(
             assert bytes(outcome["memory"]["owner"]).hex() == phy
             assert bytes(outcome["memory"]["id"]).hex() in {
                 key.rsplit(":", 1)[-1] for key in original["memory_ids"]}
+
+        if stock:
+            run_chat(prompt, "--resume", session)
+            first, second = requested
+            assert first != second
+            repeated = list(bytes.fromhex(second))
+
+            def repeated_status():
+                return reader.memory_retention(session, "status", request_id=repeated)
+
+            wait_for(lambda: len(anchors) == 2 and repeated_status()["status"] in {"saved", "unresolved"},
+                     diagnostic=lambda: (repeated_status(), len(anchors), diagnostic()))
+            rewind = ("import sys; from hermes_cli.gateway_session_store import GatewaySessionStore; "
+                      "store = GatewaySessionStore(); "
+                      "assert store.rewind_user_turn(sys.argv[1], -1).rewound_count > 0")
+            reverted = subprocess.run([sys.executable, "-B", "-c", rewind, session], cwd=home, env=environment,
+                                       capture_output=True, text=True, timeout=30)
+            assert reverted.returncode == 0, reverted.stderr
+            assert repeated_status()["status"] == "unavailable"
+
+            # Reopening the provider delivers the durable cut even after Hermes evicted the agent.
+            run_chat(CHECK_IN, "--resume", session)
+            queue = SourceOutbox(state, PROFILE, PRINCIPAL)
+            wait_for(lambda: queue.cursor(session).kind == "rewind", diagnostic=lambda: queue.cursor(session))
+            assert repeated_status()["status"] == "unavailable"
+            assert reader.memory_retention(session, "status", request_id=request) == outcome
+
         if not legacy:
             instance = reader._read_discovery().instance_id
             stop_services()
@@ -435,6 +471,10 @@ def test_ordinary_hermes_chat_publishes_both_memories(
             reader.attach(session)
             assert reader._process is None
             reader.attach_runtime(session)
+            if stock:
+                assert reader.memory_retention(session, "status", request_id=request) == outcome
+                assert repeated_status()["status"] == "unavailable"
+                return
             turns = count()
             last = {}
 

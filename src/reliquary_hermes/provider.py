@@ -8,13 +8,13 @@ from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_th
 
 from . import _app_server_turn
 from .capture_policy import capture_cutoff, capture_eligibility
-from .client import HostClient, HostUnavailable
+from .client import _CONNECT_SECONDS, HostClient, HostUnavailable
 from .outbox import REMOVAL_PENDING, SourceOutboxError
 from .projects import routing_available
 from .settings import profile_home, profile_setup_lock, read_settings, read_token
 from .setup import cli_setup
 from .source_capture import capture_snapshot
-from . import memory_retention
+from . import memory_retention, stock_retention
 from .source_removals import removals_supported
 from .source_worker import SourceWorker
 from .manual_delivery import ensure_manual_worker
@@ -49,6 +49,8 @@ class ReliquaryMemoryProvider(MemoryProvider):
         self._generation = 0
         self._pending = None
         self._attaching = False
+        self._attachment_settled = Event()
+        self._attachment_settled.set()
         self._runtime_lease_id = None
         self._heartbeat_stop = Event()
         self._heartbeat_thread = None
@@ -62,6 +64,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
         self._recall_generation = 0
         self._context_recall = None
         self._retention_enabled = False
+        self._stock_retention = False
         self._retention_turn = None
 
     @property
@@ -143,13 +146,14 @@ class ReliquaryMemoryProvider(MemoryProvider):
             project_id = kwargs.get("session_project_id") if routing_available() else None
             self._queue_attach(session_id, project_id, check_capture=True)
 
-    def _set_source_scope(self, session_id, *, source_turn=None):
+    def _set_source_scope(self, session_id, *, source_turn=None, stock_started=None):
         """Set capture admission independently of recall and preexisting delivery."""
         self._sync_status = "source_capture_setup_required"
         try:
             cutoff = capture_cutoff(self._home)
             if cutoff == self._capture_cutoff:
-                self._sync_status = capture_eligibility(self._home, session_id, cutoff, source_turn=source_turn)
+                self._sync_status = (None if stock_started is not None and stock_started > cutoff else
+                                     capture_eligibility(self._home, session_id, cutoff, source_turn=source_turn))
         except ContractError:
             pass
         self._source.set_scope(session_id, capture_allowed=self._sync_status is None)
@@ -184,12 +188,15 @@ class ReliquaryMemoryProvider(MemoryProvider):
             self._set_source_scope(self._session_id)
         self._pending = (self._generation, self._session_id, project_id)
         self._status = "connecting"
+        if self._binding is None:
+            self._attachment_settled.clear()
         if not self._attaching:
             self._attaching = True
             try:
                 spawn_context_thread(self._attach_pending, name="reliquary-attach").start()
             except RuntimeError:
                 self._attaching = False
+                self._attachment_settled.set()
                 self._pending = None
                 self._status = "unavailable"
                 self._binding = None
@@ -199,6 +206,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
             with self._lock:
                 if self._pending is None:
                     self._attaching = False
+                    self._attachment_settled.set()
                     return
                 generation, session_id, project_id = self._pending
                 client = self._client
@@ -238,6 +246,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
                 if current_probe:
                     self._binding = binding
                     self._status = "attached" if binding is not None else "unavailable"
+                    self._attachment_settled.set()
                 detach_late = stopped and self._shutdown_drained and lease_id is not None
             if detach_late:
                 try:
@@ -265,7 +274,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
                 project_id = kwargs.get("session_project_id", project_id)
             self._queue_attach(new_session_id, project_id, check_capture=True)
         if fence:
-            if rewound and removals_supported():
+            if rewound and (removals_supported() or self._stock_retention):
                 source.observe_committed_rewind(prior)
             else:
                 source.invalidate(prior)
@@ -280,6 +289,8 @@ class ReliquaryMemoryProvider(MemoryProvider):
             if _app_server_turn():
                 self._prefetch = None
                 return
+            if self._stock_retention:
+                stock_retention.start(self._home, self._session_id, self._capture_cutoff)
             self._retention_turn = self._memory_retention_turn(self._session_id)
             # Probe every turn so a recovered host can surface fresh crash fences.
             if self._session_id is not None and self._client is not None and not self._attaching:
@@ -436,21 +447,48 @@ class ReliquaryMemoryProvider(MemoryProvider):
             if self._status in {"non_primary", "stopped"} or session_id != self._session_id:
                 return
             source, profile = self._source, self._source_profile
-            if source is None or not self._set_source_scope(session_id, source_turn=source_turn):
+            if source is None:
                 return
+            stock_uid = stock_started = None
             try:
+                if self._stock_retention:
+                    if not stock_retention.owner_author(turn_author):
+                        return
+                    saved = stock_retention.completed_save(source, session_id, messages)
+                    if saved is None:
+                        live = stock_retention.current(session_id)
+                        if live is not None and messages:
+                            source.observe_stock_rows(self._home, session_id, live, messages)
+                        return
+                    stock_admission, stock_uid, stock_proof, previous, copied = saved
+                    stock_started = stock_proof["started_at"]
+                    messages, stock_capture = stock_retention.capture_rows(
+                        self._home, session_id, stock_proof["rewind_count"], messages, previous,
+                    )
+                    if not copied:
+                        # Stock resume can omit timestamps from history seen before this
+                        # provider. Start an initial copy at the complete surviving suffix.
+                        count, rows = stock_capture
+                        start = max((index + 1 for index, (_, _, ts) in enumerate(rows) if ts is None), default=0)
+                        messages, stock_capture = messages[start:], (count, rows[start:])
+                if not self._set_source_scope(session_id, source_turn=source_turn, stock_started=stock_started):
+                    return
                 snapshot = capture_snapshot(
                     profile, session_id, messages, after=self._capture_cutoff,
                     source_turn=source_turn, turn_author=turn_author,
-                    principal_id=self._client._principal_id if source_turn is not None else None,
+                    stock_owner_uid=stock_uid,
+                    principal_id=self._client._principal_id if source_turn is not None or stock_uid else None,
                 )
-            except ContractError as error:
+            except (ContractError, SourceOutboxError) as error:
                 if str(error) == "source_capture_historical":
                     self._sync_status = str(error)
                 else:
                     source.unavailable(session_id)
                 return
             retention_turn = None
+            if stock_uid is not None:
+                source.submit(snapshot, retention_turn=stock_admission, stock_capture=stock_capture)
+                return
             if isinstance(source_turn, dict) and source_turn.get("profile_owner") is True:
                 retention_turn = self._memory_retention_turn(session_id)
             if retention_turn is None:
@@ -472,6 +510,9 @@ class ReliquaryMemoryProvider(MemoryProvider):
     def _memory_retention_turn(self, session_id):
         if not self._retention_enabled or _app_server_turn() or self._source is None:
             return None
+        if self._stock_retention:
+            turn = stock_retention.current(session_id)
+            return turn.admission_id if turn is not None else None
         return memory_retention.admitted_turn(session_id, self._capture_cutoff)
 
     def _memory_retention_visibility(self, session_id):
@@ -483,9 +524,20 @@ class ReliquaryMemoryProvider(MemoryProvider):
     def _request_memory_retention(self, args, session_id):
         if type(args) is not dict or args:
             return canonical({"status": "unavailable", "code": "invalid_arguments"}).decode()
+        if self._stock_retention and stock_retention.call_id() is not None:
+            # Resume can rebuild the provider before its signed host attachment settles.
+            self._attachment_settled.wait(timeout=_CONNECT_SECONDS)
         with self._lock:
             turn = self._memory_retention_turn(session_id)
+            stock_call = None
+            if self._stock_retention and turn is not None:
+                admitted = stock_retention.current(session_id)
+                call_id = stock_retention.call_id()
+                if call_id is not None:
+                    stock_call = {"tool_call_id": call_id, "started_at": admitted.started_at,
+                                  "rewind_count": admitted.rewind_count}
             if (turn is None or turn != self._retention_turn or
+                    (self._stock_retention and stock_call is None) or
                     self._binding is None or self._client is None or
                     session_id != self._session_id or self._binding.session_id != session_id):
                 return canonical({"status": "unavailable", "code": "source_capture_unavailable"}).decode()
@@ -498,7 +550,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
             with self._lock:
                 if self._scope_epoch != epoch or self._session_id != session_id:
                     raise HostUnavailable("source_scope_changed")
-                source.record_memory_retention(session_id, turn, binding)
+                source.record_memory_retention(session_id, turn, binding, stock_call=stock_call)
             return canonical({"status": "pending_source", "request_id": bytes(binding["request_id"]).hex()}).decode()
         except (HostUnavailable, SourceOutboxError, ContractError, OSError, ValueError):
             return canonical({"status": "unavailable", "code": "source_capture_unavailable"}).decode()
@@ -547,6 +599,7 @@ class ReliquaryMemoryProvider(MemoryProvider):
             source = self._source
             self._source = self._source_profile = None
             self._status = self._sync_status = "stopped"
+            self._attachment_settled.set()
         if source is not None:
             drained = source.stop()
         else:

@@ -47,8 +47,23 @@ def register(context):
     if callable(register_memory_provider):
         provider = ReliquaryMemoryProvider()
         register_middleware = getattr(context, "register_middleware", None)
-        from . import memory_retention
-        if memory_retention.live_capture_witness_supported() and callable(register_middleware):
+        from . import memory_retention, stock_retention
+        native_retention = memory_retention.live_capture_witness_supported()
+        from .source_capture import turn_attribution_supported
+
+        if (not turn_attribution_supported() and stock_retention.supported()
+                and callable(register_middleware) and callable(getattr(context, "register_hook", None))):
+            def observe_turn(session_id, turn_id, conversation_history, **_):
+                stock_retention.active_adapter().observe(session_id, turn_id, conversation_history)
+
+            def execute_tool(args, next_call, tool_name, session_id=None, turn_id=None, tool_call_id=None, **_):
+                if tool_name != memory_retention.NAME:
+                    return next_call(args)
+                return stock_retention.active_adapter().execute(args, next_call, session_id, turn_id, tool_call_id)
+
+            context.register_hook("pre_llm_call", observe_turn)
+            provider._stock_retention = register_middleware("tool_execution", execute_tool) is not None
+        if (native_retention or provider._stock_retention) and callable(register_middleware):
             def filter_retention(request, next_call, **kwargs):
                 return memory_retention.filter_request(provider, request, next_call, **kwargs)
 

@@ -34,7 +34,7 @@ The native host reuses Switchboard's encrypted API-key configuration and OS key 
 
 For a local checkout of this change, build the host from the same source as the plugin. CI builds the Linux and macOS bundles from the plugin release source. [Current acceptance gates and historical evidence](docs/verification.md#stock-hermes-native-embedding-target)
 
-Ask the assistant to remember something to request an explicit Memory on eligible Hermes builds. The tool reports pending until Reliquary has an exact saved receipt. It requires the trusted live-capture capability. Stock Hermes v0.23.4 and v0.23.5 omit the tool. [Tool and host requirements](docs/local-service.md#explicit-memory-requests)
+Ask the assistant to remember something in an eligible local chat to use `create_memory` on stock Hermes. A pending result means Reliquary is waiting for the saved user message and processing. Only a saved receipt confirms the Memory. [Tool and host requirements](docs/local-service.md#explicit-memory-requests)
 
 ### Compatibility
 

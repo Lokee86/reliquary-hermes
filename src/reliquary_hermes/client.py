@@ -353,8 +353,10 @@ class HostClient:
         from .capture_policy import history_supported
         from .settings import ego_enabled, phy_perception_enabled
         from .source_capture import live_capture_witness_supported, turn_attribution_supported
+        from .stock_retention import supported as stock_retention_supported
 
-        if live_capture_witness_supported() or (history_supported() and turn_attribution_supported()):
+        if (live_capture_witness_supported() or (history_supported() and turn_attribution_supported())
+                or stock_retention_supported()):
             environment["RELIQUARY_HERMES_AUTOMATIC_PHY"] = "1"
         try:
             if ego_enabled(self._state_dir.parent):
@@ -581,19 +583,30 @@ class HostClient:
             raise HostUnavailable("invalid_source_status") from None
 
     def memory_retention(self, session_id, operation, **fields):
+        outbox = None
+        if operation == "status" and (self._state_dir / "source-outbox-v1.sqlite3").is_file():
+            from .outbox import REMOVAL_PENDING, TERMINAL, SourceOutbox, SourceOutboxError
+            from .stock_retention import reconcile_rewinds
+
+            try:
+                outbox = SourceOutbox(self._state_dir, self._profile_id, self._principal_id)
+                reconcile_rewinds(outbox, self._state_dir.parent, session_id)
+                if outbox.capture_state(session_id)[1] in {REMOVAL_PENDING, TERMINAL}:
+                    return {"status": "unavailable", "reason": "source_unavailable"}
+            except (ContractError, SourceOutboxError):
+                return {"status": "unavailable", "reason": "source_unavailable"}
+
         discovery = self._read_discovery()
         if discovery is None:
             raise HostUnavailable("host_unavailable")
         body = canonical({"profile_id": self._profile_id, "principal_id": self._principal_id,
                           "session_id": identifier(session_id),
                           "memory_retention": {"operation": operation, **fields}})
-        result = decode(self._exchange(discovery, "/v1/source/status", body,
-                                      time.monotonic() + _CONNECT_SECONDS + _REQUEST_SECONDS))
-        if (result is None and operation == "status" and
-                (self._state_dir / "source-outbox-v1.sqlite3").is_file()):
-            from .outbox import SourceOutbox
-            result = SourceOutbox(self._state_dir, self._profile_id, self._principal_id).pending_memory_retention(
-                session_id, bytes(fields["request_id"]))
+        raw = self._exchange(discovery, "/v1/source/status", body,
+                             time.monotonic() + _CONNECT_SECONDS + _REQUEST_SECONDS)
+        result = None if operation == "status" and raw.strip() == b"null" else decode(raw)
+        if outbox is not None and result is None:
+            result = outbox.pending_memory_retention(session_id, bytes(fields["request_id"]))
         return result
 
     def deliver_source_job(self, job) -> str:
