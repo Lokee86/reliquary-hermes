@@ -2,6 +2,7 @@
 
 from threading import Event, Lock
 import secrets
+import sys
 
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 
@@ -27,6 +28,14 @@ def _availability_home():
     if explicit is None and is_multiplex_active():
         raise ContractError("profile_scope_required")
     return profile_home(explicit if explicit is not None else get_hermes_home())
+
+
+def _app_server_turn(session_id):
+    # Stock Hermes publishes the live runtime in the turn context before prefetch.
+    runtime = sys.modules.get("agent.auxiliary_client")
+    value = getattr(runtime, "_runtime_main_value", None)
+    return (callable(value) and value("api_mode") == "codex_app_server"
+            and value("session_id") == session_id)
 
 
 class ReliquaryMemoryProvider(MemoryProvider):
@@ -353,6 +362,8 @@ class ReliquaryMemoryProvider(MemoryProvider):
                                             pending["turn_id"] != turn_id or pending["epoch"] != self._scope_epoch):
                     self._prefetch = None
                     pending = None
+            if _app_server_turn(session_id):
+                return ""
             if self._context_recall is not None:
                 return self._context_recall.notice(query, session_id, turn_id)
             context, _ = self._run_recall(query, session_id, turn_id, recall_generation, pending)

@@ -286,6 +286,45 @@ def test_unsupported_request_keeps_direct_tools_for_its_turn():
     assert not recall.is_direct_turn("chat", "next")
 
 
+def _stock_app_server_prefetch_has_no_receipt():
+    from types import SimpleNamespace
+
+    from agent.auxiliary_client import scoped_runtime_main
+    from reliquary_hermes.provider import ReliquaryMemoryProvider
+
+    provider = ReliquaryMemoryProvider()
+    provider._session_id = "app-turn"
+    provider._status = "attached"
+    provider._binding = SimpleNamespace(session_id="app-turn")
+    requests = []
+
+    def direct(*args):
+        requests.append("direct")
+        return "A selected Memory", None
+
+    def notice(*args):
+        requests.append("notice")
+        return "Memory may be available"
+
+    provider._run_recall = direct
+    runtime = {"provider": "openai-codex", "model": "fixture", "session_id": "app-turn"}
+    with scoped_runtime_main(dict(runtime, api_mode="codex_app_server")):
+        assert provider.prefetch("What did we decide?") == ""
+        provider._context_recall = SimpleNamespace(notice=notice)
+        assert provider.prefetch("What did we decide?") == ""
+    assert requests == []
+
+    with scoped_runtime_main(dict(runtime, api_mode="codex_responses")):
+        assert provider.prefetch("What did we decide?") == "Memory may be available"
+        provider._context_recall = None
+        assert provider.prefetch("What did we decide?") == "A selected Memory"
+    assert requests == ["notice", "direct"]
+
+
+def test_stock_app_server_skips_unconfirmed_prefetch(stock_release_checkout, tmp_path):
+    _run_probe(_stock_app_server_prefetch_has_no_receipt, stock_release_checkout, tmp_path)
+
+
 def _responses_retry_cannot_confirm_prunable_context():
     import json
     from threading import Lock
