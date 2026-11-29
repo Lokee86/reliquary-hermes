@@ -139,4 +139,8 @@ def smoke(home):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", type=Path, help="absolute path to the disposable Hermes profile")
-    smoke(profile_home(parser.parse_args().profile))
+    from unittest.mock import patch
+
+    # The standalone archive runs this fixture without importing Hermes.
+    with patch("reliquary_hermes.setup.read_profile_config", return_value={}):
+        smoke(profile_home(parser.parse_args().profile))
