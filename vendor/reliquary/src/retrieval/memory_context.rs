@@ -1,6 +1,9 @@
 //! Scoped Context investigations and receiving-turn delivery.
 
-use super::{ActivePhyRecall, ChatRetrieval, RetrievalMemoryReference, unavailable, validate_text};
+use super::{
+    ActivePhyRecall, ChatRetrieval, RetrievalMemoryReference, RetrievalMode, RetrievalRankedHit,
+    RetrievalSession, unavailable, validate_text,
+};
 use crate::{
     CapabilityRouter, ConfiguredRuntime, Instance, MemoryDeliveryOperation, OwnerGrant, OwnerId,
     ProductError, ProductErrorKind, RelDependencyScope,
@@ -88,6 +91,81 @@ struct ContextResult {
 }
 
 impl Instance {
+    /// Probe the primary and the trusted host's connected RELs and their granted
+    /// parents together with the active PHY. Labels are supplied by the host.
+    pub fn memory_context_availability_notice(
+        &self,
+        primary: OwnerId,
+        phy: ActivePhyRecall,
+        connected_rels: &BTreeMap<OwnerId, String>,
+        turn: &str,
+        prompt: &str,
+        runtime: &ConfiguredRuntime,
+    ) -> Result<Option<String>, ProductError> {
+        self.require_rel_read(primary)?;
+        for &owner in connected_rels.keys() {
+            self.require_rel_read(owner)?;
+        }
+        let private = phy.owner();
+        self.require_phy_read(private)?;
+        let inner = self.inner.begin_memory_availability_probe(
+            primary.into(),
+            phy.0,
+            turn,
+            connected_rels.keys().copied().map(Into::into),
+        )?;
+        let session = RetrievalSession {
+            inner,
+            owner: primary,
+            rel: Some(primary),
+            phy: Some(private),
+            mode: RetrievalMode::Inspect,
+            embedding_route: None,
+            dependency: false,
+        };
+        let Some(preview) = self.memory_query(&session, prompt, runtime)?.preview else {
+            return Ok(None);
+        };
+        let mut rels = BTreeSet::new();
+        for hit in &preview.ranked {
+            let owner = match hit {
+                RetrievalRankedHit::Memory { reference } => reference.owner_id.parse()?,
+                RetrievalRankedHit::Observation { citation } => {
+                    OwnerId::from_bytes(citation.owner_id)
+                }
+            };
+            if owner != private {
+                rels.insert(owner);
+            }
+        }
+        self.validate_retrieval(&session)?;
+        if rels.is_empty() {
+            return Ok((!preview.ranked.is_empty()).then(|| MEMORY_CONTEXT_NOTICE.into()));
+        }
+        let mut label_counts = BTreeMap::<&str, usize>::new();
+        for label in connected_rels.values() {
+            *label_counts.entry(label).or_default() += 1;
+        }
+        let mut labels = rels
+            .into_iter()
+            .map(|owner| {
+                match connected_rels
+                    .get(&owner)
+                    .filter(|name| !name.trim().is_empty())
+                {
+                    Some(name) if label_counts[name.as_str()] == 1 => name.clone(),
+                    Some(name) => format!("{name} ({owner})"),
+                    None => owner.to_string(),
+                }
+            })
+            .collect::<Vec<_>>();
+        labels.sort_unstable();
+        Ok(Some(format!(
+            "{MEMORY_CONTEXT_NOTICE} The matching RELs are {}.",
+            json!(labels)
+        )))
+    }
+
     pub fn begin_memory_context_turn(
         &self,
         rel: Option<OwnerId>,

@@ -52,7 +52,7 @@ impl Instance {
             for &id in &dependency_ids {
                 self.authorize_rel_access(OwnerId(id))?;
             }
-            dependency_order(owner, |id| {
+            dependency_order([owner], |id| {
                 if id == owner {
                     Ok(Some(dependency_ids.clone()))
                 } else {
@@ -103,7 +103,7 @@ impl Instance {
             .rel_topology
             .read()
             .map_err(|_| GatewayError::RegistryPoisoned)?;
-        let order = dependency_order(owner, |id| {
+        let order = dependency_order([owner], |id| {
             if !self.rel_grants.contains(&id) {
                 return Ok(None);
             }
@@ -124,6 +124,32 @@ impl Instance {
         self.ensure_credential_active()?;
         Ok(value)
     }
+
+    /// Resolve the union of the host's connected RELs and their granted parents.
+    pub(super) fn with_connected_rel_dependency_order<T>(
+        &self,
+        roots: &BTreeSet<OwnerId>,
+        read: impl FnOnce(Vec<OwnerId>) -> Result<T, GatewayError>,
+    ) -> Result<T, GatewayError> {
+        for &root in roots {
+            self.authorize_rel_access(root)?;
+        }
+        let _topology = self
+            .rel_topology
+            .read()
+            .map_err(|_| GatewayError::RegistryPoisoned)?;
+        let order = dependency_order(roots.iter().copied(), |id| {
+            if !self.rel_grants.contains(&id) {
+                return Ok(None);
+            }
+            self.mounted_rel_dependency_ids(id)
+                .map(Some)
+                .map_err(dependency_mount_error)
+        })?;
+        let value = read(order)?;
+        self.ensure_credential_active()?;
+        Ok(value)
+    }
 }
 
 fn dependency_mount_error(error: GatewayError) -> GatewayError {
@@ -136,14 +162,14 @@ fn dependency_mount_error(error: GatewayError) -> GatewayError {
 }
 
 fn dependency_order(
-    root: OwnerId,
+    roots: impl IntoIterator<Item = OwnerId>,
     mut read: impl FnMut(OwnerId) -> Result<Option<Vec<[u8; 16]>>, GatewayError>,
 ) -> Result<Vec<OwnerId>, GatewayError> {
     enum Visit {
         Enter(OwnerId),
         Leave(OwnerId),
     }
-    let mut pending = vec![Visit::Enter(root)];
+    let mut pending = roots.into_iter().map(Visit::Enter).collect::<Vec<_>>();
     let mut active = BTreeSet::new();
     let mut complete = BTreeSet::new();
     let mut order = Vec::new();

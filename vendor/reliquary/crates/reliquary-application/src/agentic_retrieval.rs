@@ -64,6 +64,7 @@ pub struct RetrievalScores {
 pub struct AgenticScope<'a> {
     pub identities: &'a BTreeMap<MemoryId, ([u8; 16], MemoryId)>,
     pub ranking: RetrievalConfig,
+    pub represent_owners: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -395,8 +396,37 @@ fn evaluate(
                             .cmp(&decision_identity(owner, scope.identities.get(b), *b))
                     })
             });
-            ordered.truncate(scope.ranking.result_limit.min(MAX_AGENTIC_CANDIDATES));
-            (raw, vec![ordered.clone()])
+            let limit = scope.ranking.result_limit.min(MAX_AGENTIC_CANDIDATES);
+            if scope.represent_owners {
+                let mut seen_owners = BTreeSet::new();
+                let representatives = ordered
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        seen_owners
+                            .insert(decision_identity(owner, scope.identities.get(id), *id).0)
+                    })
+                    .collect::<BTreeSet<_>>();
+                let mut remaining = limit.saturating_sub(representatives.len());
+                ordered.retain(|id| {
+                    if representatives.contains(id) {
+                        return true;
+                    }
+                    let keep = remaining > 0;
+                    remaining = remaining.saturating_sub(1);
+                    keep
+                });
+                (
+                    raw,
+                    ordered
+                        .chunks(MAX_AGENTIC_CANDIDATES)
+                        .map(<[_]>::to_vec)
+                        .collect(),
+                )
+            } else {
+                ordered.truncate(limit);
+                (raw, vec![ordered.clone()])
+            }
         } else {
             let (raw, offered) = freshness_candidates(
                 eligible

@@ -174,6 +174,138 @@ impl GeneralEndpoint for Script {
 }
 
 #[test]
+fn availability_notice_names_connected_rel_matches_without_recording_use() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".test-tmp")
+        .join(format!("availability-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let gateway = Gateway::new();
+    let phy = gateway
+        .mount_phylactery(&Phylactery::create(dir.join("private.phy")).unwrap(), false)
+        .unwrap();
+    let [primary, project, parent, unrelated, denied, empty] = [
+        "general",
+        "project",
+        "parent",
+        "unrelated",
+        "denied",
+        "empty",
+    ]
+    .map(|name| {
+        let rel = Rel::create(dir.join(format!("{name}.rel"))).unwrap();
+        gateway.mount_rel(&rel, true).unwrap()
+    });
+    let editor_token = "synthetic-memory-notice-editor-token";
+    let (admission, _) = TrustedHostAdmission::new([
+        HostCredentialBinding::new(
+            "editor",
+            editor_token,
+            [primary, project, parent, unrelated, denied, empty].map(OwnerGrant::ManageRel),
+        ),
+        HostCredentialBinding::new(
+            "reader",
+            TOKEN,
+            [
+                OwnerGrant::ViewRel(primary),
+                OwnerGrant::ViewRel(project),
+                OwnerGrant::ViewRel(parent),
+                OwnerGrant::ViewRel(unrelated),
+                OwnerGrant::ViewRel(empty),
+                OwnerGrant::ViewPhylactery(phy),
+            ],
+        ),
+    ])
+    .install(&gateway)
+    .unwrap();
+    let editor = admission.authenticate(editor_token).unwrap();
+    for (owner, count) in [
+        (primary, 12),
+        (project, 1),
+        (parent, 1),
+        (unrelated, 1),
+        (denied, 1),
+    ] {
+        let manage = editor.workspace_management(owner).unwrap();
+        for index in 0..count {
+            let (title, text) = if owner == primary {
+                ("Quasar beacon", "Quasar beacon setting")
+            } else {
+                ("Beacon note", "Keep the beacon set.")
+            };
+            manage
+                .create_memory(
+                    format!("{title} {index}"),
+                    text.into(),
+                    "fact".into(),
+                    "note".into(),
+                    EARLY + index,
+                )
+                .unwrap();
+        }
+    }
+    editor
+        .workspace_management(project)
+        .unwrap()
+        .replace_rel_dependencies(0, &[parent, denied])
+        .unwrap();
+    let original_length = fs::metadata(dir.join("general.rel")).unwrap().len();
+    let reader = admission.authenticate(TOKEN).unwrap();
+    let runtime = ConfiguredRuntime::hosted(
+        Arc::new(Script {
+            rel: primary.to_string(),
+            rounds: Mutex::new(BTreeMap::new()),
+        }),
+        Arc::new(TestEmbedding),
+        HostedInferenceIdentity::new(
+            "test",
+            "context-fixture",
+            "test",
+            "embedding-test",
+            2,
+            HostedEmbeddingInputSemantics::Shared,
+            EmbeddingNormalization::L2,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let labels = BTreeMap::from([
+        (primary, "General.rel".into()),
+        (project, "Project.rel".into()),
+        (empty, "Empty.rel".into()),
+    ]);
+    let notice = |prompt| {
+        reader
+            .memory_context_availability_notice(
+                primary,
+                ActivePhyRecall::new(phy),
+                &labels,
+                "notice",
+                prompt,
+                &runtime,
+            )
+            .unwrap()
+    };
+    let mut expected = [
+        "General.rel".to_owned(),
+        "Project.rel".to_owned(),
+        parent.to_string(),
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        notice("quasar beacon"),
+        Some(format!(
+            "{MEMORY_CONTEXT_NOTICE} The matching RELs are {}.",
+            json!(expected)
+        ))
+    );
+    assert_eq!(notice("unmatchedterm"), None);
+    assert_eq!(
+        fs::metadata(dir.join("general.rel")).unwrap().len(),
+        original_length
+    );
+}
+
+#[test]
 fn context_project_evidence_remains_exact_read_only_and_bound_to_selection() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(".test-tmp")

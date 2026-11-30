@@ -105,28 +105,50 @@ impl PhyRecallBinding {
 
 #[derive(PartialEq)]
 pub(super) struct DependencyRecallBinding {
-    scope: RelDependencyScope,
+    scope: DependencyRecallScope,
     mounts: BTreeMap<OwnerId, RelMount>,
+}
+
+#[derive(Clone, PartialEq)]
+enum DependencyRecallScope {
+    Selected(RelDependencyScope),
+    Connected(BTreeSet<OwnerId>),
 }
 
 impl DependencyRecallBinding {
     fn capture(
         instance: &Instance,
         primary: OwnerId,
-        scope: RelDependencyScope,
+        scope: DependencyRecallScope,
     ) -> Result<Self, GatewayError> {
-        let mounts = instance.with_scoped_rel_dependency_order(primary, scope, |order| {
+        let capture_mounts = |order: Vec<OwnerId>| {
             order
                 .into_iter()
                 .filter(|&owner| owner != primary)
                 .map(|owner| RelMount::capture(instance, owner).map(|mount| (owner, mount)))
                 .collect::<Result<BTreeMap<_, _>, _>>()
-        })?;
+        };
+        let mounts = match &scope {
+            DependencyRecallScope::Selected(scope) => {
+                instance.with_scoped_rel_dependency_order(primary, *scope, capture_mounts)?
+            }
+            DependencyRecallScope::Connected(roots) => {
+                instance.with_connected_rel_dependency_order(roots, capture_mounts)?
+            }
+        };
         Ok(Self { scope, mounts })
     }
 
     pub(super) fn owners(&self) -> impl Iterator<Item = OwnerId> + '_ {
         self.mounts.keys().copied()
+    }
+}
+
+impl MemoryRetrievalTurn {
+    pub(super) fn is_availability_probe(&self) -> bool {
+        self.dependencies
+            .as_ref()
+            .is_some_and(|binding| matches!(binding.scope, DependencyRecallScope::Connected(_)))
     }
 }
 
@@ -161,7 +183,34 @@ impl Instance {
         scope: RelDependencyScope,
     ) -> Result<MemoryRetrievalTurn, GatewayError> {
         let mut turn = self.begin_scoped_memory_retrieval(Some(primary), active, turn_id, mode)?;
-        turn.dependencies = Some(DependencyRecallBinding::capture(self, primary, scope)?);
+        turn.dependencies = Some(DependencyRecallBinding::capture(
+            self,
+            primary,
+            DependencyRecallScope::Selected(scope),
+        )?);
+        self.validate_memory_retrieval(&turn)?;
+        Ok(turn)
+    }
+
+    pub fn begin_memory_availability_probe(
+        &self,
+        primary: OwnerId,
+        active: ActivePhyRecall,
+        turn_id: &str,
+        connected_rels: impl IntoIterator<Item = OwnerId>,
+    ) -> Result<MemoryRetrievalTurn, GatewayError> {
+        let mut turn = self.begin_scoped_memory_retrieval(
+            Some(primary),
+            active,
+            turn_id,
+            RetrievalMode::Inspect,
+        )?;
+        let roots = std::iter::once(primary).chain(connected_rels).collect();
+        turn.dependencies = Some(DependencyRecallBinding::capture(
+            self,
+            primary,
+            DependencyRecallScope::Connected(roots),
+        )?);
         self.validate_memory_retrieval(&turn)?;
         Ok(turn)
     }
@@ -173,7 +222,8 @@ impl Instance {
     ) -> Result<(), GatewayError> {
         validate_turn_binding(self, turn, turn.owner, &turn.turn_id)?;
         if let Some(previous) = &turn.dependencies
-            && *previous != DependencyRecallBinding::capture(self, turn.owner, previous.scope)?
+            && *previous
+                != DependencyRecallBinding::capture(self, turn.owner, previous.scope.clone())?
         {
             return Err(GatewayError::StaleRetrieval);
         }
@@ -738,6 +788,7 @@ impl ScopedRecall {
         query_vector: Option<&[f32]>,
         query_filter: Option<TemporalFilter>,
         ranking: RetrievalConfig,
+        represent_owners: bool,
     ) -> Result<ScopedEvaluation, GatewayError> {
         let primary = self.rel.as_ref().unwrap_or(&self.phy);
         let mut combined = primary.snapshot.clone();
@@ -810,6 +861,7 @@ impl ScopedRecall {
             Some(&AgenticScope {
                 identities: &identities,
                 ranking,
+                represent_owners,
             }),
         )
         .map_err(GatewayError::Retrieval)?;

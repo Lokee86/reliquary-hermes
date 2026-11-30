@@ -281,6 +281,23 @@ impl ContextService {
         deadline: Instant,
     ) -> Result<Value, HttpError> {
         let turn_id = root_turn_id(&key);
+        if let ContextAction::Notice { query } = &action {
+            let connected_rels = registry
+                .lock()
+                .map_err(|_| UNAVAILABLE)?
+                .memory_notice_rel_labels(owner);
+            let notice = instance
+                .memory_context_availability_notice(
+                    owner,
+                    phy,
+                    &connected_rels,
+                    &turn_id,
+                    query,
+                    runtime,
+                )
+                .map_err(product_error)?;
+            return Ok(json!({ "notice": notice }));
+        }
         let now = Instant::now();
         let scope = registry
             .lock()
@@ -360,9 +377,9 @@ impl ContextService {
             state.pending = None;
         }
         let value = match action {
-            ContextAction::Notice { query } => json!({
-                "notice": state.turn.availability_notice(&query, runtime).map_err(product_error)?
-            }),
+            ContextAction::Notice { .. } => {
+                unreachable!("availability is handled before binding the Context turn")
+            }
             ContextAction::Retrieve {
                 question,
                 package_ids,

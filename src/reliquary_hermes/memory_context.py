@@ -19,6 +19,7 @@ _RESULT_ROWS = {"chat_completions": "messages", "codex_responses": "input",
                 "anthropic_messages": "messages", "bedrock_converse": "messages"}
 _MARKER = "reliquary_context_pending"
 _NOTICE = "Information relevant to this prompt may be available in memory."
+_NOTICE_PREFIX = _NOTICE + " The matching RELs are "
 
 
 def schemas():
@@ -69,8 +70,15 @@ class ContextRecall:
     def notice(self, query, session, turn):
         try:
             response = self.call(session, turn, {"action": "notice", "query": query})
-            return _NOTICE if response.get("notice") == _NOTICE else ""
-        except (ContractError, HostUnavailable, OSError):
+            notice = response.get("notice")
+            if notice == _NOTICE:
+                return _NOTICE
+            if isinstance(notice, str) and notice.startswith(_NOTICE_PREFIX) and notice.endswith("."):
+                labels = json.loads(notice[len(_NOTICE_PREFIX):-1])
+                if isinstance(labels, list) and labels and all(isinstance(label, str) for label in labels):
+                    return _NOTICE_PREFIX + json.dumps(labels, ensure_ascii=False) + "."
+            return ""
+        except (HostUnavailable, OSError, ValueError):
             return ""
 
     def invoke(self, name, args, session, turn):

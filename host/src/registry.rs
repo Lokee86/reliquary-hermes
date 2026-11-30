@@ -460,6 +460,22 @@ impl Registry {
         self.active_phy_recall.clone()
     }
 
+    pub(crate) fn memory_notice_rel_labels(&self, bound: OwnerId) -> BTreeMap<OwnerId, String> {
+        self.mounted_rels
+            .iter()
+            .copied()
+            .filter(|&owner| owner == bound || self.topology.current_rel(owner))
+            .map(|owner| {
+                let label = self.topology.owners[&owner]
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (owner, label)
+            })
+            .collect()
+    }
+
     pub(crate) fn legacy_phy(&self) -> OwnerId {
         self.topology.legacy.active_phy
     }

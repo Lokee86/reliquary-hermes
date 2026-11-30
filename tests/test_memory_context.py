@@ -16,6 +16,7 @@ def _stock_context_turn():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from pathlib import Path
     import shutil
+    import subprocess
     import sys
     from threading import Event, Thread
     from time import monotonic, sleep
@@ -47,11 +48,20 @@ def _stock_context_turn():
     rel, phy = state / "fixture.rel", state / "fixture.phy"
     shutil.copy2(fixture / "fixture.rel", rel)
     shutil.copy2(fixture / "fixture.phy", phy)
+    cli = Path(os.environ["MEMORY_CONTEXT_CLI"])
+    projects = {}
+    if api_mode == "chat_completions":
+        project = state / "Quasar project.rel"
+        subprocess.run([cli, "rel", "create", project], check=True, capture_output=True)
+        subprocess.run([cli, "rel", "memory", "add", project, "--title", "Quasar release",
+                        "--content", "The Quasar release packet has a check in a separate REL.",
+                        "--category", "fact", "--type", "note"], check=True, capture_output=True)
+        projects["quasar-project"] = str(project)
     host = Path(os.environ["MEMORY_CONTEXT_HOST_BINARY"])
     token = "context-fixture-" + "x" * 38
     save_settings(home, {
         "profile_id": "context-stock", "principal_id": "context-fixture",
-        "main_rel": str(rel), "active_phy": str(phy), "projects": {},
+        "main_rel": str(rel), "active_phy": str(phy), "projects": projects,
         "binary": str(host),
     })
     session_id = "context-stock-turn"
@@ -211,7 +221,7 @@ def _stock_context_turn():
             stream.write(f"RELIQUARY_HERMES_TOKEN={token}\n")
         load_hermes_dotenv(hermes_home=home)
         assert "RELIQUARY_HERMES_MEMORY_CONTEXT" not in os.environ
-        worker.configure_embeddings(home, base, Path(os.environ["MEMORY_CONTEXT_CLI"]))
+        worker.configure_embeddings(home, base, cli)
         starter = HostClient(state, "context-stock", "context-fixture", token, binary=host)
         cleanup.callback(starter.cancel_startup)
         starter.attach(session_id)
@@ -259,6 +269,10 @@ def _stock_context_turn():
         assert all(direct.isdisjoint(names(call)) for call in calls)
         assert names(calls[3]) & (exact | {context}) == {context}
         assert "Information relevant to this prompt may be available in memory." in json.dumps(calls[0])
+        assert "The matching RELs are " in json.dumps(calls[0]) and "fixture.rel" in json.dumps(calls[0])
+        if projects:
+            assert "Quasar project.rel" in json.dumps(calls[0])
+            assert "has a check in a separate REL" not in json.dumps(calls[0])
         assert memory not in json.dumps(calls[0])
         assert exact | {context} <= names(calls[1])
         assert answer in latest_result(calls[1])
@@ -352,7 +366,7 @@ def _stock_app_server_turn_disables_reliquary():
         assert provider.prefetch(query) == "A selected Memory"
 
         captured = []
-        provider._set_source_scope = lambda session_id, *, source_turn=None: session_id == session
+        provider._set_source_scope = lambda session_id, *, source_turn=None, stock_started=None: session_id == session
         provider._source.submit = captured.append
         provider.sync_turn(query, "answer", session_id=session, messages=[
             {"message_uid": "question", "role": "user", "timestamp": 101, "content": query},

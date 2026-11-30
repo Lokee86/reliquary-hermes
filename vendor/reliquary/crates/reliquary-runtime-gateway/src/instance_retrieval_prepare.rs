@@ -272,6 +272,7 @@ impl Instance {
                     available_vector,
                     query_filter,
                     policy,
+                    turn.is_availability_probe(),
                 );
                 scoped_route.check()?;
                 let evaluated = evaluated?;
