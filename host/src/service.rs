@@ -261,7 +261,9 @@ impl Service {
                             .map_err(attach_error)?;
                         registry
                             .set_perception_runtime(
-                                (self.inference.native_epoch() == Some(epoch))
+                                self.embedding
+                                    .as_ref()
+                                    .is_ok_and(|route| route.perception_decision.is_some())
                                     .then(|| (epoch, Arc::clone(&runtime))),
                             )
                             .map_err(attach_error)?;
@@ -1462,7 +1464,7 @@ pub(crate) fn run(state_dir: &Path) -> Result<(), &'static str> {
     let mut next_source_resume = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(_binding) = service.runtime_binding.try_lock()
-            && service.inference.native_epoch().is_none()
+            && service.inference.active_epoch().is_none()
             && let Ok(mut registry) = service.registry.try_lock()
         {
             let _ = registry.set_ego_runtime(None);

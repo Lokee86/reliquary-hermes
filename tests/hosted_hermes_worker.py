@@ -74,6 +74,13 @@ def configure_hermes(home: Path, model_url: str) -> None:
     env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def update_switchboard_config(cli: Path, path: Path, *args, input=None) -> None:
+    result = subprocess.run([str(cli), "--config", str(path), "config", *args],
+                            input=input, capture_output=True, text=True, cwd=path.parent, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout).get("saved"), result.stdout
+
+
 def configure_embeddings(home: Path, model_url: str, cli: Path, *, model="fixture-embedding",
                          dimensions=2, key=EMBEDDING_KEY, select=True) -> Path:
     """Use the standalone CLI, never Hermes credentials, to bind Switchboard."""
@@ -83,15 +90,12 @@ def configure_embeddings(home: Path, model_url: str, cli: Path, *, model="fixtur
     if not path.exists():
         # Empty CVCFG 1.0 table avoids unrelated default model credentials.
         path.write_bytes(bytes.fromhex("4356434647000d0a0100000000000000"))
-    def run(*args, input=None):
-        result = subprocess.run([str(cli), "--config", str(path), "config", *args],
-                                input=input, capture_output=True, text=True, cwd=state, timeout=20)
-        assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout).get("saved"), result.stdout
-    run("credential", "add-api-key", "fixture-embedding-key", "--stdin", input=key + "\n")
-    run("model", "set-embedding", "--url", model_url.rstrip("/") + "/embedding-provider/embeddings",
-        "--model", model, "--dimensions", str(dimensions), "--normalization", "none",
-        "--credential", "fixture-embedding-key")
+    update_switchboard_config(cli, path, "credential", "add-api-key", "fixture-embedding-key",
+                              "--stdin", input=key + "\n")
+    update_switchboard_config(cli, path, "model", "set-embedding", "--url",
+                              model_url.rstrip("/") + "/embedding-provider/embeddings",
+                              "--model", model, "--dimensions", str(dimensions),
+                              "--normalization", "none", "--credential", "fixture-embedding-key")
     if select:
         (state / "processing.json").write_text(json.dumps({"config_path": str(path)}), encoding="utf-8")
     return path

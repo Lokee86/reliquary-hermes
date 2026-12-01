@@ -1,4 +1,4 @@
-"""Profile-bound bridge to Hermes inference and the optional native decision route."""
+"""Profile-bound bridge to Hermes inference."""
 
 from __future__ import annotations
 
@@ -15,10 +15,7 @@ import time
 from typing import Any
 
 from .client import HostClient, HostUnavailable
-from .settings import (
-    NativeDecisionRoute, profile_home, read_native_decision_key, read_native_decision_route,
-    read_settings, read_token,
-)
+from .settings import profile_home, read_settings, read_token
 from .validation import ContractError, canonical, choice, digest, identifier, integer, obj, require, text
 
 logger = logging.getLogger(__name__)
@@ -27,7 +24,6 @@ _PROTOCOL_MISMATCH = "inference_protocol_mismatch"
 _PART_BYTES = 64 * 1024
 _MAX_JOB_BYTES = 8 * 1024 * 1024
 _MAX_PARTS = (_MAX_JOB_BYTES + _PART_BYTES - 1) // _PART_BYTES
-_MAX_NATIVE_RESPONSE_BYTES = 1024 * 1024
 _PROBE_TEXT = "Synthetic capability probe for Reliquary hosted inference."
 _PROBE_SCHEMA = {
     "type": "object", "properties": {"ready": {"type": "boolean"}},
@@ -48,11 +44,6 @@ def _safe_error_code(error: BaseException) -> str:
     known = {"inference_deadline", "inference_invalid_response", "inference_backpressure",
              "inference_identity_changed", "inference_unavailable"}
     return code if type(code) is str and code in known else "inference_failed"
-
-
-def _native_route_id(route: NativeDecisionRoute) -> str:
-    return hashlib.sha256(canonical({"decisions_url": route.url,
-                                     "credential_env": route.credential_env})).hexdigest()
 
 
 def _decode_job(raw: bytes, error: str = "invalid_inference_request") -> dict:
@@ -108,7 +99,6 @@ class HostedInferenceWorker:
         self._client: HostClient | None = None
         self._settings = None
         self._identity: dict[str, Any] | None = None
-        self._native_route: NativeDecisionRoute | None = None
         self._lease_epoch: int | None = None
         self._active: tuple[str, str, int] | None = None
         self._bound_scope: tuple[str, str] | None = None
@@ -202,9 +192,6 @@ class HostedInferenceWorker:
     def _bind_identity(self) -> None:
         revision = self._configuration_stamp()
         identity = asyncio.run(self._tracked_probe())
-        route = self._configured_native_route()
-        if route is not None:
-            identity["native_decision"] = {"route_id": _native_route_id(route), "model": route.model}
         assert self._settings is not None
         require(not self._stop.is_set(), "inference_cancelled")
         require(revision == self._configuration_stamp(), "inference_configuration_changed")
@@ -224,19 +211,8 @@ class HostedInferenceWorker:
         require(bound.get("identity") == identity, "inference_identity_mismatch")
         self._identity, self._lease_epoch, self._bound_scope = identity, epoch, scope
         self._configuration_revision = revision
-        self._native_route = route
         logger.info("Reliquary completion worker bound to %r/%r",
                     identity["general"]["provider"], identity["general"]["model"])
-
-    def _configured_native_route(self) -> NativeDecisionRoute | None:
-        try:
-            route = read_native_decision_route(self._home)
-            if route is not None:
-                read_native_decision_key(self._home, route)
-            return route
-        except (ImportError, OSError, RuntimeError, ValueError):
-            # The optional route can wait while the ordinary Hermes routes stay available.
-            return None
 
     def _configuration_stamp(self) -> tuple[int, int, int, int] | None:
         # Notice Hermes configuration changes without selecting its hosted models.
@@ -323,7 +299,6 @@ class HostedInferenceWorker:
         client, self._client = self._client, None
         self._settings = None
         self._identity = None
-        self._native_route = None
         self._lease_epoch = None
         self._bound_scope = None
         self._last_heartbeat = 0.0
@@ -366,12 +341,7 @@ class HostedInferenceWorker:
             require(not self._stop.is_set(), "inference_cancelled")
             request = _decode_job(raw_request)
             result = asyncio.run(self._execute_with_heartbeat(job, request))
-            operation = job["operation"]
-            if operation == "native_decision":
-                native = self._identity["native_decision"]
-                bound_identity = {"provider": native["route_id"], "model": native["model"]}
-            else:
-                bound_identity = self._identity["general"]
+            bound_identity = self._identity["general"]
             identity_changed = (self._configuration_revision != self._configuration_stamp() or
                                 result["provider"] != bound_identity["provider"] or
                                 result["model"] != bound_identity["model"])
@@ -431,7 +401,7 @@ class HostedInferenceWorker:
                 value["instance_id"] == instance_id,
                 "invalid_inference_claim")
         require(value["lease_epoch"] == self._lease_epoch, "inference_lease_stale")
-        operation = choice(value["operation"], {"complete_structured", "native_decision"})
+        operation = choice(value["operation"], {"complete_structured"})
         manifest = obj(value["request"], {"part_count", "total_bytes", "sha256"})
         part_count = integer(manifest["part_count"], 1, _MAX_PARTS)
         total_bytes = integer(manifest["total_bytes"], 1, _MAX_JOB_BYTES)
@@ -502,46 +472,7 @@ class HostedInferenceWorker:
                     "inference_invalid_response")
             return {"status": "ok", "parsed": _field(result, "parsed"), "provider": identifier(_field(result, "provider")),
                     "model": text(_field(result, "model"), 256), "usage": _usage(result)}
-        if operation == "native_decision":
-            return await asyncio.wait_for(self._execute_native_decision(raw, min(timeout, 30.0)),
-                                          timeout=min(timeout, 30.0))
         raise ContractError("invalid_inference_operation")
-
-    async def _execute_native_decision(self, raw: dict, timeout: float) -> dict[str, Any]:
-        import httpx
-
-        route = self._native_route
-        require(route is not None, "inference_unavailable")
-        require(self._configuration_revision == self._configuration_stamp(), "inference_identity_changed")
-        obj(raw, {"model", "state", "questions", "max_response_bytes"})
-        require(raw["model"] == route.model and type(raw["state"]) is dict
-                and type(raw["questions"]) is dict, "invalid_inference_request")
-        limit = integer(raw["max_response_bytes"], 1, _MAX_NATIVE_RESPONSE_BYTES)
-        request = {field: raw[field] for field in ("model", "state", "questions")}
-        key = read_native_decision_key(self._home, route)
-        response_bytes = bytearray()
-        try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
-                async with client.stream("POST", route.url, json=request, headers={
-                    "Authorization": f"Bearer {key}", "Accept-Encoding": "identity",
-                }) as response:
-                    if response.status_code == 429:
-                        raise ContractError("inference_backpressure")
-                    require(response.is_success, "inference_unavailable")
-                    require(response.headers.get("content-encoding", "identity") == "identity",
-                            "inference_invalid_response")
-                    async for chunk in response.aiter_raw(chunk_size=min(8192, limit + 1)):
-                        require(len(response_bytes) + len(chunk) <= limit, "inference_invalid_response")
-                        response_bytes.extend(chunk)
-        except httpx.TimeoutException:
-            raise TimeoutError from None
-        except httpx.HTTPError:
-            raise ContractError("inference_unavailable") from None
-
-        reply = _decode_job(response_bytes, "inference_invalid_response")
-        require(len(canonical(reply)) <= limit, "inference_invalid_response")
-        return {"status": "ok", "parsed": reply, "provider": _native_route_id(route),
-                "model": route.model}
 
     def _upload_result(self, job: dict, result: dict) -> None:
         require(not self._stop.is_set(), "inference_cancelled")

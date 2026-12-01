@@ -1,8 +1,8 @@
-//! The selected embedding route and its nonsecret owner binding.
+//! Profile-selected Switchboard routes and the nonsecret embedding binding.
 use crate::{embedding_binding::EmbeddingBinding, service::read_bounded, service_protocol::decode};
 use reliquary_memory::{
     ConfiguredRuntime, ConfiguredRuntimeError, EmbeddingEndpoint, EmbeddingNormalization,
-    GeneralEndpoint, HostedEmbeddingInputSemantics, HostedInferenceIdentity,
+    GeneralEndpoint, HostedEmbeddingInputSemantics, HostedInferenceIdentity, ResolvedDecisionRoute,
     ResolvedEmbeddingRoute,
 };
 use serde::Deserialize;
@@ -35,6 +35,7 @@ struct CheckRequest {
 pub(crate) struct EmbeddingRoute {
     pub(crate) endpoint: Arc<dyn EmbeddingEndpoint>,
     pub(crate) memory_context: Option<Arc<dyn GeneralEndpoint>>,
+    pub(crate) perception_decision: Option<ResolvedDecisionRoute>,
     pub(crate) binding: EmbeddingBinding,
     input_semantics: HostedEmbeddingInputSemantics,
 }
@@ -89,6 +90,8 @@ impl EmbeddingRoute {
             endpoint,
             memory_context: ConfiguredRuntime::resolve_memory_context_from_path(path)
                 .map_err(|_| INVALID)?,
+            // Perception waits if its optional route or key is unavailable.
+            perception_decision: ResolvedDecisionRoute::from_path(path).ok().flatten(),
             binding,
             input_semantics: route.input_semantics,
         })

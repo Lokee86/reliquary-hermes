@@ -11,8 +11,8 @@ use crate::{
     CredentialsConfig, DeviceAuthError, ModelRoute, ModelSlot, SecretString,
 };
 use crate::{
-    ConfiguredEmbeddingEndpoint, ConfiguredGeneralEndpoint, EmbeddingEndpoint, GeneralEndpoint,
-    HostedEmbeddingInputSemantics,
+    ConfiguredDecisionEndpoint, ConfiguredEmbeddingEndpoint, ConfiguredGeneralEndpoint,
+    DecisionEndpoint, EmbeddingEndpoint, GeneralEndpoint, HostedEmbeddingInputSemantics,
 };
 use credentials::PREFIX;
 use master_key::MasterKey;
@@ -47,6 +47,36 @@ impl ResolvedEmbeddingRoute {
             endpoint: Arc::new(endpoint),
             provider,
             input_semantics: HostedEmbeddingInputSemantics::SearchQueryDocument,
+        }))
+    }
+}
+
+/// The explicit General Decision endpoint and its nonsecret route identity.
+pub struct ResolvedDecisionRoute {
+    pub endpoint: Arc<dyn DecisionEndpoint>,
+    pub identity: String,
+}
+
+impl ResolvedDecisionRoute {
+    /// Resolve only General Decision and its credential. No provider request is made.
+    pub fn from_path(path: &Path) -> Result<Option<Self>, ConfiguredRuntimeError> {
+        let slot = ModelSlot::GeneralDecision;
+        let Some((ModelRoute::Decision(route), credentials)) =
+            read_bound_route(path, slot, "General Decision credential is missing")?
+        else {
+            return Ok(None);
+        };
+        let endpoint =
+            ConfiguredDecisionEndpoint::from_route(&route, &credentials).map_err(|_| {
+                ConfiguredRuntimeError::Setup {
+                    route: slot.label(),
+                }
+            })?;
+        let binding = serde_json::json!([slot.object_key(), route.url, route.credential_id.0]);
+        let digest = ring::digest::digest(&ring::digest::SHA256, binding.to_string().as_bytes());
+        Ok(Some(Self {
+            endpoint: Arc::new(endpoint),
+            identity: hex::encode(digest.as_ref()),
         }))
     }
 }

@@ -110,19 +110,15 @@ The implementation owners are `host/src/embedding_route.rs`, `src/reliquary_herm
 
 ### Perception decision route
 
-To enable Perception on the profile's writable RELs, add the explicit native decisions URL and the name of a credential already available in the Hermes profile's secret scope to `<hermes_home>/config.yaml`:
+Perception uses General Decision from the protected Switchboard CVCFG selected in `processing.json`. Set the route with an existing protected Switchboard credential:
 
-```yaml
-reliquary:
-  perception:
-    decisions_url: https://inference.example.org/decisions
-    credential_env: DECISION_API_KEY
-    model: provider/decision-model
+```text
+reliquary --config "C:/example/active-profile/reliquary/reliquary.cfg" config model set-general-decision --url https://inference.example.org/decisions --model provider/decision-model --credential existing-decision-key
 ```
 
-Use an HTTPS decisions endpoint that supports the Observation choice contract and set its model ID. Loopback HTTP is supported for local endpoints. Existing configurations that omit `model` select `typesafe/jev-1.13`. Store the key value in Hermes secret storage. The worker sends it as the authorization header, bounds the reply, and checks the job's lease before return. The local broker binds the route identity and selected model. Removing or invalidating the route pauses new Perception work. Ordinary processing and recall continue on Hermes's configured routes.
+Contribution and Verify send the model configured on that route. Use an HTTPS endpoint that supports the Observation choice contract, or loopback HTTP for a local endpoint. Restart the native host to apply route changes. Perception waits if General Decision is unset or its credential is unavailable. Profiles that previously used `reliquary.perception` in `config.yaml` need to set General Decision in the selected CVCFG once.
 
-The worker binds Perception when the plugin starts, including when there is no active chat. It uses the registry's existing grants and writer leases for the authorized General and project RELs. Set `reliquary.phy_perception: true` beside the `reliquary.perception` route to also process the active PHY. This setting opens the active PHY with a writer lease. When Ego is enabled, both workers share that mount. Existing verified PHY claims remain eligible for recall on a read-only mount. A worker replacement, lost heartbeat or owner switch fences ongoing work through the managed runtime and owner grants.
+The worker binds Perception when the plugin starts, including when there is no active chat. It uses the registry's existing grants and writer leases for the authorized General and project RELs. Set `reliquary.phy_perception: true` in `config.yaml` to also process the active PHY. This setting opens the active PHY with a writer lease. When Ego is enabled, both workers share that mount. Existing verified PHY claims remain eligible for recall on a read-only mount. A worker replacement, lost heartbeat or owner switch fences ongoing work through the managed runtime and owner grants.
 
 ## Lifecycle and recovery
 
@@ -162,7 +158,7 @@ Setup enables the directory plugin’s bundled observer, or the `reliquary-sourc
 
 Archive and restore keep the copy and its knowledge available. An acknowledged older archive tombstone remains terminal. The adapter holds an undelivered legacy archive intent until the live transcript or a newer committed receipt settles it.
 
-Processing uses the profile-bound worker's `ctx.llm` for ordinary/structured completions and the native Switchboard route for embeddings. The optional native decision setting remains used for Perception Contribution and Verify. An unavailable or incompatible embedding route leaves semantic work visibly pending or unavailable without discarding the staged source receipt. Its key is read only by native Switchboard from the selected protected config, not from Hermes's completion credentials.
+Processing uses the profile-bound worker's `ctx.llm` for ordinary and structured completions. Native Switchboard supplies Embedding and the General Decision endpoint for Perception. It opens only the selected route credentials from the protected config. An unavailable or incompatible embedding route leaves semantic work visibly pending or unavailable and retains the staged source receipt.
 
 Recovery replays the Hermes removal journal and work that reached the outbox. A committed rewind retains the surviving prefix and resumes capture at the acknowledged new source head. If Hermes disappears without a clean detach, the host records an unclean runtime. On reconnect, the affected source remains reconciliation-required until a supported provider transcript snapshot proves continuity. The next normal `sync_turn(..., messages=...)` can provide that snapshot, and stable source IDs and timestamps permit deduplication. Edited or ambiguous overlaps remain fenced pending authoritative reconciliation.
 

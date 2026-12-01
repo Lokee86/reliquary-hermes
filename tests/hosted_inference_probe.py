@@ -10,7 +10,8 @@ from reliquary_hermes.validation import canonical
 from test_hp04_host import _fixture_reply
 
 
-NATIVE_DECISION_KEY = "synthetic-profile-jev-key"
+NATIVE_DECISION_KEY = "synthetic-switchboard-decision-key"
+NATIVE_DECISION_MODEL = "fixture-decision-model"
 
 
 @contextmanager
@@ -126,7 +127,7 @@ def hosted_model(dimensions, *, perception=None, embed=None, decide=None, comple
 
 def native_reply(request, *, challenge=None):
     assert set(request) == {"model", "state", "questions"}
-    assert request["model"] == "typesafe/jev-1.13"
+    assert request["model"] == NATIVE_DECISION_MODEL
     questions = request["questions"]
     replies = {}
     for key, question in questions.items():

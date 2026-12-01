@@ -2,10 +2,8 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-import re
 from stat import S_ISREG
 from threading import local
-from urllib.parse import urlsplit
 
 from .native_host import packaged_host_path
 from .validation import MAX_WIRE_BYTES, canonical, decode, identifier, obj, require, text
@@ -22,13 +20,6 @@ class Settings:
     profile_id: str
     principal_id: str
     binary: Path
-
-
-@dataclass(frozen=True)
-class NativeDecisionRoute:
-    url: str
-    credential_env: str
-    model: str
 
 
 def profile_home(value) -> Path:
@@ -132,34 +123,8 @@ def phy_perception_enabled(home: Path) -> bool:
     return isinstance(config, dict) and config.get("phy_perception") is True
 
 
-def read_native_decision_route(home: Path) -> NativeDecisionRoute | None:
-    """Read literal route selectors from this Hermes profile's config.yaml."""
-    reliquary = read_profile_config(home).get("reliquary", {})
-
-    if type(reliquary) is not dict or "perception" not in reliquary:
-        return None
-    route = reliquary["perception"]
-    fields = {"decisions_url", "credential_env"}
-    require(type(route) is dict and set(route) in (fields, fields | {"model"}),
-            "invalid_native_decision_route")
-    url = text(route["decisions_url"], 2048)
-    credential = text(route["credential_env"], 128)
-    require(re.fullmatch(r"[A-Z][A-Z0-9_]*", credential) is not None and credential != TOKEN_VAR,
-            "invalid_native_decision_route")
-    require(not any(ch.isspace() or ord(ch) < 32 or ch in "?#\\" for ch in url),
-            "invalid_native_decision_route")
-    parsed = urlsplit(url)
-    require(bool(parsed.hostname) and parsed.username is None and parsed.password is None and
-            parsed.port != 0 and (parsed.scheme == "https" or
-            (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})),
-            "invalid_native_decision_route")
-    model = text(route.get("model", "typesafe/jev-1.13"), 256)
-    require(not any(ch.isspace() or ord(ch) < 32 for ch in model), "invalid_native_decision_route")
-    return NativeDecisionRoute(url, credential, model)
-
-
-def _profile_secret(home: Path, name: str = TOKEN_VAR, *, scoped_only: bool = False):
-    """Read one secret through Hermes after fencing it to the requested profile."""
+def _profile_secret(home: Path):
+    """Read the service token through Hermes after checking the profile."""
     from agent.secret_scope import current_secret_scope_home, get_secret
     from hermes_constants import get_hermes_home, get_routing_process_hermes_home
 
@@ -168,24 +133,7 @@ def _profile_secret(home: Path, name: str = TOKEN_VAR, *, scoped_only: bool = Fa
         require(profile_home(get_routing_process_hermes_home()) == home, "profile_scope_mismatch")
     active_home = scoped_home if scoped_home is not None else get_hermes_home()
     require(profile_home(active_home) == home, "profile_scope_mismatch")
-    if not scoped_only:
-        return get_secret(name)
-
-    from agent.secret_scope import build_profile_secret_scope, current_secret_scope
-
-    scope = current_secret_scope()
-    if scope is None:
-        # The launch profile may start its plugin before a turn has installed a scope.
-        return build_profile_secret_scope(home).get(name)
-    key = scope.get(name)
-    return key if key is not None and get_secret(name) == key else None
-
-
-def read_native_decision_key(home: Path, route: NativeDecisionRoute) -> str:
-    key = _profile_secret(home, route.credential_env, scoped_only=True)
-    require(type(key) is str and 0 < len(key) <= 4096 and all("!" <= ch <= "~" for ch in key),
-            "inference_unavailable")
-    return key
+    return get_secret(TOKEN_VAR)
 
 
 def read_token(home: Path) -> str:

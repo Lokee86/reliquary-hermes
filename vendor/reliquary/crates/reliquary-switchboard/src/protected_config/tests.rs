@@ -144,6 +144,40 @@ fn resolves_the_explicit_memory_context_route_without_binding_general() {
 }
 
 #[test]
+fn resolves_only_general_decision_and_its_credential() {
+    let keys = mock_master_key_store();
+    let fixture = Fixture::new(&[
+        ("models.general", 99, 0, vec![0]),
+        ("credential.unrelated", 99, 0, vec![0]),
+        (
+            "models.general_decision",
+            1,
+            0,
+            fields(&[], &["decision-model", URL, "api"]),
+        ),
+        (
+            "credential.api",
+            1,
+            1,
+            encrypted("credential.api", 3, fields(&[1, 0, 0, 0], &[API_KEY])),
+        ),
+    ]);
+    keys.replace(&fixture.config, KEY.to_vec());
+    let route = super::ResolvedDecisionRoute::from_path(&fixture.config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(route.endpoint.model(), "decision-model");
+    assert_eq!(route.identity.len(), 64);
+
+    let no_decision = Fixture::new(&[("models.general", 99, 0, vec![0])]);
+    assert!(
+        super::ResolvedDecisionRoute::from_path(&no_decision.config)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn loads_selected_oauth_api_key_and_embedding_routes_offline() {
     let keys = mock_master_key_store();
     let oauth = fields(

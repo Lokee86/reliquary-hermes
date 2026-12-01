@@ -14,8 +14,10 @@ from time import monotonic, sleep
 
 import pytest
 
-from hosted_hermes_worker import EMBEDDING_KEY, configure_embeddings, start_hermes_worker, worker_command
-from hosted_inference_probe import NATIVE_DECISION_KEY, hosted_model, native_reply
+from hosted_hermes_worker import (
+    EMBEDDING_KEY, configure_embeddings, start_hermes_worker, update_switchboard_config, worker_command,
+)
+from hosted_inference_probe import NATIVE_DECISION_KEY, NATIVE_DECISION_MODEL, hosted_model, native_reply
 from reliquary_hermes import client as client_module, setup
 from reliquary_hermes.client import HostClient, HostUnavailable
 from reliquary_hermes.outbox import SourceOutbox
@@ -364,7 +366,7 @@ def test_embedding_routes_are_profile_local(tmp_path, binaries, inference_checko
 
 
 @pytest.mark.parametrize("committed_removals", [False, True], ids=["legacy", "committed"])
-def test_native_jev_observation_is_disclosed_with_copied_evidence_after_restart(
+def test_configured_decision_observation_is_disclosed_with_copied_evidence_after_restart(
         tmp_path, binaries, inference_checkout, monkeypatch, request, committed_removals):
     binary, cli = binaries
     if committed_removals:
@@ -391,7 +393,7 @@ def test_native_jev_observation_is_disclosed_with_copied_evidence_after_restart(
     phy_bytes = phy.read_bytes()
     config(state, rel, phy, profile=PROFILE)
     (state / "provider.json").write_bytes(canonical({"binary": str(binary)}))
-    (home / ".env").write_text(f"{TOKEN_VAR}={TOKEN}\nJEV_API_KEY={NATIVE_DECISION_KEY}\n", encoding="utf-8")
+    (home / ".env").write_text(f"{TOKEN_VAR}={TOKEN}\n", encoding="utf-8")
     source = TEXT["accepted"]
     claim = "The Lantern release uses an amber checklist."
     paraphrase = "Deployment follows golden procedures."
@@ -439,14 +441,17 @@ def test_native_jev_observation_is_disclosed_with_copied_evidence_after_restart(
         return decision
 
     with hosted_model(2, perception=(source, claim), embed=embed, decide=decide) as (url, model), ExitStack() as cleanup:
-        configure_embeddings(home, url, cli)
+        config_path = configure_embeddings(home, url, cli)
         client = HostClient(state, PROFILE, PRINCIPAL, TOKEN, binary=binary)
         cleanup.callback(lambda: stop(client._process) if client._process is not None else None)
         client.attach(SESSION)
         worker = start_hermes_worker(home, inference_checkout, url, cleanup)
+        last_recall = None
+
         def diagnostic():
             log = (home / "hosted-worker.log").read_text(encoding="utf-8", errors="replace")
-            return log, model["calls"], model["native_calls"], model["errors"]
+            decisions = [(call["model"], sorted(call["questions"])) for call in model["native_calls"]]
+            return log, model["calls"], decisions, last_recall, model["errors"]
 
         job = _queue(outbox, ["accepted", "appended"])
         assert outbox.acknowledge(job, _when_ready(client, job))
@@ -459,11 +464,11 @@ def test_native_jev_observation_is_disclosed_with_copied_evidence_after_restart(
 
         # The plugin starts the configured host and verifies a claim from the
         # settled copied source before any session attaches or asks for recall.
-        selection = home / "config.yaml"
-        with selection.open("a", encoding="utf-8") as config_file:
-            config_file.write("reliquary:\n  perception:\n"
-                              f"    decisions_url: {url}/decisions\n"
-                              "    credential_env: JEV_API_KEY\n")
+        update_switchboard_config(cli, config_path, "credential", "add-api-key",
+                                  "fixture-decision-key", "--stdin", input=NATIVE_DECISION_KEY + "\n")
+        update_switchboard_config(cli, config_path, "model", "set-general-decision",
+                                  "--url", f"{url}/decisions", "--model", NATIVE_DECISION_MODEL,
+                                  "--credential", "fixture-decision-key")
         assert worker_command(worker, "start")["registered"] is True
         wait_for(lambda: any(call["state"].get("claim") == claim for call in model["native_calls"]),
                  diagnostic=diagnostic)
@@ -476,8 +481,14 @@ def test_native_jev_observation_is_disclosed_with_copied_evidence_after_restart(
         reader.attach(SESSION)
 
         def observation_query():
+            nonlocal last_recall
             result = query(reader, f"perception-{next(turns)}", paraphrase)
-            return result if isinstance(result, dict) and result.get("observations") else None
+            if isinstance(result, dict):
+                last_recall = {"memories": len(result.get("memory_ids", [])),
+                               "observations": len(result.get("observations", []))}
+                return result if result.get("observations") else None
+            last_recall = result
+            return None
 
         before = wait_for(observation_query, diagnostic=diagnostic)
         [observation] = before["observations"]
@@ -625,10 +636,10 @@ def test_native_jev_observation_is_disclosed_with_copied_evidence_after_restart(
         if committed_removals:
             _copied_memory_detail(reader, memory, removed=True)
             _copied_memory_detail(reader, fresh, removed=True)
-        assert phy.read_bytes() == phy_bytes
         assert NATIVE_DECISION_KEY not in (home / "hosted-worker.log").read_text(encoding="utf-8")
         assert worker_command(worker, "stop")["registered"] is False
         wait_for(lambda: not discovery.exists(), diagnostic=diagnostic)
+        assert phy.read_bytes() == phy_bytes
         if committed_removals and cli:
             assert all(_turn(cli, rel, conversation, uid)["content"] is None
                        for uid in ("accepted", "appended", "challenge", "fresh"))
