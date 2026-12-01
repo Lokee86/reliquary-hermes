@@ -10,7 +10,10 @@ use crate::{
     CodexDeviceCode, ConfiguredRoutes, ConfiguredRuntimeError, Credential, CredentialId,
     CredentialsConfig, DeviceAuthError, ModelRoute, ModelSlot, SecretString,
 };
-use crate::{ConfiguredEmbeddingEndpoint, EmbeddingEndpoint, HostedEmbeddingInputSemantics};
+use crate::{
+    ConfiguredEmbeddingEndpoint, ConfiguredGeneralEndpoint, EmbeddingEndpoint, GeneralEndpoint,
+    HostedEmbeddingInputSemantics,
+};
 use credentials::PREFIX;
 use master_key::MasterKey;
 use std::collections::BTreeSet;
@@ -29,20 +32,14 @@ pub struct ResolvedEmbeddingRoute {
 impl ResolvedEmbeddingRoute {
     /// Resolve only the embedding slot and its credential. No provider request is made.
     pub fn from_path(path: &Path) -> Result<Option<Self>, ConfiguredRuntimeError> {
-        let path = path
-            .canonicalize()
-            .map_err(|error| ConfiguredRuntimeError::Io(error.kind()))?;
-        let mut document = ConfigDocument::read(&path)?;
-        let Some(ModelRoute::Embedding(route)) = routes::get(&document, ModelSlot::Embedding)?
+        let Some((ModelRoute::Embedding(route), credentials)) = read_bound_route(
+            path,
+            ModelSlot::Embedding,
+            "embedding credential is missing",
+        )?
         else {
             return Ok(None);
         };
-        let credential = format!("{PREFIX}{}", route.credential_id);
-        document.0.retain(|name, _| name == &credential);
-        if document.0.is_empty() {
-            return Err(credential_error("embedding credential is missing"));
-        }
-        let (_, credentials) = key_lifecycle::open_credentials(&path, &document)?;
         let endpoint = ConfiguredEmbeddingEndpoint::from_route(&route, &credentials)
             .map_err(|_| ConfiguredRuntimeError::Setup { route: "embedding" })?;
         let provider = endpoint.provider_identity();
@@ -52,6 +49,28 @@ impl ResolvedEmbeddingRoute {
             input_semantics: HostedEmbeddingInputSemantics::SearchQueryDocument,
         }))
     }
+}
+
+fn read_bound_route(
+    path: &Path,
+    slot: ModelSlot,
+    missing_credential: &'static str,
+) -> Result<Option<(ModelRoute, CredentialsConfig)>, ConfiguredRuntimeError> {
+    let path = path
+        .canonicalize()
+        .map_err(|error| ConfiguredRuntimeError::Io(error.kind()))?;
+    let mut document = ConfigDocument::read(&path)?;
+    let Some(route) = routes::get(&document, slot)? else {
+        return Ok(None);
+    };
+    let (id, _) = route.binding();
+    let credential = format!("{PREFIX}{id}");
+    document.0.retain(|name, _| name == &credential);
+    if document.0.is_empty() {
+        return Err(credential_error(missing_credential));
+    }
+    let (_, credentials) = key_lifecycle::open_credentials(&path, &document)?;
+    Ok(Some((route, credentials)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +106,27 @@ impl fmt::Debug for ConfigFile {
 }
 
 impl ConfigFile {
+    /// Resolve only an explicit Memory Context route and its credential.
+    pub fn resolve_memory_context_from_path(
+        path: &Path,
+    ) -> Result<Option<Arc<dyn GeneralEndpoint>>, ConfiguredRuntimeError> {
+        let slot = ModelSlot::MemoryContext;
+        let Some((ModelRoute::General(route), credentials)) =
+            read_bound_route(path, slot, "Memory Context credential is missing")?
+        else {
+            return Ok(None);
+        };
+        let endpoint = ConfiguredGeneralEndpoint::from_route_with_reasoning_effort(
+            &route.endpoint,
+            &credentials,
+            route.reasoning_effort,
+        )
+        .map_err(|_| ConfiguredRuntimeError::Setup {
+            route: slot.label(),
+        })?;
+        Ok(Some(Arc::new(endpoint)))
+    }
+
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),

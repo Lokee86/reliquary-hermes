@@ -216,9 +216,9 @@ def test_worker_structured_call_preserves_schema_and_only_returns_parsed_value(t
 
 def test_native_decision_posts_only_the_native_contract_and_enforces_reply_budget(tmp_path, monkeypatch):
     httpx = pytest.importorskip("httpx")
-    route = NativeDecisionRoute("https://fixture.invalid/decisions", "JEV_API_KEY")
+    route = NativeDecisionRoute("https://fixture.invalid/decisions", "JEV_API_KEY", "fixture-decision-model")
     credential = "test-only-profile-jev-key"
-    request = {"model": "typesafe/jev-1.13", "state": {"draft": "synthetic"},
+    request = {"model": route.model, "state": {"draft": "synthetic"},
                "questions": {"verify": {"type": "choice", "instructions": "Check the draft.",
                                         "criteria": {"supported": "Uses the batch evidence."}}}}
     answer = {"answers": {"verify": {"type": "choice", "choice": "supported"}}}

@@ -38,6 +38,7 @@ pub(super) fn decode(document: &ConfigDocument) -> Result<RuntimeConfig, Configu
             (MemoryRetrievalDecision, ModelRoute::Decision(route)) => {
                 config.memory_retrieval_decision = Some(route)
             }
+            (MemoryContext, ModelRoute::General(route)) => config.memory_context = Some(route),
             (Embedding, ModelRoute::Embedding(route)) => config.embedding = Some(route),
             _ => unreachable!("route codec selects the slot's type"),
         }

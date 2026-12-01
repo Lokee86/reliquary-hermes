@@ -116,10 +116,11 @@ To enable Perception on the profile's writable RELs, add the explicit native dec
 reliquary:
   perception:
     decisions_url: https://inference.example.org/decisions
-    credential_env: JEV_API_KEY
+    credential_env: DECISION_API_KEY
+    model: provider/decision-model
 ```
 
-Use an HTTPS endpoint that serves `typesafe/jev-1.13`. Loopback HTTP is supported for local endpoints. Store the key value in Hermes secret storage. The worker sends it as the authorization header, bounds the reply, and checks the job's lease before return. The local broker receives only the route identity, model inputs, and result. Removing or invalidating the route pauses new Perception work. Ordinary processing and recall continue on Hermes's configured routes.
+Use an HTTPS decisions endpoint that supports the Observation choice contract and set its model ID. Loopback HTTP is supported for local endpoints. Existing configurations that omit `model` select `typesafe/jev-1.13`. Store the key value in Hermes secret storage. The worker sends it as the authorization header, bounds the reply, and checks the job's lease before return. The local broker binds the route identity and selected model. Removing or invalidating the route pauses new Perception work. Ordinary processing and recall continue on Hermes's configured routes.
 
 The worker binds Perception when the plugin starts, including when there is no active chat. It uses the registry's existing grants and writer leases for the authorized General and project RELs. Set `reliquary.phy_perception: true` beside the `reliquary.perception` route to also process the active PHY. This setting opens the active PHY with a writer lease. When Ego is enabled, both workers share that mount. Existing verified PHY claims remain eligible for recall on a read-only mount. A worker replacement, lost heartbeat or owner switch fences ongoing work through the managed runtime and owner grants.
 
@@ -167,7 +168,7 @@ Recovery replays the Hermes removal journal and work that reached the outbox. A 
 
 ## Recall and model tools
 
-Recall uses the same split runtime as processing: Hermes-backed structured/ordinary decisions and the explicitly selected native Switchboard embedding endpoint. No separate retrieval completion route is selected from the CVCFG. Before vector publication, the durable identity binds provider plus endpoint hash, model, dimensions, query/document input modes, and normalization. Credential renewal alone does not change that identity, but the native host must restart to load repaired or rotated credentials.
+Recall uses the Hermes-backed decision route for candidate selection and the native Switchboard endpoint for embeddings. Context may use its own Switchboard completion route. Before vector publication, the durable identity binds provider plus endpoint hash, model, dimensions, query/document input modes, and normalization. Credential rotation preserves that identity. Restart the native host to load repaired or rotated credentials. [Memory Context setup](#memory-context-retrieval)
 
 The host binds the owner to its embedding identity before vector publication. An owner with vectors and no marker reports `embedding_identity_unbound`. A differing marker reports `embedding_identity_stale`. Inspection and receipt verification remain available.
 
@@ -229,6 +230,8 @@ Read the request's outcome through the signed `/v1/source/status` operation with
 ## Memory context retrieval
 
 Context retrieval is the default on the stock Hermes Chat Completions, Responses API, Anthropic Messages and Bedrock Converse transports. Prefetch checks the bound REL, the profile's connected General and project RELs, their granted parents, and the active PHY. Its short notice names RELs with relevant evidence. An active-PHY-only match gives a generic notice. The agent asks general questions in the turn's selected scope through `memory_context_retrieval` and receives an attributed package in the outgoing model request. The package can provide exact Archive, Echo, Memory and Graph follow-ups for that turn. An earlier package ID is an optional input to a later Context request in the same conversation. Each new turn starts with the general memory tool alone. Set `RELIQUARY_HERMES_MEMORY_CONTEXT=0` to select direct recall explicitly on the supported transports.
+
+Set `config model set-memory-context` in the protected Switchboard CVCFG selected by this profile's `processing.json` to give the Context Agent its own structured completion endpoint. Use the CLI options for a General route and restart the native host to apply the selection. Hermes's completion route serves Context when that slot is unset.
 
 Codex App Server turns skip Reliquary recall, Freshness, automatic capture, and Ego. Hermes' Codex subprocess owns tool dispatch and model requests for those turns. When the conversation switches back to a supported runtime, automatic capture resumes under the usual eligibility rules. The next snapshot can include earlier turns from the conversation. [Hermes runtime limits](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/features/codex-app-server-runtime.md#limitations)
 

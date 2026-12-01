@@ -9,6 +9,7 @@ pub(super) const DREAM: &str = "dream";
 pub(super) const ENTITY: &str = "entity_resolution";
 pub(super) const ENTITY_DECISION: &str = "entity_resolution_decision";
 pub(super) const RETRIEVAL: &str = "memory_retrieval_decision";
+pub(super) const MEMORY_CONTEXT: &str = "memory_context";
 pub(super) const EMBEDDING: &str = "embedding";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -20,13 +21,14 @@ pub enum ModelSlot {
     GeneralDecision,
     EntityResolutionDecision,
     MemoryRetrievalDecision,
+    MemoryContext,
     EntityResolution,
     Dream,
     Embedding,
 }
 
 impl ModelSlot {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::General,
         Self::Insomnia,
         Self::InsomniaMetadata,
@@ -34,6 +36,7 @@ impl ModelSlot {
         Self::GeneralDecision,
         Self::EntityResolutionDecision,
         Self::MemoryRetrievalDecision,
+        Self::MemoryContext,
         Self::EntityResolution,
         Self::Dream,
         Self::Embedding,
@@ -48,6 +51,7 @@ impl ModelSlot {
             Self::GeneralDecision => "models.general_decision",
             Self::EntityResolutionDecision => "models.entity_resolution_decision",
             Self::MemoryRetrievalDecision => "models.memory_retrieval_decision",
+            Self::MemoryContext => "models.memory_context",
             Self::EntityResolution => "models.entity_resolution",
             Self::Dream => "models.dream",
             Self::Embedding => "models.embedding",
@@ -103,6 +107,7 @@ pub(super) struct RuntimeConfig {
     pub general_decision: Option<DecisionModelEndpoint>,
     pub entity_resolution_decision: Option<DecisionModelEndpoint>,
     pub memory_retrieval_decision: Option<DecisionModelEndpoint>,
+    pub memory_context: Option<GeneralRoute>,
     pub embedding: Option<EmbeddingModelEndpoint>,
 }
 

@@ -21,7 +21,6 @@ pub use receptors::{
     RECEPTOR_POLICY_VERSION, ReceptorBinding, ReceptorCategory, ReceptorDescription, ReceptorSet,
     generate_receptors, receptor_fingerprint,
 };
-pub use reliquary_switchboard::OBSERVATION_DECISION_MODEL as NATIVE_DECISION_MODEL;
 pub use synthesis::{
     ExistingObservation, ExistingObservationRef, RevisionContext, RevisionEvidence,
     SYNTHESIS_POLICY_VERSION, StageBinding, SynthesisDecision, SynthesisDraft, SynthesisRequest,

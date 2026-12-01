@@ -80,7 +80,20 @@ impl ConfiguredRuntime {
         Ok(Self::new(routes, RetrievalConfig::default()))
     }
 
-    /// Bind the hosted native Jev route for Observation Contribution and Verify.
+    /// Bind an explicit Memory Context completion endpoint for the host.
+    pub fn with_memory_context_endpoint(mut self, endpoint: Arc<dyn GeneralEndpoint>) -> Self {
+        self.routes = self.routes.with_memory_context_endpoint(endpoint);
+        self
+    }
+
+    /// Load the explicit Switchboard Memory Context slot without binding other routes.
+    pub fn resolve_memory_context_from_path(
+        path: &Path,
+    ) -> Result<Option<Arc<dyn GeneralEndpoint>>, ConfiguredRuntimeError> {
+        reliquary_switchboard::ConfigFile::resolve_memory_context_from_path(path)
+    }
+
+    /// Bind the hosted decision route for Observation Contribution and Verify.
     ///
     /// Pass a stable, nonsecret route identity that changes when the native
     /// route changes. Credential values and worker leases do not belong in it.
@@ -138,6 +151,10 @@ impl ConfiguredRuntime {
 
     pub(crate) fn general_endpoint(&self) -> Option<Arc<dyn GeneralEndpoint>> {
         self.routes.general_endpoint()
+    }
+
+    pub(crate) fn memory_context_endpoint(&self) -> Option<Arc<dyn GeneralEndpoint>> {
+        self.routes.memory_context_endpoint()
     }
 
     pub(crate) fn insomnia_endpoint(&self) -> Option<Arc<dyn GeneralEndpoint>> {

@@ -29,11 +29,10 @@ pub(crate) const WORKER_ERROR: &str = crate::service_http::INFERENCE_WORKER_ERRO
 const MAX_PENDING: usize = 4;
 const MAX_JOB_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NATIVE_RESPONSE_BYTES: usize = 1024 * 1024;
-const NATIVE_RESULT_METADATA_BYTES: usize = 256;
+const NATIVE_RESULT_METADATA_BYTES: usize = 1024;
 const NATIVE_DECISION: &str = "native_decision";
-const NATIVE_DECISION_MODEL: &str = "typesafe/jev-1.13";
 const PART_BYTES: usize = 64 * 1024;
-pub(crate) const WORKER_PROTOCOL_VERSION: u64 = 2;
+pub(crate) const WORKER_PROTOCOL_VERSION: u64 = 3;
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
 const WORKER_TTL: Duration = Duration::from_secs(30);
 const STALE: HttpError = HttpError::new(409, "inference_stale", false);
@@ -48,6 +47,7 @@ struct GeneralAdapter {
 }
 struct NativeDecisionAdapter {
     broker: Broker,
+    model: String,
     epoch: u64,
 }
 
@@ -73,7 +73,7 @@ struct State {
 struct Identity {
     general_provider: String,
     general_model: String,
-    native_decision: Option<String>,
+    native_decision: Option<NativeDecisionIdentity>,
 }
 
 struct Job {
@@ -113,10 +113,11 @@ struct IdentityRequest {
     native_decision: Option<NativeDecisionIdentity>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct NativeDecisionIdentity {
     route_id: String,
+    model: String,
 }
 
 #[derive(Deserialize)]
@@ -267,7 +268,7 @@ impl Broker {
         let identity = Identity {
             general_provider: request.general.provider,
             general_model: request.general.model,
-            native_decision: request.native_decision.map(|route| route.route_id),
+            native_decision: request.native_decision,
         };
         let mut state = self.0.state.lock().map_err(|_| UNAVAILABLE)?;
         if state.worker_id.as_deref() == Some(request.worker_id.as_str())
@@ -784,14 +785,18 @@ impl Broker {
         let mut runtime =
             ConfiguredRuntime::hosted(general, Arc::clone(&embedding.endpoint), hosted_identity)
                 .map_err(|_| "inference_invalid_response")?;
-        if let Some(route_id) = &request.native_decision {
+        if let Some(endpoint) = &embedding.memory_context {
+            runtime = runtime.with_memory_context_endpoint(Arc::clone(endpoint));
+        }
+        if let Some(route) = &request.native_decision {
             runtime = runtime
                 .with_native_perception_decision(
                     Arc::new(NativeDecisionAdapter {
                         broker: self.clone(),
+                        model: route.model.clone(),
                         epoch,
                     }),
-                    route_id,
+                    &route.route_id,
                 )
                 .map_err(|_| "inference_invalid_response")?;
         }
@@ -877,7 +882,7 @@ impl GeneralAdapter {
 
 impl DecisionEndpoint for NativeDecisionAdapter {
     fn model(&self) -> &str {
-        NATIVE_DECISION_MODEL
+        &self.model
     }
 
     fn evaluate(&self, state: &Value, questions: &Value) -> Result<Value, DecisionEndpointError> {
@@ -897,7 +902,7 @@ impl DecisionEndpoint for NativeDecisionAdapter {
             ));
         }
         let request = json!({
-            "model": NATIVE_DECISION_MODEL,
+            "model": self.model,
             "state": state,
             "questions": questions,
             "max_response_bytes": limit,
@@ -960,6 +965,9 @@ fn safe_identity(request: &IdentityRequest) -> bool {
                     .route_id
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && !route.model.trim().is_empty()
+                && route.model.len() <= 256
+                && !route.model.chars().any(char::is_control)
         })
 }
 fn identity_wire(identity: &Identity) -> Value {
@@ -967,8 +975,8 @@ fn identity_wire(identity: &Identity) -> Value {
         "provider": identity.general_provider,
         "model": identity.general_model
     }});
-    if let Some(route_id) = &identity.native_decision {
-        wire["native_decision"] = json!({"route_id": route_id});
+    if let Some(route) = &identity.native_decision {
+        wire["native_decision"] = json!({"route_id": route.route_id, "model": route.model});
     }
     wire
 }
@@ -979,9 +987,9 @@ fn matches_identity(
     model: Option<&str>,
 ) -> bool {
     if operation == NATIVE_DECISION {
-        provider.is_some()
-            && provider == identity.native_decision.as_deref()
-            && model == Some(NATIVE_DECISION_MODEL)
+        identity.native_decision.as_ref().is_some_and(|route| {
+            provider == Some(route.route_id.as_str()) && model == Some(route.model.as_str())
+        })
     } else {
         provider == Some(identity.general_provider.as_str())
             && model == Some(identity.general_model.as_str())
@@ -1222,7 +1230,7 @@ mod tests {
         let (provider, model) = if operation == NATIVE_DECISION {
             (
                 actual["provider"].as_str().unwrap().to_owned(),
-                NATIVE_DECISION_MODEL.to_owned(),
+                actual["model"].as_str().unwrap().to_owned(),
             )
         } else {
             ("openai-api".to_owned(), "gpt-test".to_owned())
@@ -1261,8 +1269,9 @@ mod tests {
         let broker = Broker::new();
         let worker = "worker-one";
         let route = "a".repeat(64);
+        let model = "fixture-decision-model";
         let mut body = identity_body(worker, "gpt-test");
-        body["native_decision"] = json!({"route_id":route});
+        body["native_decision"] = json!({"route_id":route,"model":model});
         let bound = post(&broker, IDENTITY, body.clone()).unwrap();
         assert_eq!(
             bound["identity"]["native_decision"],
@@ -1271,6 +1280,7 @@ mod tests {
         let epoch = bound["lease_epoch"].as_u64().unwrap();
         let native = Arc::new(NativeDecisionAdapter {
             broker: broker.clone(),
+            model: model.into(),
             epoch,
         });
         let caller = {
@@ -1289,7 +1299,7 @@ mod tests {
         assert_eq!(
             request,
             json!({
-                "model":NATIVE_DECISION_MODEL,
+                "model":model,
                 "state":{"draft":"synthetic"},
                 "questions":{"verify":{"type":"choice"}},
                 "max_response_bytes":512
@@ -1299,15 +1309,17 @@ mod tests {
         finish(
             &broker,
             &job,
-            json!({"provider":route,"parsed":reply}),
+            json!({"provider":route,"model":model,"parsed":reply}),
             false,
         );
         assert_eq!(caller.join().unwrap().unwrap(), reply);
         assert!(broker.0.state.lock().unwrap().queue.is_empty());
 
-        let without_native = bind(&broker, worker, "gpt-test");
-        assert_ne!(without_native, epoch);
-        assert_eq!(broker.native_epoch(), None);
+        body["native_decision"]["model"] = json!("replacement-decision-model");
+        let rebound = post(&broker, IDENTITY, body).unwrap();
+        let rebound = rebound["lease_epoch"].as_u64().unwrap();
+        assert_ne!(rebound, epoch);
+        assert_eq!(broker.native_epoch(), Some(rebound));
         assert!(matches!(
             native.evaluate(&json!({}), &json!({})),
             Err(DecisionEndpointError::Failure(_))
@@ -1422,7 +1434,8 @@ mod tests {
         let response = post(&broker, WORKER_ERROR, json!({"protocol_version":WORKER_PROTOCOL_VERSION, "worker_id":"worker-one", "profile_id":PROFILE, "instance_id":INSTANCE, "service_lease_id":LEASE, "error_code":"inference_unavailable"})).unwrap();
         assert_eq!(response["state"], "accepted");
         assert_eq!(broker.unavailable_code(), Some("inference_unavailable"));
-        let denied = broker.handle(WORKER_ERROR, br#"{"protocol_version":2,"worker_id":"worker-one","profile_id":"other","instance_id":"instance-one","service_lease_id":"lease-one","error_code":"inference_unavailable"}"#, PROFILE, INSTANCE, LEASE);
+        let denied_body = serde_json::to_vec(&json!({"protocol_version":WORKER_PROTOCOL_VERSION,"worker_id":"worker-one","profile_id":"other","instance_id":"instance-one","service_lease_id":"lease-one","error_code":"inference_unavailable"})).unwrap();
+        let denied = broker.handle(WORKER_ERROR, &denied_body, PROFILE, INSTANCE, LEASE);
         assert!(denied.is_err());
     }
 

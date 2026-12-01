@@ -4,7 +4,7 @@ use super::model_config::{
 };
 use super::{
     CredentialsConfig, GeneralRoute, HostedInferenceIdentity, ModelProvider,
-    OBSERVATION_DECISION_MODEL, ProcessingRouteIdentity,
+    ProcessingRouteIdentity,
 };
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
@@ -76,7 +76,6 @@ pub(super) fn processing_routes(
     let native = config
         .general_decision
         .as_ref()
-        .filter(|route| route.model == OBSERVATION_DECISION_MODEL)
         .map(|route| json!([SHARED, route.model, route.url, route.credential_id.0]));
     ProcessingRouteIdentity {
         perception_embedding: hash(json!([
@@ -185,12 +184,24 @@ pub(super) fn hosted_switchboard(
     }
 }
 
-pub(super) fn hosted_native_perception(base: [u8; 32], route_identity: &str) -> [u8; 32] {
+pub(super) fn hosted_native_perception(
+    base: [u8; 32],
+    model: &str,
+    route_identity: &str,
+) -> [u8; 32] {
     hash(json!([
         "reliquary-hosted-native-perception-v1",
         base,
-        OBSERVATION_DECISION_MODEL,
+        model,
         route_identity
+    ]))
+}
+
+pub(super) fn hosted_shared_perception(base: [u8; 32], route: Value) -> [u8; 32] {
+    hash(json!([
+        "reliquary-hosted-shared-perception-v1",
+        base,
+        route
     ]))
 }
 

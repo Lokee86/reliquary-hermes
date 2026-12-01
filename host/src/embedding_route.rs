@@ -1,8 +1,9 @@
 //! The selected embedding route and its nonsecret owner binding.
 use crate::{embedding_binding::EmbeddingBinding, service::read_bounded, service_protocol::decode};
 use reliquary_memory::{
-    ConfiguredRuntimeError, EmbeddingEndpoint, EmbeddingNormalization,
-    HostedEmbeddingInputSemantics, HostedInferenceIdentity, ResolvedEmbeddingRoute,
+    ConfiguredRuntime, ConfiguredRuntimeError, EmbeddingEndpoint, EmbeddingNormalization,
+    GeneralEndpoint, HostedEmbeddingInputSemantics, HostedInferenceIdentity,
+    ResolvedEmbeddingRoute,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -33,6 +34,7 @@ struct CheckRequest {
 
 pub(crate) struct EmbeddingRoute {
     pub(crate) endpoint: Arc<dyn EmbeddingEndpoint>,
+    pub(crate) memory_context: Option<Arc<dyn GeneralEndpoint>>,
     pub(crate) binding: EmbeddingBinding,
     input_semantics: HostedEmbeddingInputSemantics,
 }
@@ -85,6 +87,8 @@ impl EmbeddingRoute {
         };
         Ok(Self {
             endpoint,
+            memory_context: ConfiguredRuntime::resolve_memory_context_from_path(path)
+                .map_err(|_| INVALID)?,
             binding,
             input_semantics: route.input_semantics,
         })

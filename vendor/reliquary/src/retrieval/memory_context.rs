@@ -278,8 +278,8 @@ impl MemoryContextTurn {
         self.instance.validate_retrieval(self.chat.session())?;
         self.validate_dependencies()?;
         let endpoint = runtime
-            .general_endpoint()
-            .ok_or_else(|| unavailable("Context requires a configured General endpoint"))?;
+            .memory_context_endpoint()
+            .ok_or_else(|| unavailable("Context requires a Memory Context or General endpoint"))?;
         let mut previous = Vec::new();
         let mut missing = 0;
         for locator in earlier {

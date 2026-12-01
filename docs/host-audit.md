@@ -12,7 +12,7 @@ Record the pinned Hermes lifecycle, source identity, privacy and plugin surfaces
 
 The supported stock Hermes baseline is `v0.23.4` at `8fc0374447313e276f6b9a2764bfc750190c966a`. Reliquary uses the active profile's `ctx.llm.acomplete_structured` method from `agent/plugin_llm.py`. [Verification](verification.md#stock-hermes-native-embedding-target)
 
-The completion worker uses stock `ctx.llm` only for ordinary/structured completions and negotiates worker `protocol_version=2`. `host/src/embedding_route.rs` selects the separate native Switchboard route from the existing `processing.json` CVCFG pointer. `vendor/reliquary/crates/reliquary-switchboard/src/protected_config.rs::ResolvedEmbeddingRoute` resolves only the embedding slot and referenced protected credential; `transport.rs::ConfiguredEmbeddingEndpoint` uses `OpenAiReady`, binds the endpoint hash, and sends distinct query/document modes. The broker carries completion and opt-in Perception requests. Embedding vectors and their provider credentials stay in the native host. [Inference protocol](protocol.md#hosted-inference)
+The completion worker uses stock `ctx.llm` for ordinary and structured completions and negotiates worker `protocol_version=3`. `host/src/embedding_route.rs` reads the separate native Switchboard Embedding route and any Memory Context route from the existing `processing.json` CVCFG pointer. Each route opens its selected protected credential. The broker carries Hermes completion and opt-in Perception requests. Embedding vectors and the credentials for the CVCFG routes stay in the native host. [Inference protocol](protocol.md#hosted-inference)
 
 Embedding support does not imply any of these separate host features:
 

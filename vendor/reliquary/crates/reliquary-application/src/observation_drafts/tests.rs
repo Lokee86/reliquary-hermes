@@ -10,7 +10,6 @@ use reliquary_owner_session::observation::{
     ObservationWithdrawalReason,
 };
 use reliquary_owner_session::{DreamMemoryCut, PhyObservationBatch, PhyWriter, RelWriter};
-use reliquary_perception::NATIVE_DECISION_MODEL;
 use reliquary_switchboard::{
     DecisionEndpointError, EmbeddingEndpointError, EmbeddingNormalization, GeneralEndpointError,
 };
@@ -136,7 +135,7 @@ impl GeneralEndpoint for Script<'_> {
 
 impl DecisionEndpoint for Script<'_> {
     fn model(&self) -> &str {
-        NATIVE_DECISION_MODEL
+        "observation-test-model"
     }
 
     fn evaluate(

@@ -316,8 +316,6 @@ pub enum DecisionConsumer {
     ObservationVerification,
 }
 
-pub const OBSERVATION_DECISION_MODEL: &str = "typesafe/jev-1.13";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecisionRouteSelection<'a> {
     Dedicated(&'a DecisionModelEndpoint),
@@ -351,7 +349,7 @@ fn select_decision_source(
 }
 
 /// Selects operation-specific, shared decision, then general fallback routes.
-/// Observation consumers require the tested shared native model.
+/// Observation consumers require an explicitly selected decision endpoint.
 pub fn select_decision_route<'a>(
     config: &'a ModelSwitchboardConfig,
     consumer: DecisionConsumer,
@@ -361,14 +359,10 @@ pub fn select_decision_route<'a>(
         DecisionConsumer::MemoryRetrieval => config.memory_retrieval_decision.as_ref(),
         DecisionConsumer::Chronos => None,
         DecisionConsumer::ObservationContribution | DecisionConsumer::ObservationVerification => {
-            return config
-                .general_decision
-                .as_ref()
-                .filter(|route| route.model == OBSERVATION_DECISION_MODEL)
-                .map_or(
-                    DecisionRouteSelection::Unavailable,
-                    DecisionRouteSelection::Shared,
-                );
+            return config.general_decision.as_ref().map_or(
+                DecisionRouteSelection::Unavailable,
+                DecisionRouteSelection::Shared,
+            );
         }
     };
     match select_decision_source(

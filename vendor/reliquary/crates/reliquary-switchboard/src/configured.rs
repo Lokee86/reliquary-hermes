@@ -1,6 +1,6 @@
 use super::model_config::{
     DREAM, EMBEDDING, ENTITY, ENTITY_DECISION, ENTITY_EXTRACTION, GENERAL, INSOMNIA,
-    INSOMNIA_METADATA, RETRIEVAL, RuntimeConfig, SHARED,
+    INSOMNIA_METADATA, MEMORY_CONTEXT, RETRIEVAL, RuntimeConfig, SHARED,
 };
 use super::runtime_probe::{probe_decision, probe_embedding, probe_general};
 use super::*;
@@ -82,6 +82,7 @@ impl From<DeviceAuthError> for ConfiguredRuntimeError {
 /// The selected Switchboard transports for an offline-validated runtime.
 pub struct ConfiguredRoutes {
     general: Option<Arc<dyn GeneralEndpoint>>,
+    memory_context: Option<Arc<dyn GeneralEndpoint>>,
     insomnia: Option<Arc<dyn GeneralEndpoint>>,
     insomnia_metadata: Option<Arc<dyn GeneralEndpoint>>,
     entity_extraction: Option<Arc<dyn GeneralEndpoint>>,
@@ -238,6 +239,7 @@ impl ConfiguredRoutes {
         let processing_route_identity = identity::hosted(&identity);
         Ok(Self {
             general: Some(general.clone()),
+            memory_context: None,
             insomnia: None,
             insomnia_metadata: None,
             entity_extraction: None,
@@ -284,6 +286,8 @@ impl ConfiguredRoutes {
         ) -> Result<(String, Arc<dyn EmbeddingEndpoint>), ConfiguredRuntimeError>,
     {
         let general = resolve_hosted_general(config, ModelSlot::General, &mut completion_resolver)?;
+        let memory_context =
+            resolve_hosted_general(config, ModelSlot::MemoryContext, &mut completion_resolver)?;
         let insomnia =
             resolve_hosted_general(config, ModelSlot::Insomnia, &mut completion_resolver)?;
         let insomnia_metadata = resolve_hosted_general(
@@ -368,7 +372,7 @@ impl ConfiguredRoutes {
             entity_extraction.as_ref(),
             embedding.as_ref(),
         );
-        let processing_route_identity = if let Some(identity) = legacy_compatible {
+        let mut processing_route_identity = if let Some(identity) = legacy_compatible {
             identity::hosted(&identity)
         } else {
             let effective_insomnia = insomnia.as_ref().or(general.as_ref());
@@ -400,8 +404,16 @@ impl ConfiguredRoutes {
             )
         };
 
+        let hosted_perception_identity = processing_route_identity.perception;
+        if let Some(route) = &general_decision {
+            processing_route_identity.perception = identity::hosted_shared_perception(
+                hosted_perception_identity,
+                hosted_route_identity(Some(route)),
+            );
+        }
         Ok(Self {
             general: general.map(|route| route.endpoint),
+            memory_context: memory_context.map(|route| route.endpoint),
             insomnia: insomnia.map(|route| route.endpoint),
             insomnia_metadata: insomnia_metadata.map(|route| route.endpoint),
             entity_extraction: entity_extraction.map(|route| route.endpoint),
@@ -412,10 +424,10 @@ impl ConfiguredRoutes {
             entity,
             retrieval,
             observation: SelectedDecision {
-                source: None,
-                endpoint: None,
+                source: shared_adapter.as_ref().map(|_| SHARED),
+                endpoint: shared_adapter,
             },
-            hosted_perception_identity: Some(processing_route_identity.perception),
+            hosted_perception_identity: Some(hosted_perception_identity),
             processing_route_identity,
         })
     }
@@ -433,8 +445,8 @@ impl ConfiguredRoutes {
         let base_identity = self
             .hosted_perception_identity
             .ok_or_else(|| invalid("runtime is not hosted"))?;
-        if endpoint.model() != OBSERVATION_DECISION_MODEL {
-            return Err(invalid("Observation requires typesafe/jev-1.13"));
+        if endpoint.model().trim().is_empty() || endpoint.model().chars().any(char::is_control) {
+            return Err(invalid("decision model is invalid"));
         }
         if route_identity.trim().is_empty()
             || route_identity.len() > 256
@@ -443,7 +455,7 @@ impl ConfiguredRoutes {
             return Err(invalid("invalid host route identity"));
         }
         self.processing_route_identity.perception =
-            identity::hosted_native_perception(base_identity, route_identity);
+            identity::hosted_native_perception(base_identity, endpoint.model(), route_identity);
         self.observation = SelectedDecision {
             source: Some(NATIVE_PERCEPTION_DECISION),
             endpoint: Some(endpoint),
@@ -470,6 +482,7 @@ impl ConfiguredRoutes {
                 .map_err(|_| ConfiguredRuntimeError::Setup { route: name })
         };
         let general = bind_general(GENERAL, config.general.as_ref())?;
+        let memory_context = bind_general(MEMORY_CONTEXT, config.memory_context.as_ref())?;
         let insomnia = bind_general(INSOMNIA, config.insomnia.as_ref())?;
         let insomnia_metadata = bind_general(INSOMNIA_METADATA, config.insomnia_metadata.as_ref())?;
         let entity_extraction = bind_general(ENTITY_EXTRACTION, config.entity_extraction.as_ref())?;
@@ -534,6 +547,7 @@ impl ConfiguredRoutes {
         let observation = select(DecisionConsumer::ObservationContribution, SHARED, None)?;
         Ok(Self {
             general,
+            memory_context,
             insomnia,
             insomnia_metadata,
             entity_extraction,
@@ -551,6 +565,17 @@ impl ConfiguredRoutes {
 
     pub fn general_endpoint(&self) -> Option<Arc<dyn GeneralEndpoint>> {
         self.general.clone()
+    }
+
+    pub fn with_memory_context_endpoint(mut self, endpoint: Arc<dyn GeneralEndpoint>) -> Self {
+        self.memory_context = Some(endpoint);
+        self
+    }
+
+    pub fn memory_context_endpoint(&self) -> Option<Arc<dyn GeneralEndpoint>> {
+        self.memory_context
+            .clone()
+            .or_else(|| self.general_endpoint())
     }
 
     pub fn insomnia_endpoint(&self) -> Option<Arc<dyn GeneralEndpoint>> {
@@ -609,7 +634,7 @@ impl ConfiguredRoutes {
             }
         };
         format!(
-            "configured routes: general={}, decision={}, embedding={}; decision selection: chronos={}, entity_resolution={}, memory_retrieval={}, observation_contribution={}, observation_verification={}; general selection: insomnia={}, dream={}, entity_resolution={}, insomnia_ownership={}",
+            "configured routes: general={}, decision={}, embedding={}; decision selection: chronos={}, entity_resolution={}, memory_retrieval={}, observation_contribution={}, observation_verification={}; general selection: insomnia={}, dream={}, entity_resolution={}, insomnia_ownership={}, memory_context={}",
             self.general.is_some(),
             self.chronos.endpoint.is_some(),
             self.embedding.is_some(),
@@ -630,6 +655,7 @@ impl ConfiguredRoutes {
             } else {
                 general_source(INSOMNIA, &self.insomnia)
             },
+            general_source(MEMORY_CONTEXT, &self.memory_context),
         )
     }
 
@@ -659,6 +685,7 @@ impl ConfiguredRoutes {
     fn probes(&self) -> impl Iterator<Item = (&'static str, Probe<'_>)> {
         let general = [
             (GENERAL, &self.general),
+            (MEMORY_CONTEXT, &self.memory_context),
             (INSOMNIA, &self.insomnia),
             (INSOMNIA_METADATA, &self.insomnia_metadata),
             (ENTITY_EXTRACTION, &self.entity_extraction),

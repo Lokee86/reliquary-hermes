@@ -22,12 +22,11 @@ from .settings import (
 from .validation import ContractError, canonical, choice, digest, identifier, integer, obj, require, text
 
 logger = logging.getLogger(__name__)
-_WORKER_PROTOCOL_VERSION = 2
+_WORKER_PROTOCOL_VERSION = 3
 _PROTOCOL_MISMATCH = "inference_protocol_mismatch"
 _PART_BYTES = 64 * 1024
 _MAX_JOB_BYTES = 8 * 1024 * 1024
 _MAX_PARTS = (_MAX_JOB_BYTES + _PART_BYTES - 1) // _PART_BYTES
-_NATIVE_DECISION_MODEL = "typesafe/jev-1.13"
 _MAX_NATIVE_RESPONSE_BYTES = 1024 * 1024
 _PROBE_TEXT = "Synthetic capability probe for Reliquary hosted inference."
 _PROBE_SCHEMA = {
@@ -205,7 +204,7 @@ class HostedInferenceWorker:
         identity = asyncio.run(self._tracked_probe())
         route = self._configured_native_route()
         if route is not None:
-            identity["native_decision"] = {"route_id": _native_route_id(route)}
+            identity["native_decision"] = {"route_id": _native_route_id(route), "model": route.model}
         assert self._settings is not None
         require(not self._stop.is_set(), "inference_cancelled")
         require(revision == self._configuration_stamp(), "inference_configuration_changed")
@@ -369,8 +368,8 @@ class HostedInferenceWorker:
             result = asyncio.run(self._execute_with_heartbeat(job, request))
             operation = job["operation"]
             if operation == "native_decision":
-                bound_identity = {"provider": self._identity["native_decision"]["route_id"],
-                                  "model": _NATIVE_DECISION_MODEL}
+                native = self._identity["native_decision"]
+                bound_identity = {"provider": native["route_id"], "model": native["model"]}
             else:
                 bound_identity = self._identity["general"]
             identity_changed = (self._configuration_revision != self._configuration_stamp() or
@@ -515,7 +514,7 @@ class HostedInferenceWorker:
         require(route is not None, "inference_unavailable")
         require(self._configuration_revision == self._configuration_stamp(), "inference_identity_changed")
         obj(raw, {"model", "state", "questions", "max_response_bytes"})
-        require(raw["model"] == _NATIVE_DECISION_MODEL and type(raw["state"]) is dict
+        require(raw["model"] == route.model and type(raw["state"]) is dict
                 and type(raw["questions"]) is dict, "invalid_inference_request")
         limit = integer(raw["max_response_bytes"], 1, _MAX_NATIVE_RESPONSE_BYTES)
         request = {field: raw[field] for field in ("model", "state", "questions")}
@@ -542,7 +541,7 @@ class HostedInferenceWorker:
         reply = _decode_job(response_bytes, "inference_invalid_response")
         require(len(canonical(reply)) <= limit, "inference_invalid_response")
         return {"status": "ok", "parsed": reply, "provider": _native_route_id(route),
-                "model": _NATIVE_DECISION_MODEL}
+                "model": route.model}
 
     def _upload_result(self, job: dict, result: dict) -> None:
         require(not self._stop.is_set(), "inference_cancelled")

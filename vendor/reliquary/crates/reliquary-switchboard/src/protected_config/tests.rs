@@ -118,6 +118,32 @@ fn resolves_only_the_explicit_embedding_route_and_its_credential() {
 }
 
 #[test]
+fn resolves_the_explicit_memory_context_route_without_binding_general() {
+    let keys = mock_master_key_store();
+    let fixture = Fixture::new(&[
+        ("models.general", 99, 0, vec![0]),
+        ("credential.unrelated", 99, 0, vec![0]),
+        (
+            "models.memory_context",
+            3,
+            0,
+            fields(&[2, 0, 0, 0], &["context-model", URL, "api"]),
+        ),
+        (
+            "credential.api",
+            1,
+            1,
+            encrypted("credential.api", 3, fields(&[1, 0, 0, 0], &[API_KEY])),
+        ),
+    ]);
+    keys.replace(&fixture.config, KEY.to_vec());
+    let endpoint = ConfigFile::resolve_memory_context_from_path(&fixture.config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(endpoint.model(), "context-model");
+}
+
+#[test]
 fn loads_selected_oauth_api_key_and_embedding_routes_offline() {
     let keys = mock_master_key_store();
     let oauth = fields(

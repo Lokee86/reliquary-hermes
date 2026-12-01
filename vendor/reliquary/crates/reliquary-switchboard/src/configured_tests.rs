@@ -4,6 +4,7 @@ use ModelSlot::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TEST_KEY: &str = "synthetic-oc02-test-key";
+const NATIVE_MODEL: &str = "configured-native-model";
 
 fn test_id() -> CredentialId {
     CredentialId::new("KEY").unwrap()
@@ -341,19 +342,16 @@ fn offline_load_selects_dedicated_then_shared() {
 }
 
 #[test]
-fn observation_consumers_require_the_configured_shared_native_model() {
+fn observation_consumers_use_the_configured_shared_decision_model() {
     const URL: &str = "https://offline.example.invalid";
     let consumers = [
         DecisionConsumer::ObservationContribution,
         DecisionConsumer::ObservationVerification,
     ];
-    let general = (General, general(OBSERVATION_DECISION_MODEL, URL));
-    let dedicated = (
-        EntityResolutionDecision,
-        decision(OBSERVATION_DECISION_MODEL, URL),
-    );
-    let general_only = bind(std::slice::from_ref(&general));
-    let incompatible = bind(&[
+    let general = (General, general("general-model", URL));
+    let dedicated = (EntityResolutionDecision, decision("entity-decider", URL));
+    let without_shared = bind(&[general.clone(), dedicated.clone()]);
+    let alternate = bind(&[
         general.clone(),
         dedicated.clone(),
         (GeneralDecision, decision("another-native-model", URL)),
@@ -361,24 +359,24 @@ fn observation_consumers_require_the_configured_shared_native_model() {
     let native = bind(&[
         general.clone(),
         dedicated,
-        (GeneralDecision, decision(OBSERVATION_DECISION_MODEL, URL)),
+        (GeneralDecision, decision(NATIVE_MODEL, URL)),
     ]);
     let rebound = bind(&[
         general,
         (
             GeneralDecision,
-            decision(
-                OBSERVATION_DECISION_MODEL,
-                "https://elsewhere.example.invalid",
-            ),
+            decision(NATIVE_MODEL, "https://elsewhere.example.invalid"),
         ),
     ]);
     for consumer in consumers {
-        assert!(general_only.decision_endpoint(consumer).is_none());
-        assert!(incompatible.decision_endpoint(consumer).is_none());
+        assert!(without_shared.decision_endpoint(consumer).is_none());
+        assert_eq!(
+            alternate.decision_endpoint(consumer).unwrap().model(),
+            "another-native-model"
+        );
         assert_eq!(
             native.decision_endpoint(consumer).unwrap().model(),
-            OBSERVATION_DECISION_MODEL
+            NATIVE_MODEL
         );
     }
     assert!(
@@ -386,13 +384,9 @@ fn observation_consumers_require_the_configured_shared_native_model() {
             .readiness()
             .contains("observation_contribution=decision, observation_verification=decision")
     );
-    assert_eq!(
-        incompatible.processing_route_identity().perception,
-        general_only.processing_route_identity().perception,
-    );
     assert_ne!(
         native.processing_route_identity().perception,
-        general_only.processing_route_identity().perception
+        alternate.processing_route_identity().perception,
     );
     assert_ne!(
         native.processing_route_identity().perception,
@@ -405,10 +399,9 @@ fn observation_native_transport_enforces_response_cap_before_decoding() {
     // Valid JSON whose insignificant whitespace exceeds the requested cap.
     let body = format!("{{{}}}", " ".repeat(128));
     let (url, request) = mock_server("200 OK", "", &body);
-    assert!(ConfiguredDecisionEndpoint::native(&url, "a-different-model", TEST_KEY).is_err());
-    assert!(ConfiguredDecisionEndpoint::native(&url, OBSERVATION_DECISION_MODEL, "").is_err());
-    let endpoint =
-        ConfiguredDecisionEndpoint::native(&url, OBSERVATION_DECISION_MODEL, TEST_KEY).unwrap();
+    assert!(ConfiguredDecisionEndpoint::native(&url, "", TEST_KEY).is_err());
+    assert!(ConfiguredDecisionEndpoint::native(&url, NATIVE_MODEL, "").is_err());
+    let endpoint = ConfiguredDecisionEndpoint::native(&url, NATIVE_MODEL, TEST_KEY).unwrap();
     let state = json!({"claim": "The session was held indoors."});
     let questions = json!({"verify": {"type": "choice"}});
     assert!(matches!(
@@ -421,7 +414,7 @@ fn observation_native_transport_enforces_response_cap_before_decoding() {
     let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(
         body,
-        json!({"model": OBSERVATION_DECISION_MODEL, "state": state, "questions": questions})
+        json!({"model": NATIVE_MODEL, "state": state, "questions": questions})
     );
 }
 
@@ -743,6 +736,10 @@ fn hosted_switchboard_resolves_each_slot_and_uses_shared_decision_precedence() {
             hosted_route("retrieval-ref", "retrieval-decision"),
         ),
         (
+            ModelSlot::MemoryContext,
+            hosted_route("context-ref", "context-model"),
+        ),
+        (
             ModelSlot::Embedding,
             hosted_embedding_route("embedding-ref", "embedding-model"),
         ),
@@ -788,6 +785,10 @@ fn hosted_switchboard_resolves_each_slot_and_uses_shared_decision_precedence() {
     );
     assert_eq!(routes.general_endpoint().unwrap().model(), "general-model");
     assert_eq!(
+        routes.memory_context_endpoint().unwrap().model(),
+        "context-model"
+    );
+    assert_eq!(
         routes.insomnia_endpoint().unwrap().model(),
         "insomnia-model"
     );
@@ -831,14 +832,17 @@ fn hosted_switchboard_resolves_each_slot_and_uses_shared_decision_precedence() {
         DecisionConsumer::ObservationContribution,
         DecisionConsumer::ObservationVerification,
     ] {
-        assert!(routes.decision_endpoint(consumer).is_none());
+        assert_eq!(
+            routes.decision_endpoint(consumer).unwrap().model(),
+            "shared-decision"
+        );
     }
 
     let base = routes.processing_route_identity();
     let endpoint = Arc::new(
         ConfiguredDecisionEndpoint::native(
             "https://offline.example.invalid/decisions",
-            OBSERVATION_DECISION_MODEL,
+            NATIVE_MODEL,
             TEST_KEY,
         )
         .unwrap(),

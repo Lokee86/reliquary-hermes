@@ -1,6 +1,6 @@
 use reliquary_perception::{
-    ContributionState, HitVerdict, NATIVE_DECISION_MODEL, NativeDecisionError, ScopeChoice,
-    TemporalChoice, VerificationState, VerificationVerdict, contribute, verify,
+    ContributionState, HitVerdict, NativeDecisionError, ScopeChoice, TemporalChoice,
+    VerificationState, VerificationVerdict, contribute, verify,
 };
 use reliquary_switchboard::{DecisionEndpoint, DecisionEndpointError};
 use serde::Deserialize;
@@ -25,7 +25,7 @@ struct Endpoint {
 impl Endpoint {
     fn new(recording: &Recording<impl serde::Serialize>) -> Self {
         Self {
-            model: NATIVE_DECISION_MODEL,
+            model: "selected-decision-model",
             state: serde_json::to_value(&recording.state).unwrap(),
             questions: recording.questions.clone(),
             reply: recording.reply.clone(),
@@ -201,16 +201,19 @@ fn malformed_native_replies_never_yield_a_partial_decision() {
 }
 
 #[test]
-fn invalid_capture_and_wrong_model_fail_before_dispatch() {
+fn invalid_capture_and_missing_model_fail_before_dispatch() {
     let mut case: Recording<VerificationState> =
         serde_json::from_str(include_str!("fixtures/verification.json")).unwrap();
     let mut endpoint = Endpoint::new(&case);
-    endpoint.model = "general-model";
+    let selected_model = endpoint.model;
+    endpoint.model = "";
     assert!(matches!(
         verify(&endpoint, &case.state),
-        Err(NativeDecisionError::WrongModel)
+        Err(NativeDecisionError::InvalidRequest(
+            "decision model is invalid"
+        ))
     ));
-    endpoint.model = NATIVE_DECISION_MODEL;
+    endpoint.model = selected_model;
     case.state.backcheck_hits[0].before = "é".repeat(4096);
     assert!(matches!(
         verify(&endpoint, &case.state),

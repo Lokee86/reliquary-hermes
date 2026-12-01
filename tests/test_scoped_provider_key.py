@@ -66,6 +66,10 @@ def test_native_decision_requires_a_literal_route_and_scoped_credential(scoped_p
     values["JEV_API_KEY"] = key
     route = worker._configured_native_route()
     assert route.url == selected["decisions_url"] and route.credential_env == "JEV_API_KEY"
+    assert route.model == "typesafe/jev-1.13"
+    selected["model"] = "fixture-decision-model"
+    route = worker._configured_native_route()
+    assert route.model == selected["model"]
     assert read_native_decision_key(home, route) == key
     secret_scope = sys.modules["agent.secret_scope"]
     secret_scope.current_secret_scope = lambda: None

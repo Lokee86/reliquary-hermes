@@ -1,4 +1,3 @@
-use crate::NATIVE_DECISION_MODEL;
 use reliquary_switchboard::{DecisionEndpoint, DecisionEndpointError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -9,7 +8,6 @@ const REQUEST_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum NativeDecisionError {
-    WrongModel,
     InvalidRequest(&'static str),
     InvalidReply(&'static str),
     Endpoint(DecisionEndpointError),
@@ -18,7 +16,6 @@ pub enum NativeDecisionError {
 impl fmt::Display for NativeDecisionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::WrongModel => write!(f, "Observation decision requires {NATIVE_DECISION_MODEL}"),
             Self::InvalidRequest(reason) => {
                 write!(f, "invalid Observation decision request ({reason})")
             }
@@ -91,7 +88,7 @@ pub(crate) fn insert_question(
 
 #[derive(Serialize)]
 struct Request<'a> {
-    model: &'static str,
+    model: &'a str,
     state: &'a Value,
     questions: &'a Value,
 }
@@ -102,15 +99,18 @@ pub(crate) fn dispatch(
     questions: &BTreeMap<String, Question>,
     response_limit: Option<usize>,
 ) -> Result<Answers, NativeDecisionError> {
-    if endpoint.model() != NATIVE_DECISION_MODEL {
-        return Err(NativeDecisionError::WrongModel);
+    let model = endpoint.model();
+    if model.trim().is_empty() || model.chars().any(char::is_control) {
+        return Err(NativeDecisionError::InvalidRequest(
+            "decision model is invalid",
+        ));
     }
     let state = serde_json::to_value(state)
         .map_err(|_| NativeDecisionError::InvalidRequest("state could not be serialized"))?;
     let encoded_questions = serde_json::to_value(questions)
         .map_err(|_| NativeDecisionError::InvalidRequest("questions could not be serialized"))?;
     let request = Request {
-        model: NATIVE_DECISION_MODEL,
+        model,
         state: &state,
         questions: &encoded_questions,
     };

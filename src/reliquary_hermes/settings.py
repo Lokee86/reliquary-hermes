@@ -28,6 +28,7 @@ class Settings:
 class NativeDecisionRoute:
     url: str
     credential_env: str
+    model: str
 
 
 def profile_home(value) -> Path:
@@ -137,7 +138,10 @@ def read_native_decision_route(home: Path) -> NativeDecisionRoute | None:
 
     if type(reliquary) is not dict or "perception" not in reliquary:
         return None
-    route = obj(reliquary["perception"], {"decisions_url", "credential_env"})
+    route = reliquary["perception"]
+    fields = {"decisions_url", "credential_env"}
+    require(type(route) is dict and set(route) in (fields, fields | {"model"}),
+            "invalid_native_decision_route")
     url = text(route["decisions_url"], 2048)
     credential = text(route["credential_env"], 128)
     require(re.fullmatch(r"[A-Z][A-Z0-9_]*", credential) is not None and credential != TOKEN_VAR,
@@ -149,7 +153,9 @@ def read_native_decision_route(home: Path) -> NativeDecisionRoute | None:
             parsed.port != 0 and (parsed.scheme == "https" or
             (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"})),
             "invalid_native_decision_route")
-    return NativeDecisionRoute(url, credential)
+    model = text(route.get("model", "typesafe/jev-1.13"), 256)
+    require(not any(ch.isspace() or ord(ch) < 32 for ch in model), "invalid_native_decision_route")
+    return NativeDecisionRoute(url, credential, model)
 
 
 def _profile_secret(home: Path, name: str = TOKEN_VAR, *, scoped_only: bool = False):

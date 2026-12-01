@@ -730,9 +730,9 @@ impl ConfiguredDecisionEndpoint {
 
     /// Build the bounded native decision client with an in-memory host credential.
     pub fn native(url: &str, model: &str, api_key: &str) -> Result<Self, DecisionEndpointError> {
-        if model != OBSERVATION_DECISION_MODEL {
+        if model.trim().is_empty() || model.chars().any(char::is_control) {
             return Err(DecisionEndpointError::InvalidConfiguration(
-                "Observation requires typesafe/jev-1.13",
+                "decision model is invalid",
             ));
         }
         let url = validated_http_url(url).map_err(DecisionEndpointError::InvalidConfiguration)?;
