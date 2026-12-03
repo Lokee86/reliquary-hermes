@@ -8,7 +8,7 @@ Record reproducible checks for the standalone provider, native host, and dashboa
 
 ### Core v0.2.5 pin
 
-The v0.3.7 source snapshot matches 923 files at the tagged Core revision. The detached host lock resolves against that snapshot. The native workflow builds and checks the host for Windows and verifies the Linux and macOS packages. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)
+The v0.3.8 source snapshot matches 923 files at the tagged Core revision. The detached host lock resolves against that snapshot. The native workflow builds and checks the host for Windows and verifies the Linux and macOS packages. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)
 
 ### Stock Hermes native embedding target
 

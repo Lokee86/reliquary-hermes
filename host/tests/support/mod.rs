@@ -372,6 +372,17 @@ fn reply(request: &Value, include_private: bool) -> Value {
             }
             json!({"candidates":candidates})
         }
+        "insomnia_memory_entity_mentions" => {
+            let keys = &request["response_format"]["json_schema"]["schema"]["properties"]["memories"]
+                ["required"];
+            let memories: serde_json::Map<String, Value> = keys
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| (key.as_str().unwrap().into(), json!({"entity_mentions": []})))
+                .collect();
+            json!({"memories": memories})
+        }
         schema => panic!("unexpected provider schema {schema}"),
     };
     json!({"choices":[{"message":{"content":output.to_string()}}]})
