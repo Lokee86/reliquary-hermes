@@ -15,7 +15,7 @@ Core v0.2.5 adds direct passphrase protection and permits plain or encrypted REL
 
 ## Overview
 
-The snapshot contains 922 files from the pinned Core revision. It includes the Cargo workspace and lock,
+The snapshot contains 923 files from the pinned Core revision. It includes the Cargo workspace and lock,
 Rust sources and tests, the referenced G4 fixture, the MPL 2.0 license, and the pinned Quinn source and licenses.
 
 Cargo resolves `lodestone-core` and `lodestone-packed` at the public Git pin
