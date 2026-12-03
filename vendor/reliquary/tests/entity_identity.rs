@@ -1,4 +1,8 @@
 //! Public cross-REL acceptance: authored writers, configured inference, and durable history.
+#[cfg(feature = "test-support")]
+#[path = "entity_identity/governed_management.rs"]
+mod governed_management;
+
 #[path = "entity_identity/discovery.rs"]
 mod discovery;
 #[path = "entity_identity/mention_corpus.rs"]

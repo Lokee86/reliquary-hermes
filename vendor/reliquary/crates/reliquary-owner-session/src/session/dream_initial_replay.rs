@@ -407,7 +407,7 @@ pub(super) fn validate(
             let effects = FreshnessStore::initial_dream_effects(&record.freshness_effects)
                 .map_err(OwnerSessionError::Record)?;
             if (native_birth.is_none() && admission.preexisting_len() > 4096)
-                || effects.len() > 64
+                || effects.len() > MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS
                 || effects.keys().any(|id| {
                     !memories
                         .record_at_cut(MemoryId(id.0), memory_head)

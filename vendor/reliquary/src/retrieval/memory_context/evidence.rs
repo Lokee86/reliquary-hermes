@@ -94,7 +94,10 @@ impl<'a> ExactEvidence<'a> {
         }
     }
 
-    fn session_for(&self, owner: OwnerId) -> Result<(&RetrievalSession, OwnerKind), ProductError> {
+    pub(super) fn session_for(
+        &self,
+        owner: OwnerId,
+    ) -> Result<(&RetrievalSession, OwnerKind), ProductError> {
         if self.session.phy_owner() == Some(owner) {
             Ok((self.session, OwnerKind::Phylactery))
         } else if self.session.rel_owner() == Some(owner) {
@@ -114,10 +117,15 @@ impl<'a> ExactEvidence<'a> {
             .is_ok()
     }
 
-    fn memory(&self, owner: OwnerId, id: MemoryId) -> Result<(Binding, Value), ProductError> {
+    pub(super) fn memory(
+        &self,
+        owner: OwnerId,
+        id: MemoryId,
+    ) -> Result<(Binding, Value), ProductError> {
+        let (session, kind) = self.session_for(owner)?;
         let page = self.instance.inspect_owner(
             owner,
-            self.session_for(owner)?.1,
+            kind,
             &InspectionQuery::Memory { id, revision: None },
             None,
             1,
@@ -128,13 +136,18 @@ impl<'a> ExactEvidence<'a> {
         if memory.archived || !memory.payload_available {
             return Err(stale());
         }
+        let reference = RetrievalMemoryReference {
+            owner_id: owner.to_string(),
+            memory_id: memory.id.clone(),
+            revision: memory.revision,
+            body_id: memory.body_id.clone(),
+        };
+        self.instance
+            .inner
+            .validate_context_memory(&session.inner, page.cut.generation, &reference)
+            .map_err(retrieval_error)?;
         let binding = Binding::Memory {
-            exact: RetrievalMemoryReference {
-                owner_id: owner.to_string(),
-                memory_id: memory.id.clone(),
-                revision: memory.revision,
-                body_id: memory.body_id.clone(),
-            },
+            exact: reference,
             generation: page.cut.generation,
         };
         Ok((
@@ -751,7 +764,7 @@ impl<'a> ContextInvestigation<'a> {
     }
 }
 
-fn memory_id(id: &str) -> Result<MemoryId, ProductError> {
+pub(super) fn memory_id(id: &str) -> Result<MemoryId, ProductError> {
     if id.len() != 64 {
         return Err(stale());
     }

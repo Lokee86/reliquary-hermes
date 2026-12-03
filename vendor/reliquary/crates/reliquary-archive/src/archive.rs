@@ -58,6 +58,7 @@ mod evidence;
 pub use evidence::{
     ArchiveSearchResult, MAX_EVIDENCE_RESULT_BYTES, MAX_EVIDENCE_SEARCH_BYTES,
     MAX_EVIDENCE_SEARCH_RESULTS, MAX_EVIDENCE_SEARCH_SCAN, MAX_EVIDENCE_TURNS,
+    MAX_IMPORT_TURN_BYTES,
 };
 
 /// A successfully replayed physical frame and its preceding Archive cuts.

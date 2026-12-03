@@ -42,6 +42,33 @@ struct MountedOwnerRecord {
     writable: bool,
     shared_phy: bool,
     mounted: bool,
+    passphrase: Option<PassphraseMount>,
+}
+
+#[derive(Clone)]
+struct PassphraseMount(Arc<reliquary_owner_session::PassphraseProtection>);
+
+impl PartialEq for PassphraseMount {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PassphraseMount {}
+
+impl PassphraseMount {
+    fn prepare(
+        &self,
+        path: &Path,
+        writable: bool,
+    ) -> Result<runtime::PreparedOwnerMount, ProductError> {
+        Ok(runtime::Gateway::prepare_protected_rel_mount(
+            path,
+            self.0.owner(),
+            self.0.key(),
+            writable,
+        )?)
+    }
 }
 
 #[derive(Clone)]
@@ -76,6 +103,14 @@ impl Gateway {
         &self,
         runtime: Option<&crate::ConfiguredRuntime>,
     ) -> Result<(), ProductError> {
+        self.set_identity_runtime(runtime)?;
+        self.set_perception_runtime(runtime)
+    }
+
+    pub(crate) fn set_identity_runtime(
+        &self,
+        runtime: Option<&crate::ConfiguredRuntime>,
+    ) -> Result<(), ProductError> {
         let endpoint = runtime.and_then(crate::ConfiguredRuntime::entity_endpoint);
         let route = runtime
             .map(|runtime| {
@@ -84,8 +119,7 @@ impl Gateway {
                     .to_string()
             })
             .unwrap_or_default();
-        self.identity.set_route(endpoint, route)?;
-        self.set_perception_runtime(runtime)
+        Ok(self.identity.set_route(endpoint, route)?)
     }
 
     /// Bind the managed Perception routes for authorized REL and active PHY work.
@@ -93,20 +127,48 @@ impl Gateway {
         &self,
         runtime: Option<&crate::ConfiguredRuntime>,
     ) -> Result<(), ProductError> {
-        self.perception.set_routes(runtime.and_then(|runtime| {
-            use reliquary_switchboard::DecisionConsumer;
-            Some(runtime::PerceptionRoutes {
-                general: runtime.general_endpoint()?,
-                contribution: runtime
-                    .decision_endpoint_for(DecisionConsumer::ObservationContribution)?,
-                verification: runtime
-                    .decision_endpoint_for(DecisionConsumer::ObservationVerification)?,
-                embedding: runtime.embedding_endpoint()?,
-                identity: runtime.processing_route_identity().perception,
-                embedding_identity: runtime.processing_route_identity().perception_embedding,
-            })
-        }))?;
-        Ok(())
+        let Some(runtime) = runtime else {
+            return Ok(self.perception.set_routes(None)?);
+        };
+        use crate::diagnostics::{self, DiagnosticCode, DiagnosticDetail};
+        use reliquary_switchboard::DecisionConsumer;
+        let started = std::time::Instant::now();
+        let routes = match (
+            runtime.general_endpoint(),
+            runtime.decision_endpoint_for(DecisionConsumer::ObservationContribution),
+            runtime.decision_endpoint_for(DecisionConsumer::ObservationVerification),
+            runtime.embedding_endpoint(),
+        ) {
+            (Some(general), Some(contribution), Some(verification), Some(embedding)) => {
+                runtime::PerceptionRoutes {
+                    general,
+                    contribution,
+                    verification,
+                    embedding,
+                    identity: runtime.processing_route_identity().perception,
+                    embedding_identity: runtime.processing_route_identity().perception_embedding,
+                }
+            }
+            routes => {
+                self.perception.set_routes(None)?;
+                let phase = match routes {
+                    (None, ..) => "bind_general",
+                    (_, None, ..) | (_, _, None, _) => "bind_general_decision",
+                    _ => "bind_embedding",
+                };
+                diagnostics::report_deferred(
+                    "perception",
+                    phase,
+                    &DiagnosticDetail::new(DiagnosticCode::RouteUnconfigured),
+                    started.elapsed(),
+                    None,
+                );
+                return Ok(());
+            }
+        };
+        crate::error::observe("perception", "route_binding", || {
+            Ok(self.perception.set_routes(Some(routes))?)
+        })
     }
 
     /// Require optional host evidence for each admitted Perception owner.
@@ -130,7 +192,48 @@ impl Gateway {
     }
 
     pub fn mount_rel(&self, rel: &Rel, writable: bool) -> Result<OwnerId, ProductError> {
+        if let Some(protection) = rel.passphrase_protection() {
+            return self.mount_passphrase_rel(rel.path(), writable, Arc::clone(protection));
+        }
         self.mount_owner_path(rel.path(), OwnerKind::Rel, writable, Some(rel.owner_id()))
+    }
+
+    /// Unlock and mount a portable REL directly under a trusted host lease.
+    pub fn mount_rel_with_passphrase(
+        &self,
+        path: impl AsRef<Path>,
+        passphrase: &str,
+        writable: bool,
+        expected: Option<OwnerId>,
+    ) -> Result<OwnerId, ProductError> {
+        let path = path.as_ref();
+        let protection = reliquary_owner_session::PassphraseProtection::unlock(path, passphrase)
+            .map_err(reliquary_owner_session::OwnerSessionError::from)?;
+        if expected.is_some_and(|owner| owner.as_bytes() != protection.owner().owner_id) {
+            return Err(ProductError::new(
+                ProductErrorKind::Verification,
+                "encrypted REL owner does not match the requested owner",
+            ));
+        }
+        self.mount_passphrase_rel(path, writable, Arc::new(protection))
+    }
+
+    fn mount_passphrase_rel(
+        &self,
+        path: &Path,
+        writable: bool,
+        protection: Arc<reliquary_owner_session::PassphraseProtection>,
+    ) -> Result<OwnerId, ProductError> {
+        let passphrase = PassphraseMount(protection);
+        let prepared = passphrase.prepare(path, writable)?;
+        self.install_mount(
+            path,
+            OwnerKind::Rel,
+            writable,
+            false,
+            prepared,
+            Some(passphrase),
+        )
     }
 
     pub fn mount_phylactery(
@@ -184,6 +287,18 @@ impl Gateway {
         expected_owner: Option<OwnerId>,
     ) -> Result<OwnerId, ProductError> {
         let prepared = prepare_owner_mount(path, kind, writable, shared_phy, expected_owner)?;
+        self.install_mount(path, kind, writable, shared_phy, prepared, None)
+    }
+
+    fn install_mount(
+        &self,
+        path: &Path,
+        kind: OwnerKind,
+        writable: bool,
+        shared_phy: bool,
+        prepared: runtime::PreparedOwnerMount,
+        passphrase: Option<PassphraseMount>,
+    ) -> Result<OwnerId, ProductError> {
         let mut mounted = self.mounted.lock().map_err(|_| {
             ProductError::new(
                 ProductErrorKind::Unavailable,
@@ -199,9 +314,39 @@ impl Gateway {
                 writable,
                 shared_phy,
                 mounted: true,
+                passphrase,
             },
         );
         Ok(id)
+    }
+
+    pub(crate) fn mount_protected_rel(
+        &self,
+        path: &Path,
+        owner: reliquary_owner_session::ProtectedOwner,
+        key: &reliquary_owner_session::ProtectionKey,
+    ) -> Result<OwnerId, ProductError> {
+        let mounted = self.mounted.lock().map_err(|_| {
+            ProductError::new(
+                ProductErrorKind::Unavailable,
+                "mounted owner registry is unavailable",
+            )
+        })?;
+        let id: OwnerId = OwnerId::from_bytes(owner.owner_id);
+        if let Some(record) = mounted.get(&id).filter(|record| record.mounted) {
+            if record.path != path || record.kind != OwnerKind::Rel {
+                return Err(ProductError::new(
+                    ProductErrorKind::Conflict,
+                    "owner has a different active mount",
+                ));
+            }
+            return Ok(id);
+        }
+        // The service serializes mount changes. Keep the registry available
+        // to other owners while opening and verifying this protected file.
+        drop(mounted);
+        let prepared = runtime::Gateway::prepare_protected_rel_mount(path, owner, key, true)?;
+        self.install_mount(path, OwnerKind::Rel, true, false, prepared, None)
     }
 
     pub(crate) fn quiesce(&self, owner: OwnerId) -> Result<(), ProductError> {
@@ -268,13 +413,16 @@ impl Gateway {
                 "owner is already mounted",
             ));
         }
-        let prepared = prepare_owner_mount(
-            &record.path,
-            record.kind,
-            record.writable,
-            record.shared_phy,
-            Some(owner),
-        )?;
+        let prepared = match &record.passphrase {
+            Some(key) => key.prepare(&record.path, record.writable)?,
+            None => prepare_owner_mount(
+                &record.path,
+                record.kind,
+                record.writable,
+                record.shared_phy,
+                Some(owner),
+            )?,
+        };
         let mut mounted = self.mounted.lock().map_err(|_| {
             ProductError::new(
                 ProductErrorKind::Unavailable,

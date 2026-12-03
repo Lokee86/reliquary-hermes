@@ -10,7 +10,8 @@ use std::{
 
 const REVIEW_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IdentitySeparationRequest {
     Confirm,
     Undo { target_revision: u64 },
@@ -272,67 +273,70 @@ impl IdentitySeparationControl {
         self.authorize(instance)?;
         let event = &prepared.event;
         let pair = &event.pair;
-        instance.with_identity_pair(pair, false, |local, peer, stamp| {
-            let _publication = instance.fence_identity_access(pair)?;
-            if instance.instance_id != prepared.instance_id {
-                return Err(GatewayError::InvalidCredential);
-            }
-            let session = local.session();
-            if let Some(existing) =
-                session.identity_separation_by_action(event.action_id, instance.principal())
-            {
-                if existing != event {
-                    return Err(GatewayError::Management(ManagementError::Conflict));
+        let commit = || {
+            instance.with_identity_pair(pair, false, |local, peer, stamp| {
+                let _publication = instance.fence_identity_access(pair)?;
+                if instance.instance_id != prepared.instance_id {
+                    return Err(GatewayError::InvalidCredential);
                 }
-                return Ok(separation_inspection(session, peer, existing));
-            }
-            if Instant::now() >= prepared.expires_at || stamp.mounts != prepared.mounts {
-                return Err(stale());
-            }
-            let revision = session
-                .identity_separation(pair, None)
-                .map(|head| head.revision);
-            if revision != event.predecessor {
-                return Err(stale());
-            }
-            let route = if let Some(expected) = &prepared.route {
-                let route = identity.route_binding().read()?;
-                if !expected.ptr_eq(&Arc::downgrade(&route)) {
-                    return Err(stale());
-                }
-                Some(route)
-            } else {
-                None
-            };
-            if let IdentitySeparationAction::Confirm {
-                receipt_revision,
-                receipt_fingerprint,
-                left,
-                right,
-            } = event.action
-            {
-                let route = route.as_ref().ok_or_else(stale)?;
-                let (receipt, _) = verify_current_comparison(session, peer, pair, route)?;
-                if receipt.revision != receipt_revision
-                    || receipt.fingerprint != receipt_fingerprint
-                    || session.identity_endpoint_proof(pair.local_entity, None) != Some(left)
-                    || peer.identity_endpoint_proof(pair.peer_entity, None) != Some(right)
+                let session = local.session();
+                if let Some(existing) =
+                    session.identity_separation_by_action(event.action_id, instance.principal())
                 {
+                    if existing != event {
+                        return Err(GatewayError::Management(ManagementError::Conflict));
+                    }
+                    return Ok(separation_inspection(session, peer, existing));
+                }
+                if Instant::now() >= prepared.expires_at || stamp.mounts != prepared.mounts {
                     return Err(stale());
                 }
-            }
-            let HeldRel::Writer(writer) = local else {
-                return Err(GatewayError::WriterUnavailable);
-            };
-            if Instant::now() >= prepared.expires_at {
-                return Err(stale());
-            }
-            let published = writer.publish_identity_separation(event.clone())?;
-            let result = separation_inspection(writer.read_session(), peer, &published);
-            drop(route);
-            writer.refresh_checkpoint_if_due();
-            Ok(result)
-        })
+                let revision = session
+                    .identity_separation(pair, None)
+                    .map(|head| head.revision);
+                if revision != event.predecessor {
+                    return Err(stale());
+                }
+                let route = if let Some(expected) = &prepared.route {
+                    let route = identity.route_binding().read()?;
+                    if !expected.ptr_eq(&Arc::downgrade(&route)) {
+                        return Err(stale());
+                    }
+                    Some(route)
+                } else {
+                    None
+                };
+                if let IdentitySeparationAction::Confirm {
+                    receipt_revision,
+                    receipt_fingerprint,
+                    left,
+                    right,
+                } = event.action
+                {
+                    let route = route.as_ref().ok_or_else(stale)?;
+                    let (receipt, _) = verify_current_comparison(session, peer, pair, route)?;
+                    if receipt.revision != receipt_revision
+                        || receipt.fingerprint != receipt_fingerprint
+                        || session.identity_endpoint_proof(pair.local_entity, None) != Some(left)
+                        || peer.identity_endpoint_proof(pair.peer_entity, None) != Some(right)
+                    {
+                        return Err(stale());
+                    }
+                }
+                let HeldRel::Writer(writer) = local else {
+                    return Err(GatewayError::WriterUnavailable);
+                };
+                if Instant::now() >= prepared.expires_at {
+                    return Err(stale());
+                }
+                let published = writer.publish_identity_separation(event.clone())?;
+                let result = separation_inspection(writer.read_session(), peer, &published);
+                drop(route);
+                writer.refresh_checkpoint_if_due();
+                Ok(result)
+            })
+        };
+        instance.with_processing_publication(commit)?
     }
 
     /// Recover an authorized operator's durable result by action ID and pair.

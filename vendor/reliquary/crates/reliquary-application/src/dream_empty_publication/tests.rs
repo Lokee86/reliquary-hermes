@@ -129,6 +129,65 @@ fn fixture(rel: bool) -> (Temp, [u8; 16], DreamMemoryCut, DreamMemoryCut) {
         },
     )
 }
+#[test]
+fn initial_dream_caps_freshness_recipients_in_credit_order() {
+    use reliquary_owner_session::{
+        InitialDreamSnapshot, MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS,
+        model::{NodeRef, Relation, RelationKind, RelationOrigin},
+    };
+
+    let (path, _, older, incoming) = fixture(true);
+    let container = Container::open_read_only(&path.0).unwrap();
+    let memories = MemoryStore::open(&container).unwrap();
+    let root = memories.current(older.id).unwrap().record;
+    let source = memories.current(incoming.id).unwrap().record;
+    let limit = MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS;
+    let neighbors: Vec<_> = (1..=u8::try_from(limit).unwrap())
+        .map(|i| MemoryId([i; 32]))
+        .collect();
+    let farther = MemoryId([0; 32]);
+    let relation = |source: MemoryId, target: MemoryId| Relation {
+        source: NodeRef::Memory(source.0),
+        target: NodeRef::Memory(target.0),
+        kind: RelationKind::Topical,
+        active: true,
+        origin: RelationOrigin::Dream,
+        graph_version: 1,
+    };
+    let mut relations: Vec<_> = neighbors
+        .iter()
+        .map(|&neighbor| relation(root.id, neighbor))
+        .collect();
+    relations.push(relation(neighbors[0], farther));
+    let policy = reliquary_freshness_store::FreshnessPolicy::default();
+    let snapshot = InitialDreamSnapshot {
+        roots: [root.id].into(),
+        preexisting: [root.id].into(),
+        duplicate_facts: vec![root],
+        duplicate_origin: false,
+        source,
+        relations,
+        community: None,
+        eligible: std::iter::once(older.id)
+            .chain(neighbors.iter().copied())
+            .chain([farther])
+            .collect(),
+        policy,
+        settled: false,
+    };
+
+    let (effects, _) = super::prepare_initial_dream_settlement(snapshot, true).unwrap();
+    assert_eq!(effects.len(), limit);
+    assert_eq!(effects.get(&older.id), Some(&policy.linkage_principal));
+    assert!(
+        neighbors[..limit - 1]
+            .iter()
+            .all(|id| effects.contains_key(id))
+    );
+    assert!(!effects.contains_key(&neighbors[limit - 1]));
+    assert!(!effects.contains_key(&farther));
+}
+
 fn graph(owner: [u8; 16]) -> GraphAdmission {
     GraphAdmission::for_replay(owner, [], [], [], [], [])
 }

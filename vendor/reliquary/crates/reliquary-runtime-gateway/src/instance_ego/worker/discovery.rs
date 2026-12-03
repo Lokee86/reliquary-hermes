@@ -124,7 +124,7 @@ impl EgoWorker {
         &self,
         owner: OwnerId,
         pending: &mut EgoPendingWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, EgoPollError> {
         self.advance_rel_walk(owner, pending, None)
     }
 
@@ -133,7 +133,7 @@ impl EgoWorker {
         owner: OwnerId,
         prior: EgoSourceCut,
         pending: &mut EgoPendingWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, EgoPollError> {
         self.advance_rel_walk(owner, pending, Some(prior))
     }
 
@@ -142,7 +142,9 @@ impl EgoWorker {
         owner: OwnerId,
         pending: &mut EgoPendingWork,
         prior: Option<EgoSourceCut>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, EgoPollError> {
+        let status = &self.status[&owner];
+        status.running(LiveStage::Discovery);
         let kind = if prior.is_some() {
             EgoRunKind::RelIndependentRecurring
         } else {
@@ -150,15 +152,10 @@ impl EgoWorker {
         };
         let current = self
             .instance
-            .with_reliquary(owner, RelSession::perception_source_cut)
-            .map_err(as_error)?;
-        let (run, mut walk) = if let Some(run) = pending
-            .open_checkpoint_run(self.phy.0, owner.0)
-            .map_err(as_error)?
-        {
+            .with_reliquary(owner, RelSession::perception_source_cut)?;
+        let (run, mut walk) = if let Some(run) = pending.open_checkpoint_run(self.phy.0, owner.0)? {
             let walk: RelBootstrap = pending
-                .checkpoint(run)
-                .map_err(as_error)?
+                .checkpoint(run)?
                 .ok_or("Ego REL checkpoint missing")?;
             if run.kind != kind
                 || walk
@@ -171,7 +168,7 @@ impl EgoWorker {
                 || walk.cut.history_generation != current.history_generation
                 || walk.cut.source_removal != current.source_removal
             {
-                pending.discard_stale(run).map_err(as_error)?;
+                pending.discard_stale(run)?;
                 return Ok(true);
             }
             (run, walk)
@@ -202,30 +199,27 @@ impl EgoWorker {
                 done: false,
                 incremental,
             };
-            pending.save_checkpoint(run, &walk).map_err(as_error)?;
+            pending.save_checkpoint(run, &walk)?;
+            status.committed(LiveStage::Discovery, None);
             (run, walk)
         };
         if walk.done {
-            pending.seal(run).map_err(as_error)?;
+            pending.seal(run)?;
+            status.committed(LiveStage::Discovery, None);
             return Ok(true);
         }
         let Some(page) = &mut walk.page else {
-            walk.page = Some(
-                self.instance
-                    .with_reliquary(owner, |rel| {
-                        if let Some(incremental) = &mut walk.incremental {
-                            return incremental.next_page(rel, &walk.cut);
-                        }
-                        let sources =
-                            rel.perception_source_ids_page(walk.after, AUDIT_WORK_PAGE_SIZE);
-                        let next = (sources.len() == AUDIT_WORK_PAGE_SIZE)
-                            .then(|| sources[AUDIT_WORK_PAGE_SIZE - 1]);
-                        Ok(Page::new(sources, next))
-                    })
-                    .map_err(as_error)?
-                    .map_err(as_error)?,
-            );
-            pending.save_checkpoint(run, &walk).map_err(as_error)?;
+            walk.page = Some(self.instance.with_reliquary(owner, |rel| {
+                if let Some(incremental) = &mut walk.incremental {
+                    return incremental.next_page(rel, &walk.cut);
+                }
+                let sources = rel.perception_source_ids_page(walk.after, AUDIT_WORK_PAGE_SIZE);
+                let next = (sources.len() == AUDIT_WORK_PAGE_SIZE)
+                    .then(|| sources[AUDIT_WORK_PAGE_SIZE - 1]);
+                Ok(Page::new(sources, next))
+            })??);
+            pending.save_checkpoint(run, &walk)?;
+            status.committed(LiveStage::Discovery, None);
             return Ok(true);
         };
         if usize::from(page.cursor.source) == page.sources.len() {
@@ -235,7 +229,8 @@ impl EgoWorker {
                 |incremental| incremental.complete(&walk.cut),
             );
             walk.page = None;
-            pending.save_checkpoint(run, &walk).map_err(as_error)?;
+            pending.save_checkpoint(run, &walk)?;
+            status.committed(LiveStage::Discovery, None);
             return Ok(true);
         }
         let page_input = PerceptionAuditPage {
@@ -259,23 +254,15 @@ impl EgoWorker {
             contribution_cursor: 0,
             contribution_target_after: None,
         };
-        let capture = self
-            .instance
-            .with_reliquary(owner, |rel| {
-                capture_discovery(rel, &page_input, self.routes.identity)
-            })
-            .map_err(as_error)?
-            .map_err(as_error)?;
+        let capture = self.instance.with_reliquary(owner, |rel| {
+            capture_discovery(rel, &page_input, self.routes.identity)
+        })??;
         for ordinal in 0..capture.batch_count() {
             let key = EgoBatchKey {
                 capture: capture.key,
                 ordinal: ordinal as u32,
             };
-            if pending
-                .accepted_batch(run, key)
-                .map_err(as_error)?
-                .is_some()
-            {
+            if pending.accepted_batch(run, key)?.is_some() {
                 continue;
             }
             let mut lookup = |feature, request: LookupRequest<'_>| {
@@ -289,57 +276,50 @@ impl EgoWorker {
             let result = discover(
                 &capture,
                 ordinal,
-                self.routes.general.as_ref(),
+                &self.general_endpoint(owner, LiveStage::Discovery),
                 Eligibility::EGO,
                 &mut lookup,
             )
-            .map_err(as_error)?;
+            .map_err(|error| EgoPollError::inference(error.inference_failure()))?;
             let mut candidates = accepted(result.ego)?;
-            self.still_authorized(owner).map_err(as_error)?;
+            self.still_authorized(owner)?;
             if run.kind == EgoRunKind::RelIndependentRecurring
                 && self.shared_perception_available(owner)
             {
-                pending.discard_stale(run).map_err(as_error)?;
+                pending.discard_stale(run)?;
                 return Ok(true);
             }
-            self.instance
-                .with_reliquary(owner, |rel| {
-                    retain_current_ego_evidence(rel, &mut candidates)
-                })
-                .map_err(as_error)?
-                .map_err(as_error)?;
-            pending
-                .accept_batch(run, key, &candidates)
-                .map_err(as_error)?;
+            self.instance.with_reliquary(owner, |rel| {
+                retain_current_ego_evidence(rel, &mut candidates)
+            })??;
+            pending.accept_batch(run, key, &candidates)?;
+            status.committed(LiveStage::Discovery, None);
             return Ok(true);
         }
         if capture.next <= page.cursor {
             return Err("Ego REL discovery cursor did not advance".into());
         }
         page.cursor = capture.next;
-        pending.save_checkpoint(run, &walk).map_err(as_error)?;
+        pending.save_checkpoint(run, &walk)?;
+        status.committed(LiveStage::Discovery, None);
         Ok(true)
     }
 
-    pub(super) fn advance_phy(&self, pending: &mut EgoPendingWork) -> Result<bool, String> {
+    pub(super) fn advance_phy(&self, pending: &mut EgoPendingWork) -> Result<bool, EgoPollError> {
+        let status = &self.status[&self.phy];
+        status.running(LiveStage::Discovery);
         let phy = self.phy.0;
-        let (cut, previous) = self
-            .instance
-            .with_ego_phy_writer(self.phy, |owner| {
-                let cut = owner.phy_audit_cut();
-                let previous = owner
-                    .ego_phy_summary()
-                    .map(|summary| summary.completion.cut)
-                    .filter(|prior| prior.history_generation == cut.history_generation);
-                Ok((cut, previous))
-            })
-            .map_err(as_error)?;
-        let (run, mut walk) = if let Some(run) =
-            pending.open_checkpoint_run(phy, phy).map_err(as_error)?
-        {
+        let (cut, previous) = self.instance.with_ego_phy_writer(self.phy, |owner| {
+            let cut = owner.phy_audit_cut();
+            let previous = owner
+                .ego_phy_summary()
+                .map(|summary| summary.completion.cut)
+                .filter(|prior| prior.history_generation == cut.history_generation);
+            Ok((cut, previous))
+        })?;
+        let (run, mut walk) = if let Some(run) = pending.open_checkpoint_run(phy, phy)? {
             let walk: PhyDiscovery = pending
-                .checkpoint(run)
-                .map_err(as_error)?
+                .checkpoint(run)?
                 .ok_or("Ego PHY checkpoint missing")?;
             if run.route != self.routes.identity
                 || run.contract != CONTRACT_VERSION
@@ -347,7 +327,7 @@ impl EgoWorker {
                 || (matches!(walk.phase, PhyPhase::Waiting)
                     && (cut.memory != walk.cut.memory || cut.settlements != walk.cut.settlements))
             {
-                pending.discard_stale(run).map_err(as_error)?;
+                pending.discard_stale(run)?;
                 return Ok(true);
             }
             (run, walk)
@@ -395,22 +375,24 @@ impl EgoWorker {
                 changes: Vec::new(),
                 phase,
             };
-            pending.save_checkpoint(run, &walk).map_err(as_error)?;
+            pending.save_checkpoint(run, &walk)?;
+            status.committed(LiveStage::Discovery, None);
             (run, walk)
         };
         walk.phase = match walk.phase {
             PhyPhase::Done => {
-                pending.seal(run).map_err(as_error)?;
+                pending.seal(run)?;
+                status.committed(LiveStage::Discovery, None);
                 return Ok(true);
             }
-            PhyPhase::Waiting => return Ok(false),
+            PhyPhase::Waiting => {
+                self.observe_phy_cadence_hold(run);
+                return Ok(false);
+            }
             PhyPhase::Changes { prior, cursor } => {
-                let page = self
-                    .instance
-                    .with_ego_phy_writer(self.phy, |owner| {
-                        owner.phy_audit_changes_page(prior, walk.cut, cursor)
-                    })
-                    .map_err(as_error)?;
+                let page = self.instance.with_ego_phy_writer(self.phy, |owner| {
+                    owner.phy_audit_changes_page(prior, walk.cut, cursor)
+                })?;
                 walk.changes.extend(page.changes);
                 walk.changes.sort_unstable_by_key(|change| change.memory);
                 walk.changes.dedup_by_key(|change| change.memory);
@@ -433,12 +415,9 @@ impl EgoWorker {
                 }
             }
             PhyPhase::Initial { after, page: None } => {
-                let page = self
-                    .instance
-                    .with_ego_phy_writer(self.phy, |owner| {
-                        owner.phy_audit_initial_page(walk.cut, after)
-                    })
-                    .map_err(as_error)?;
+                let page = self.instance.with_ego_phy_writer(self.phy, |owner| {
+                    owner.phy_audit_initial_page(walk.cut, after)
+                })?;
                 PhyPhase::Initial {
                     after,
                     page: Some(Page::new(page.sources, page.next)),
@@ -499,7 +478,11 @@ impl EgoWorker {
                 }
             }
         };
-        pending.save_checkpoint(run, &walk).map_err(as_error)?;
+        pending.save_checkpoint(run, &walk)?;
+        status.committed(LiveStage::Discovery, None);
+        if matches!(walk.phase, PhyPhase::Waiting) {
+            self.observe_phy_cadence_hold(run);
+        }
         Ok(true)
     }
 
@@ -509,33 +492,26 @@ impl EgoWorker {
         cut: PhyAuditCut,
         page: &mut Page,
         pending: &mut EgoPendingWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, EgoPollError> {
         if usize::from(page.cursor.source) == page.sources.len() {
             return Ok(true);
         }
-        let capture = self
-            .instance
-            .with_ego_phy_writer(self.phy, |phy| {
-                capture_phy_discovery(
-                    phy,
-                    cut,
-                    &page.sources,
-                    page.cursor,
-                    self.routes.identity,
-                    limits(),
-                )
-            })
-            .map_err(as_error)?;
+        let capture = self.instance.with_ego_phy_writer(self.phy, |phy| {
+            capture_phy_discovery(
+                phy,
+                cut,
+                &page.sources,
+                page.cursor,
+                self.routes.identity,
+                limits(),
+            )
+        })?;
         for ordinal in 0..capture.batch_count() {
             let key = EgoBatchKey {
                 capture: capture.key,
                 ordinal: ordinal as u32,
             };
-            if pending
-                .accepted_batch(run, key)
-                .map_err(as_error)?
-                .is_some()
-            {
+            if pending.accepted_batch(run, key)?.is_some() {
                 continue;
             }
             let mut lookup = |request: LookupRequest<'_>| {
@@ -545,24 +521,26 @@ impl EgoWorker {
                     .with_ego_phy_writer(self.phy, |phy| phy_audit_lookups(phy, cut, request))
                     .map_err(|_| LookupError::Invalidated)
             };
-            let result = discover_phy(&capture, ordinal, self.routes.general.as_ref(), &mut lookup)
-                .map_err(as_error)?;
+            let result = discover_phy(
+                &capture,
+                ordinal,
+                &self.general_endpoint(self.phy, LiveStage::Discovery),
+                &mut lookup,
+            )
+            .map_err(|error| EgoPollError::inference(error.inference_failure()))?;
             let mut candidates = accepted(result)?;
-            self.still_authorized(self.phy).map_err(as_error)?;
-            self.instance
-                .with_ego_phy_writer(self.phy, |phy| {
-                    for topic in &mut candidates {
-                        topic
-                            .sources
-                            .retain(|source| phy_audit_citation(phy, cut, *source).is_ok());
-                    }
-                    candidates.retain(|topic| !topic.sources.is_empty());
-                    Ok(())
-                })
-                .map_err(as_error)?;
-            pending
-                .accept_batch(run, key, &candidates)
-                .map_err(as_error)?;
+            self.still_authorized(self.phy)?;
+            self.instance.with_ego_phy_writer(self.phy, |phy| {
+                for topic in &mut candidates {
+                    topic
+                        .sources
+                        .retain(|source| phy_audit_citation(phy, cut, *source).is_ok());
+                }
+                candidates.retain(|topic| !topic.sources.is_empty());
+                Ok(())
+            })?;
+            pending.accept_batch(run, key, &candidates)?;
+            self.status[&self.phy].committed(LiveStage::Discovery, None);
             return Ok(false);
         }
         if capture.next <= page.cursor {
@@ -573,10 +551,12 @@ impl EgoWorker {
     }
 }
 
-fn accepted(list: ListResult<EgoCandidate>) -> Result<Vec<EgoCandidate>, String> {
+fn accepted(list: ListResult<EgoCandidate>) -> Result<Vec<EgoCandidate>, EgoPollError> {
     match list {
         ListResult::Accepted { candidates, .. } => Ok(candidates),
         ListResult::Inactive => Ok(Vec::new()),
-        ListResult::Incomplete(_) => Err("Ego discovery reply incomplete".into()),
+        ListResult::Incomplete(_) => {
+            Err(EgoPollError::new(DiagnosticCode::InferenceInvalidResponse))
+        }
     }
 }

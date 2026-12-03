@@ -28,7 +28,9 @@ fn suspended_native_import_replays_source_suffix_and_recovers_queued_episode() {
             Container::prepare_checkpoint_open(&owner, true, FileKind::Reliquary, Some(owner_id))
                 .unwrap();
         let extent = lease.extent();
-        open_leased(lease, Some(slot.clone()), extent, true).unwrap()
+        let (container, session, checkpoint, _, _) =
+            open_leased(lease, Some(slot.clone()), extent, true).unwrap();
+        (container, session, checkpoint)
     };
     let (lease, session, checkpoint) = open_checkpoint();
     let covered_end = lease.extent().unwrap();

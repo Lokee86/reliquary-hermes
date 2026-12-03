@@ -4,7 +4,7 @@ use inspection::InspectionCut;
 use reliquary_owner_session::model::MemoryBodyId;
 use reliquary_owner_session::{MemoryRetirementRequest, UserMemoryCorrection};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct CorrectMemoryRequest {
     pub request_id: String,
     pub memory_id: MemoryId,

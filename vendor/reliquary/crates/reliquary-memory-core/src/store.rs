@@ -475,7 +475,33 @@ impl MemoryStore {
         self.routing.get(&memory_id)
     }
 
-    fn apply_routing(&mut self, route: MemoryRoutingMetadata) -> Result<(), MemoryError> {
+    /// Publish the extracted spans for an immutable Memory body. An empty span
+    /// list also records a completed extraction.
+    pub fn publish_routing_metadata(
+        &mut self,
+        container: &mut Container,
+        route: MemoryRoutingMetadata,
+    ) -> Result<bool, MemoryError> {
+        self.validate_owner(container)?;
+        if self.current(route.memory_id)?.record.body_id != route.body_id {
+            return Err(MemoryError::ImmutableBodyChanged);
+        }
+        if let Some(existing) = self.routing.get(&route.memory_id) {
+            return if existing == &route {
+                Ok(false)
+            } else {
+                Err(MemoryError::MutationConflict)
+            };
+        }
+        self.validate_routing(&route)?;
+        let bytes = crate::encode_routing_metadata(&route)?;
+        container.append(&bytes)?;
+        container.sync()?;
+        self.routing.insert(route.memory_id, route);
+        Ok(true)
+    }
+
+    fn validate_routing(&self, route: &MemoryRoutingMetadata) -> Result<(), MemoryError> {
         let record = self
             .state
             .revisions
@@ -490,7 +516,11 @@ impl MemoryStore {
         let body = self.load_body(route.body_id)?.ok_or(MemoryError::Corrupt(
             "Memory routing requires the original body",
         ))?;
-        route.validate_body(&body)?;
+        route.validate_body(&body)
+    }
+
+    fn apply_routing(&mut self, route: MemoryRoutingMetadata) -> Result<(), MemoryError> {
+        self.validate_routing(&route)?;
         if let Some(existing) = self.routing.get(&route.memory_id) {
             if existing != &route {
                 return Err(MemoryError::Corrupt("conflicting Memory routing metadata"));

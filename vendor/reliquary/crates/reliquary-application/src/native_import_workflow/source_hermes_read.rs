@@ -171,29 +171,10 @@ pub fn read_hermes_archive_range(
         {
             return Ok(None);
         }
-        let Some(reference) = session.imported_archive_source(conversation_id, node_id)? else {
-            return Ok(None);
-        };
-        let (receipt, conversation, message) = reference.get();
-        let Some(profile_id) = receipt
-            .source_namespace
-            .strip_prefix("hermes/profile/")
-            .and_then(|namespace| namespace.strip_suffix(&principal_suffix))
+        let Some(source) =
+            archive_copy_source(session, conversation_id, node_id, &principal_suffix)?
         else {
             return Ok(None);
-        };
-        let Ok(scope) = HermesCopyScope::new(profile_id.to_owned(), conversation.source_id.clone())
-        else {
-            return Ok(None);
-        };
-        if receipt.source_format != FORMAT || scope.conversation_id() != conversation_id {
-            return Ok(None);
-        }
-        let source = HermesCopiedSource {
-            profile_id: scope.profile_id,
-            session_id: scope.session_id,
-            message_uid: message.source_id.clone(),
-            source_sha256: receipt.source_digest,
         };
         let Some(turn) = read_copied_turn(session, conversation_id, node_id, source)? else {
             return Ok(None);
@@ -233,6 +214,76 @@ pub fn read_hermes_archive_range(
         node_id = parent;
     }
     Ok(None)
+}
+
+/// Project the text of a searchable copied passage without reading Echo.
+pub fn read_hermes_archive_excerpt(
+    session: &RelSession,
+    id: [u8; 32],
+    source_archive_version: u64,
+    principal: &str,
+) -> Result<Option<(HermesCopiedSource, String)>, reliquary_owner_session::OwnerSessionError> {
+    let Some((conversation, turns)) =
+        session.archive_fragment_evidence(id, source_archive_version)?
+    else {
+        return Ok(None);
+    };
+    let suffix = format!("/principal-{:x}", Sha256::digest(principal.as_bytes()));
+    let mut source: Option<HermesCopiedSource> = None;
+    for turn in &turns {
+        let Some(current) = archive_copy_source(session, conversation, &turn.node_id, &suffix)?
+        else {
+            return Ok(None);
+        };
+        if let Some(first) = &source {
+            if first.profile_id != current.profile_id || first.session_id != current.session_id {
+                return Ok(None);
+            }
+        } else {
+            source = Some(current);
+        }
+    }
+    Ok(source.map(|source| {
+        let mut text = turns
+            .iter()
+            .map(|turn| turn.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.truncate(text.floor_char_boundary(text.len().min(2000)));
+        (source, text)
+    }))
+}
+
+fn archive_copy_source(
+    session: &RelSession,
+    conversation_id: &str,
+    node_id: &str,
+    principal_suffix: &str,
+) -> Result<Option<HermesCopiedSource>, reliquary_owner_session::OwnerSessionError> {
+    let Some(reference) = session.imported_archive_source(conversation_id, node_id)? else {
+        return Ok(None);
+    };
+    let (receipt, conversation, message) = reference.get();
+    let Some(profile_id) = receipt
+        .source_namespace
+        .strip_prefix("hermes/profile/")
+        .and_then(|namespace| namespace.strip_suffix(principal_suffix))
+    else {
+        return Ok(None);
+    };
+    let Ok(scope) = HermesCopyScope::new(profile_id.to_owned(), conversation.source_id.clone())
+    else {
+        return Ok(None);
+    };
+    if receipt.source_format != FORMAT || scope.conversation_id() != conversation_id {
+        return Ok(None);
+    }
+    Ok(Some(HermesCopiedSource {
+        profile_id: scope.profile_id,
+        session_id: scope.session_id,
+        message_uid: message.source_id.clone(),
+        source_sha256: receipt.source_digest,
+    }))
 }
 
 fn read_copied_turn(

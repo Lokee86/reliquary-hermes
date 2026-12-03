@@ -1,6 +1,6 @@
-use reliquary_switchboard::{GeneralEndpoint, GeneralEndpointError};
+use reliquary_switchboard::{GeneralEndpoint, GeneralEndpointError, RuntimeEndpointFailure};
 use serde_json::Value;
-use std::{fmt, time::Duration};
+use std::fmt;
 
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
@@ -26,7 +26,7 @@ pub enum StageError {
     InvalidInput,
     InputLimit,
     InvalidReply,
-    Endpoint { retry_after: Option<Duration> },
+    Endpoint(RuntimeEndpointFailure),
 }
 
 impl fmt::Display for StageError {
@@ -35,7 +35,7 @@ impl fmt::Display for StageError {
             Self::InvalidInput => "invalid Observation stage input",
             Self::InputLimit => "Observation stage exceeds the route input limit",
             Self::InvalidReply => "invalid Observation stage reply",
-            Self::Endpoint { .. } => "Observation stage endpoint unavailable",
+            Self::Endpoint(_) => "Observation stage endpoint unavailable",
         })
     }
 }
@@ -61,10 +61,7 @@ pub(crate) fn complete(
         .complete_json(prompt, &payload, schema_name, schema)
         .map_err(|error| match error {
             GeneralEndpointError::InvalidResponse(_) => StageError::InvalidReply,
-            GeneralEndpointError::Backpressure { retry_after, .. } => {
-                StageError::Endpoint { retry_after }
-            }
-            _ => StageError::Endpoint { retry_after: None },
+            error => StageError::Endpoint((&error).into()),
         })?;
     if reply.to_string().len() > limits.max_response_bytes.min(MAX_RESPONSE_BYTES) {
         return Err(StageError::InvalidReply);

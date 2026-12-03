@@ -40,9 +40,9 @@ impl PreparedLiveDream {
         Ok(EvaluatedLiveDream {
             pass: self.pass,
             publication: self.publication,
-            draft: self.batch.evaluate(
+            draft: self.batch.evaluate_for_processing(
                 &classifier,
-                Some(&verifier),
+                &verifier,
                 DreamVerificationPolicy::default(),
             )?,
         })

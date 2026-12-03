@@ -548,6 +548,71 @@ fn configured_embedding_http_is_authenticated_bounded_and_decodes_indices() {
     server.join().unwrap();
 }
 
+#[test]
+fn configured_embedding_http_batches_bounded_requests_with_a_shared_budget() {
+    let inputs: Vec<_> = (0..33).map(|i| format!("memory-{i}")).collect();
+    let expected: Vec<_> = (0..33).map(|i| vec![i as f32]).collect();
+    let responses: Vec<_> = expected
+        .chunks(16)
+        .map(|batch| {
+            let data: Vec<_> = batch
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, embedding)| json!({"index": index, "embedding": embedding}))
+                .collect();
+            json!({"data": data}).to_string()
+        })
+        .collect();
+    let response_bytes: usize = responses.iter().map(String::len).sum();
+
+    for limit in [response_bytes, response_bytes - 1] {
+        let (url, server) = mock_steps(
+            responses
+                .iter()
+                .map(|body| {
+                    (
+                        "200 OK".into(),
+                        "Content-Type: application/json\r\n".into(),
+                        body.clone(),
+                    )
+                })
+                .collect(),
+        );
+        let route = EmbeddingModelEndpoint {
+            provider: ModelProvider::OpenAiReady,
+            model: "embed-model".into(),
+            url,
+            credential_id: CredentialId::new("embed-key").unwrap(),
+            dimensions: 1,
+            normalization: EmbeddingNormalization::None,
+        };
+        let endpoint = ConfiguredEmbeddingEndpoint::from_route(
+            &route,
+            &credential_store("embed-key", "secret-token"),
+        )
+        .unwrap();
+        let result = endpoint.embed_bounded(EmbeddingMode::Document, &inputs, limit);
+        if limit == response_bytes {
+            assert_eq!(result.unwrap(), expected);
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                EmbeddingEndpointError::InvalidResponse("bounded response exceeded")
+            );
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (request, batch) in requests.iter().zip(inputs.chunks(16)) {
+            let request = std::str::from_utf8(request).unwrap();
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["input"], json!(batch));
+            assert_eq!(body["input_type"], "search_document");
+        }
+    }
+}
+
 fn body_string_oversize() -> &'static str {
     "01234567890123456789"
 }

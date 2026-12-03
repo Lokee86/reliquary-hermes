@@ -30,15 +30,7 @@ pub(super) fn probe_general(endpoint: &dyn GeneralEndpoint) -> Result<(), Failur
             "readiness_probe",
             &probe_schema(),
         )
-        .map_err(|error| match error {
-            GeneralEndpointError::InvalidConfiguration(_) => Failure::InvalidConfiguration,
-            GeneralEndpointError::Failure(_) => Failure::RequestFailed,
-            GeneralEndpointError::HttpStatus(status) => Failure::HttpStatus(status),
-            GeneralEndpointError::Backpressure { retry_after, .. } => {
-                Failure::Backpressure { retry_after }
-            }
-            GeneralEndpointError::InvalidResponse(_) => Failure::InvalidResponse,
-        })?;
+        .map_err(|error| Failure::from(&error))?;
     check_probe_response(response)
 }
 
@@ -57,15 +49,7 @@ pub(super) fn probe_decision(endpoint: &dyn DecisionEndpoint) -> Result<(), Fail
                 }
             }),
         )
-        .map_err(|error| match error {
-            DecisionEndpointError::InvalidConfiguration(_) => Failure::InvalidConfiguration,
-            DecisionEndpointError::Failure(_) => Failure::RequestFailed,
-            DecisionEndpointError::HttpStatus(status) => Failure::HttpStatus(status),
-            DecisionEndpointError::Backpressure { retry_after, .. } => {
-                Failure::Backpressure { retry_after }
-            }
-            DecisionEndpointError::InvalidResponse(_) => Failure::InvalidResponse,
-        })?;
+        .map_err(|error| Failure::from(&error))?;
     match response
         .pointer("/answers/readiness")
         .and_then(Value::as_object)
@@ -87,11 +71,6 @@ pub(super) fn probe_embedding(endpoint: &dyn EmbeddingEndpoint) -> Result<(), Fa
             &[PROBE_INPUT.to_owned()],
             MAX_RESPONSE_BYTES,
         )
-        .map_err(|error| match error {
-            EmbeddingEndpointError::InvalidConfiguration(_) => Failure::InvalidConfiguration,
-            EmbeddingEndpointError::InvalidResponse(_) => Failure::InvalidResponse,
-            EmbeddingEndpointError::Failure(_) => Failure::RequestFailed,
-            EmbeddingEndpointError::HttpStatus(status) => Failure::HttpStatus(status),
-        })?;
+        .map_err(|error| Failure::from(&error))?;
     Ok(())
 }

@@ -276,49 +276,52 @@ impl Instance {
         // One cut-only race can reuse the judgment after recapturing its exact inputs.
         // A changed mount or a genuinely changed input must return to preparation.
         for attempt in 0..2 {
-            let result = self.with_identity_pair(&pair, true, |local, peer, stamp| {
-                if let Some(expected) = discovery {
-                    if &stamp != expected {
+            let commit = || {
+                self.with_identity_pair(&pair, true, |local, peer, stamp| {
+                    if let Some(expected) = discovery {
+                        if &stamp != expected {
+                            return Err(stale());
+                        }
+                        require_unrecorded_discovery(local.session(), peer, &pair)?;
+                    }
+                    if stamp.mounts != prepared_on.mounts {
                         return Err(stale());
                     }
-                    require_unrecorded_discovery(local.session(), peer, &pair)?;
-                }
-                if stamp.mounts != prepared_on.mounts {
-                    return Err(stale());
-                }
-                if stamp.cuts != prepared_on.cuts {
-                    return Ok(None);
-                }
-                let HeldRel::Writer(writer) = local else {
-                    return Err(GatewayError::WriterUnavailable);
-                };
-                let _publication = self
-                    .credential_publication
-                    .read()
-                    .map_err(|_| GatewayError::RegistryPoisoned)?;
-                self.ensure_credential_active()?;
-                let _admitted = admitted()?;
-                let route_guard = binding.fence(route)?;
-                if let Some(current) = writer.read_session().identity_receipt(&pair, None) {
-                    if current.fingerprint == receipt.fingerprint
-                        && current.policy == receipt.policy
-                        && current.route == receipt.route
-                    {
-                        return Ok(Some(current.clone()));
+                    if stamp.cuts != prepared_on.cuts {
+                        return Ok(None);
                     }
-                    if Some(current.revision) != receipt.predecessor {
+                    let HeldRel::Writer(writer) = local else {
+                        return Err(GatewayError::WriterUnavailable);
+                    };
+                    let _publication = self
+                        .credential_publication
+                        .read()
+                        .map_err(|_| GatewayError::RegistryPoisoned)?;
+                    self.ensure_credential_active()?;
+                    let _admitted = admitted()?;
+                    let route_guard = binding.fence(route)?;
+                    if let Some(current) = writer.read_session().identity_receipt(&pair, None) {
+                        if current.fingerprint == receipt.fingerprint
+                            && current.policy == receipt.policy
+                            && current.route == receipt.route
+                        {
+                            return Ok(Some(current.clone()));
+                        }
+                        if Some(current.revision) != receipt.predecessor {
+                            return Err(stale());
+                        }
+                    } else if receipt.predecessor.is_some() {
                         return Err(stale());
                     }
-                } else if receipt.predecessor.is_some() {
-                    return Err(stale());
-                }
-                let published =
-                    writer.publish_prepared_identity_receipt(receipt.clone(), &proof)?;
-                drop(route_guard);
-                drop(_publication);
-                writer.refresh_checkpoint_if_due();
-                Ok(Some(published))
-            })?;
+                    let published =
+                        writer.publish_prepared_identity_receipt(receipt.clone(), &proof)?;
+                    drop(route_guard);
+                    drop(_publication);
+                    writer.refresh_checkpoint_if_due();
+                    Ok(Some(published))
+                })
+            };
+            let result = self.with_processing_publication(commit)??;
             if let Some(result) = result {
                 return Ok(result);
             }

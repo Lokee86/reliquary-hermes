@@ -1,6 +1,8 @@
 //! Application settlement of an owner-backed first Dream pass.
 use crate::{DreamOrganizationDraft, DreamWorkflowError, dream_publication::DreamOwnerWriter};
-use reliquary_owner_session::{DreamMemoryCut, OwnerSessionError};
+use reliquary_owner_session::{
+    DreamMemoryCut, MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS, OwnerSessionError,
+};
 
 /// A checked Dream proposal with one source and zero classified candidates
 /// can settle its already-begun first cycle without fabricating a zero-link
@@ -171,7 +173,7 @@ pub(crate) fn prepare_initial_dream_settlement(
         }
         effects = propagate_with_policy(
             &PropagationEvent {
-                roots: credit_roots.into_iter().collect(),
+                roots: credit_roots.iter().copied().collect(),
                 principal: snapshot.policy.linkage_principal,
                 excluded: [fact.id].into(),
             },
@@ -182,6 +184,16 @@ pub(crate) fn prepare_initial_dream_settlement(
         )
         .map_err(|e| DreamWorkflowError::OwnerWrite(e.to_string()))?;
         effects.retain(|id, _| snapshot.eligible.contains(id));
+        if effects.len() > MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS {
+            let mut ranked: Vec<_> = effects.into_iter().collect();
+            ranked.sort_unstable_by_key(|&(id, credit)| {
+                (!credit_roots.contains(&id), std::cmp::Reverse(credit), id)
+            });
+            effects = ranked
+                .into_iter()
+                .take(MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS)
+                .collect();
+        }
     }
     Ok((effects, promote))
 }

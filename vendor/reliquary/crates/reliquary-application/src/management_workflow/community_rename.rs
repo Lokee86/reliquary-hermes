@@ -4,10 +4,11 @@ use super::{ManagementError, inspection, user_mutation_id};
 use inspection::{CommunityMetadata, CommunityNameOrigin, InspectionCut};
 use reliquary_owner_session::model::{CommunityId, CommunityRename, validate_community_name};
 use reliquary_owner_session::{OwnerSessionError, RelWriter};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommunityRenameRequest {
     pub request_id: String,
     pub community_id: [u8; 32],

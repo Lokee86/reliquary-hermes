@@ -53,7 +53,7 @@ pub use reliquary_owner_session::{
     RelationshipParticipantEvidence, RelationshipRetirementRequest,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum InspectionQuery {
     Memories,
     MemorySummaries(MemoryListFilters),

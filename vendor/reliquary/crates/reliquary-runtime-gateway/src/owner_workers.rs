@@ -27,6 +27,17 @@ pub enum OwnerWorkerKind {
     Ego,
 }
 impl OwnerWorkerKind {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Dream => "dream",
+            Self::Entity => "entity",
+            Self::Vector => "vector",
+            Self::Freshness => "freshness",
+            Self::Perception => "phy_perception",
+            Self::Ego => "ego",
+        }
+    }
+
     pub(crate) const fn lease_id(self) -> u8 {
         match self {
             Self::Dream => 1,
@@ -225,12 +236,27 @@ fn worker_loop(
     config: OwnerWorkerConfig,
     control: Arc<WorkerControl>,
 ) {
+    let kind = driver.kind();
+    let mut failed = false;
     while !control.stopping.load(Ordering::Acquire) {
         if require_writable_owner(&instance, owner).is_err() {
             wait(&control, config.idle_poll);
             continue;
         }
-        let idle = !matches!(driver.poll(), Ok(OwnerWorkerPoll::Progress));
+        let result = driver.poll();
+        if result.is_err()
+            && !failed
+            && !matches!(kind, OwnerWorkerKind::Perception | OwnerWorkerKind::Ego)
+        {
+            use crate::diagnostics::{self, DiagnosticCode, DiagnosticDetail};
+            diagnostics::report_failure(
+                kind.operation(),
+                "poll",
+                &DiagnosticDetail::new(DiagnosticCode::HostUnavailable),
+            );
+        }
+        failed = result.is_err();
+        let idle = !matches!(result, Ok(OwnerWorkerPoll::Progress));
         let authorized = require_writable_owner(&instance, owner).is_ok();
         if idle || !authorized {
             wait(&control, config.idle_poll);

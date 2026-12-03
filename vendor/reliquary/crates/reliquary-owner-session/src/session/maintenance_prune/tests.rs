@@ -88,6 +88,81 @@ fn archive_profile() -> CompatibilityProfile {
 }
 
 #[test]
+fn protected_terminal_prune_is_create_only_and_retains_approved_history() {
+    let source = Temp::new();
+    let output = Temp::new();
+    let rejected = Temp::new();
+    let owner = ProtectedOwner {
+        profile_id: [21; 16],
+        owner_id: [22; 16],
+        key_id: [23; 16],
+    };
+    let key = ProtectionKey::from_bytes([24; 32]);
+    let mut raw =
+        Container::create_protected_rel(&source.0, ReliquaryScope::Project, owner, &key).unwrap();
+    super::super::create::initialize_owner(&mut raw).unwrap();
+    let mut memories = MemoryStore::open(&raw).unwrap();
+    let body = "terminal protected body ".repeat(160);
+    let kept = "other exact protected body";
+    let live = memories
+        .publish_versioned_creation(&mut raw, draft("keep", kept), 1)
+        .unwrap()
+        .revision
+        .record
+        .id;
+    let retired = memories
+        .publish_versioned_creation(&mut raw, draft("remove", &body), 2)
+        .unwrap()
+        .revision
+        .record
+        .id;
+    memories.tombstone(&mut raw, retired, 1).unwrap();
+    raw.sync().unwrap();
+    drop(raw);
+
+    let original = fs::read(&source.0).unwrap();
+    let writer = RelWriter::open_protected_path(&source.0, owner, &key).unwrap();
+    assert!(
+        writer
+            .stage_terminal_memory_prune(&rejected.0, &[live], Some((owner, &key)))
+            .is_err()
+    );
+    assert!(!rejected.0.exists());
+    let report = writer
+        .stage_terminal_memory_prune(&output.0, &[retired], Some((owner, &key)))
+        .unwrap();
+    assert_eq!(report.owner_id, owner.owner_id);
+    assert_eq!(report.pruned_memories, 1);
+    assert_eq!(fs::read(&source.0).unwrap(), original);
+    assert!(
+        writer
+            .stage_terminal_memory_prune(&output.0, &[retired], Some((owner, &key)))
+            .is_err()
+    );
+    let encrypted = fs::read(&output.0).unwrap();
+    assert!(
+        !encrypted
+            .windows(kept.len())
+            .any(|part| part == kept.as_bytes())
+    );
+    assert!(Container::open_read_only(&output.0).is_err());
+    let (copy, _) = Container::prepare_protected_checkpoint_open(&output.0, false, owner, &key)
+        .unwrap()
+        .finish(None)
+        .unwrap();
+    let session = RelSession::open_leased_current(&copy).unwrap();
+    assert_eq!(session.scope(), OwnerScope::Project);
+    let removed = session.memory_history(retired).unwrap().unwrap();
+    assert!(removed.tombstone.is_some());
+    assert!(matches!(removed.revisions[0].payload, PayloadState::Absent));
+    let retained = session.memory_history(live).unwrap().unwrap();
+    assert!(matches!(
+        retained.revisions[0].payload,
+        PayloadState::Available(_)
+    ));
+}
+
+#[test]
 fn terminal_memory_prune_removes_payload_reopens_and_rejects_live_or_tampered_history() {
     let source = Temp::new();
     let output = Temp::new();

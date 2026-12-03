@@ -84,7 +84,7 @@ pub struct InsomniaWork {
     pub lease_expires_ns: Option<i64>,
     pub retry_after_ns: Option<i64>,
     pub last_error: Option<String>,
-    /// Exact bounded model result retained when automatic processing is held.
+    /// Exact bounded model result retained while an attempt awaits recovery.
     pub held_payload: Option<Vec<u8>>,
     pub updated_at_ns: i64,
     pub revision: u64,

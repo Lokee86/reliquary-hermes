@@ -14,24 +14,23 @@ impl EgoWorker {
         owner: OwnerId,
         run: EgoRun,
         pending: &mut EgoPendingWork,
-    ) -> Result<bool, String> {
-        let (complete, prior) = self
-            .instance
-            .with_ego_phy_writer(self.phy, |phy| {
-                Ok((
-                    phy.ego_completion(run.id()).is_some(),
-                    phy.ego_rel_summary(owner.0).cloned(),
-                ))
-            })
-            .map_err(as_error)?;
+    ) -> Result<bool, EgoPollError> {
+        let status = &self.status[&owner];
+        status.running(LiveStage::Synthesis);
+        let (complete, prior) = self.instance.with_ego_phy_writer(self.phy, |phy| {
+            Ok((
+                phy.ego_completion(run.id()).is_some(),
+                phy.ego_rel_summary(owner.0).cloned(),
+            ))
+        })?;
         if complete {
-            pending.clear_completed(run).map_err(as_error)?;
+            pending.clear_completed(run)?;
             return Ok(true);
         }
         if run.kind == EgoRunKind::RelIndependentRecurring
             && self.shared_perception_available(owner)
         {
-            pending.discard_stale(run).map_err(as_error)?;
+            pending.discard_stale(run)?;
             return Ok(true);
         }
         if !self.accepted_run_current(owner, run, pending)? {
@@ -46,26 +45,29 @@ impl EgoWorker {
                     && previous.cut.audit_frontier >= run.source.frontier
             })
         {
-            pending.discard_stale(run).map_err(as_error)?;
+            pending.discard_stale(run)?;
             return Ok(true);
         }
         let embedding = self
             .routes
             .embedding
             .as_deref()
-            .ok_or("Ego REL embedding route unavailable")?;
+            .ok_or_else(|| EgoPollError::new(DiagnosticCode::RouteUnconfigured))?;
         let batches = collect_batches(pending, run)?;
-        let prepared = self
-            .instance
-            .with_reliquary(owner, |rel| {
-                capture_rel_ego_evidence(rel, run, &batches, prior.as_ref(), 16 * 1024 * 1024)
-            })
-            .map_err(as_error)?
-            .map_err(as_error)?;
-        let started_ns = pending.started_ns(run).map_err(as_error)?;
+        let prepared = self.instance.with_reliquary(owner, |rel| {
+            capture_rel_ego_evidence(rel, run, &batches, prior.as_ref(), 16 * 1024 * 1024)
+        })??;
+        let started_ns = pending.started_ns(run)?;
+        let general = self.general_endpoint(owner, LiveStage::Synthesis);
+        let embedding = ObservedEndpoint {
+            endpoint: embedding,
+            work: status,
+            stage: LiveStage::Embedding,
+            route: LiveRoute::Embedding,
+        };
         let routes = RelEgoRoutes {
-            general: self.routes.general.as_ref(),
-            embedding,
+            general: &general,
+            embedding: &embedding,
             identity: self.routes.identity,
             embedding_profile: self.routes.embedding_profile,
             max_request_bytes: limits().max_input_bytes,
@@ -81,84 +83,89 @@ impl EgoWorker {
                 verified_at_ns: started_ns,
             },
             pending,
-        )
-        .map_err(as_error)?;
+        )?;
 
-        self.still_authorized(owner).map_err(as_error)?;
+        self.still_authorized(owner)?;
         if run.kind == EgoRunKind::RelIndependentRecurring
             && self.shared_perception_available(owner)
         {
-            pending.discard_stale(run).map_err(as_error)?;
+            pending.discard_stale(run)?;
             return Ok(true);
         }
+        status.running(LiveStage::Publication);
+        let destination = watch_ego_work(&self.instance, &self.admission, self.phy, owner, false);
+        destination.begin(
+            LiveStage::Publication,
+            OperationReference::current_or_new(),
+            None,
+        );
         let _topology = self
             .instance
             .rel_topology
             .read()
             .map_err(|_| "Ego owner topology unavailable")?;
-        self.instance
-            .with_reliquary(owner, |rel| {
-                let source = rel.perception_source_cut();
-                if source.history_generation != run.source.history_generation
-                    || source.memory < run.memory_version
-                    || source.settlements < run.source.frontier
+        self.instance.with_reliquary(owner, |rel| {
+            let source = rel.perception_source_cut();
+            if source.history_generation != run.source.history_generation
+                || source.memory < run.memory_version
+                || source.settlements < run.source.frontier
+            {
+                return Err(GatewayError::StaleRelContext);
+            }
+            for change in &publication.changes {
+                let (citations, retained): (&[_], &[_]) = match change {
+                    EgoRelChange::Point {
+                        change: EgoItemChange::Put(point),
+                        ..
+                    } => (&point.citations, &[]),
+                    EgoRelChange::Topic {
+                        id,
+                        change: EgoItemChange::Put(topic),
+                        ..
+                    } => {
+                        let covered = prior
+                            .as_ref()
+                            .and_then(|summary| summary.topics.get(id))
+                            .map(|item| item.value.references.as_slice())
+                            .unwrap_or_default();
+                        (&topic.references, covered)
+                    }
+                    _ => continue,
+                };
+                for citation in citations
+                    .iter()
+                    .filter(|citation| !retained.contains(citation))
                 {
-                    return Err(GatewayError::StaleRelContext);
-                }
-                for change in &publication.changes {
-                    let (citations, retained): (&[_], &[_]) = match change {
-                        EgoRelChange::Point {
-                            change: EgoItemChange::Put(point),
-                            ..
-                        } => (&point.citations, &[]),
-                        EgoRelChange::Topic {
-                            id,
-                            change: EgoItemChange::Put(topic),
-                            ..
-                        } => {
-                            let covered = prior
-                                .as_ref()
-                                .and_then(|summary| summary.topics.get(id))
-                                .map(|item| item.value.references.as_slice())
-                                .unwrap_or_default();
-                            (&topic.references, covered)
-                        }
-                        _ => continue,
-                    };
-                    for citation in citations
-                        .iter()
-                        .filter(|citation| !retained.contains(citation))
+                    if rel
+                        .ego_citation_score(citation)?
+                        .is_none_or(|score| score < 1)
                     {
-                        if rel
-                            .ego_citation_score(citation)?
-                            .is_none_or(|score| score < 1)
-                        {
-                            return Err(GatewayError::StaleRelContext);
-                        }
+                        return Err(GatewayError::StaleRelContext);
                     }
                 }
-                self.still_authorized(owner)?;
-                self.instance
-                    .with_ego_phy_writer_under_topology(self.phy, |phy| {
-                        if !self.running.load(Ordering::Acquire) {
-                            return Err(OwnerSessionError::ManagementStale);
-                        }
-                        if run.kind == EgoRunKind::RelIndependentRecurring {
-                            return self.with_shared_perception_status(owner, |available| {
-                                if available {
-                                    Err(OwnerSessionError::ManagementStale)
-                                } else {
-                                    phy.publish_ego_rel_summary(publication)
-                                }
-                            });
-                        }
-                        phy.publish_ego_rel_summary(publication)
-                    })?;
-                Ok(())
-            })
-            .map_err(as_error)?
-            .map_err(as_error)?;
-        pending.clear_completed(run).map_err(as_error)?;
+            }
+            self.still_authorized(owner)?;
+            self.instance
+                .with_ego_phy_writer_under_topology(self.phy, |phy| {
+                    if !self.running.load(Ordering::Acquire) {
+                        return Err(OwnerSessionError::ManagementStale);
+                    }
+                    if run.kind == EgoRunKind::RelIndependentRecurring {
+                        return self.with_shared_perception_status(owner, |available| {
+                            if available {
+                                Err(OwnerSessionError::ManagementStale)
+                            } else {
+                                phy.publish_ego_rel_summary(publication)
+                            }
+                        });
+                    }
+                    phy.publish_ego_rel_summary(publication)
+                })?;
+            Ok(())
+        })??;
+        destination.committed(LiveStage::Publication, None);
+        status.complete();
+        pending.clear_completed(run)?;
         Ok(true)
     }
 
@@ -166,13 +173,14 @@ impl EgoWorker {
         &self,
         run: EgoRun,
         pending: &mut EgoPendingWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, EgoPollError> {
+        let status = &self.status[&self.phy];
+        status.running(LiveStage::Synthesis);
         let complete = self
             .instance
-            .with_ego_phy_writer(self.phy, |phy| Ok(phy.ego_completion(run.id()).is_some()))
-            .map_err(as_error)?;
+            .with_ego_phy_writer(self.phy, |phy| Ok(phy.ego_completion(run.id()).is_some()))?;
         if complete {
-            pending.clear_completed(run).map_err(as_error)?;
+            pending.clear_completed(run)?;
             return Ok(true);
         }
         if !self.accepted_run_current(self.phy, run, pending)? {
@@ -184,35 +192,28 @@ impl EgoWorker {
         );
         let (cut, changes) = if shared {
             let window: crate::ego_audit_handoff::SharedPhyAudit = pending
-                .checkpoint(run)
-                .map_err(as_error)?
+                .checkpoint(run)?
                 .ok_or("Ego shared PHY run cut missing")?;
-            let changes = self
-                .instance
-                .with_ego_phy_writer(self.phy, |phy| {
-                    let mut changes = BTreeMap::new();
-                    if let Some(prior) = window.prior {
-                        let mut cursor = prior.into();
-                        while cursor != window.cut.into() {
-                            let page = phy.phy_audit_changes_page(prior, window.cut, cursor)?;
-                            if page.next == cursor {
-                                return Err(OwnerSessionError::ManagementStale);
-                            }
-                            for change in page.changes {
-                                changes.insert(change.memory, change);
-                            }
-                            cursor = page.next;
+            let changes = self.instance.with_ego_phy_writer(self.phy, |phy| {
+                let mut changes = BTreeMap::new();
+                if let Some(prior) = window.prior {
+                    let mut cursor = prior.into();
+                    while cursor != window.cut.into() {
+                        let page = phy.phy_audit_changes_page(prior, window.cut, cursor)?;
+                        if page.next == cursor {
+                            return Err(OwnerSessionError::ManagementStale);
                         }
+                        for change in page.changes {
+                            changes.insert(change.memory, change);
+                        }
+                        cursor = page.next;
                     }
-                    Ok(changes.into_values().collect())
-                })
-                .map_err(as_error)?;
+                }
+                Ok(changes.into_values().collect())
+            })?;
             (window.cut, changes)
         } else {
-            let walk: PhyDiscovery = pending
-                .checkpoint(run)
-                .map_err(as_error)?
-                .ok_or("Ego PHY run cut missing")?;
+            let walk: PhyDiscovery = pending.checkpoint(run)?.ok_or("Ego PHY run cut missing")?;
             (walk.cut, walk.changes)
         };
         let batches = collect_batches(pending, run)?;
@@ -221,38 +222,34 @@ impl EgoWorker {
             .into_iter()
             .flat_map(|batch| batch.candidates)
             .collect::<Vec<_>>();
-        let started_ns = pending.started_ns(run).map_err(as_error)?;
-        let capture = self
-            .instance
-            .with_ego_phy_writer(self.phy, |phy| {
-                Ok(capture_phy_summary(
-                    phy,
-                    cut,
-                    done,
-                    &candidates,
-                    &changes,
-                    started_ns,
-                ))
-            })
-            .map_err(as_error)?;
+        let started_ns = pending.started_ns(run)?;
+        let capture = self.instance.with_ego_phy_writer(self.phy, |phy| {
+            Ok(capture_phy_summary(
+                phy,
+                cut,
+                done,
+                &candidates,
+                &changes,
+                started_ns,
+            ))
+        })?;
         let work = match capture {
             Ok(work) => work,
             Err(error) => {
                 if self.recapture_changed_phy(run, cut, pending)? {
                     return Ok(true);
                 }
-                return Err(as_error(error));
+                return Err(error.into());
             }
         };
         let Some(publication) = prepare_pending_phy_publication(
             &work,
             run,
             pending,
-            self.routes.general.as_ref(),
+            &self.general_endpoint(self.phy, LiveStage::Synthesis),
             self.routes.count_tokens.as_ref(),
             limits().max_input_bytes,
-        )
-        .map_err(as_error)?
+        )?
         else {
             return self.recapture_changed_phy(run, cut, pending);
         };
@@ -261,7 +258,8 @@ impl EgoWorker {
         }) {
             return Err("Ego PHY summary token count changed before publication".into());
         }
-        self.still_authorized(self.phy).map_err(as_error)?;
+        self.still_authorized(self.phy)?;
+        status.running(LiveStage::Publication);
         let committed = self.instance.with_ego_phy_writer(self.phy, |phy| {
             if !self.running.load(Ordering::Acquire) {
                 return Err(OwnerSessionError::ManagementStale);
@@ -277,9 +275,10 @@ impl EgoWorker {
             {
                 return Ok(true);
             }
-            return Err(as_error(error));
+            return Err(error.into());
         }
-        pending.clear_completed(run).map_err(as_error)?;
+        status.committed(LiveStage::Publication, None);
+        pending.clear_completed(run)?;
         Ok(true)
     }
 
@@ -288,16 +287,15 @@ impl EgoWorker {
         run: EgoRun,
         captured: PhyAuditCut,
         pending: &mut EgoPendingWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, EgoPollError> {
         let current = self
             .instance
-            .with_ego_phy_writer(self.phy, |phy| Ok(phy.phy_audit_cut()))
-            .map_err(as_error)?;
+            .with_ego_phy_writer(self.phy, |phy| Ok(phy.phy_audit_cut()))?;
         if current.memory != captured.memory
             || current.settlements != captured.settlements
             || current.history_generation != captured.history_generation
         {
-            pending.discard_stale(run).map_err(as_error)?;
+            pending.discard_stale(run)?;
             return Ok(true);
         }
         Ok(false)
@@ -308,22 +306,20 @@ impl EgoWorker {
         owner: OwnerId,
         run: EgoRun,
         pending: &mut EgoPendingWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, EgoPollError> {
         let generation = if owner == self.phy {
             self.instance
-                .with_ego_phy_writer(self.phy, |phy| Ok(phy.phy_audit_cut().history_generation))
-                .map_err(as_error)?
+                .with_ego_phy_writer(self.phy, |phy| Ok(phy.phy_audit_cut().history_generation))?
         } else {
             self.instance
-                .with_reliquary(owner, |rel| rel.perception_source_cut().history_generation)
-                .map_err(as_error)?
+                .with_reliquary(owner, |rel| rel.perception_source_cut().history_generation)?
         };
         if generation != run.source.history_generation {
-            pending.discard_stale(run).map_err(as_error)?;
+            pending.discard_stale(run)?;
             return Ok(false);
         }
         if run.contract != CONTRACT_VERSION {
-            pending.discard_stale(run).map_err(as_error)?;
+            pending.discard_stale(run)?;
             if owner != self.phy {
                 self.advance_rel_bootstrap(owner, pending)?;
             }
@@ -336,23 +332,19 @@ impl EgoWorker {
                 contract: CONTRACT_VERSION,
                 ..run
             };
-            let mut checkpoint = pending
-                .checkpoint::<serde_json::Value>(run)
-                .map_err(as_error)?;
+            let mut checkpoint = pending.checkpoint::<serde_json::Value>(run)?;
             if let Some(value) = checkpoint.take() {
-                pending.save_checkpoint(rebound, &value).map_err(as_error)?;
+                pending.save_checkpoint(rebound, &value)?;
             }
             for batch in batches {
                 let key = EgoBatchKey {
                     capture: batch.id,
                     ordinal: 0,
                 };
-                pending
-                    .accept_batch(rebound, key, &batch.candidates)
-                    .map_err(as_error)?;
+                pending.accept_batch(rebound, key, &batch.candidates)?;
             }
-            pending.seal(rebound).map_err(as_error)?;
-            pending.discard_stale(run).map_err(as_error)?;
+            pending.seal(rebound)?;
+            pending.discard_stale(run)?;
             return Ok(false);
         }
         Ok(true)

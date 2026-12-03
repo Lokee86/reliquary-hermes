@@ -29,7 +29,8 @@ pub(super) fn validate_work(w: &InsomniaWork) -> Result<(), InsomniaError> {
         || (w.held_payload.is_some()
             && w.state != InsomniaWorkState::Held
             && w.state != InsomniaWorkState::Pending
-            && w.state != InsomniaWorkState::Processing)
+            && w.state != InsomniaWorkState::Processing
+            && w.state != InsomniaWorkState::Failed)
     {
         return Err(InsomniaError::CorruptRecord("work lease invariants"));
     }

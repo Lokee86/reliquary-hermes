@@ -16,7 +16,7 @@ fn reopen_at_checkpoint(
     let lease =
         Container::prepare_checkpoint_open(owner, true, FileKind::Reliquary, Some(OWNER)).unwrap();
     let extent = lease.extent();
-    let (container, session, mut checkpoint) =
+    let (container, session, mut checkpoint, _, _) =
         open_leased(lease, Some(slot.to_path_buf()), extent, true).unwrap();
     if let Some(checkpoint) = &mut checkpoint
         && checkpoint.attempted_extent.is_none()

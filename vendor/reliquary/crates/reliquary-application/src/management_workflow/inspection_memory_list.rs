@@ -12,7 +12,7 @@ const MAX_EXCERPT_BYTES: usize = 512;
 const SCAN_BATCH: usize = 128;
 const SCAN_LIMIT: usize = 512;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct MemoryListFilters {
     pub query: String,
     pub category: Option<String>,
@@ -21,7 +21,7 @@ pub struct MemoryListFilters {
     pub community_id: Option<[u8; 32]>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryListLifecycle {
     Active,

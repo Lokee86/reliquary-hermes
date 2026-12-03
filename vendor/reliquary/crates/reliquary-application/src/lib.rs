@@ -49,7 +49,6 @@ mod entity_workflow;
 mod external_source_workflow;
 mod freshness_due_workflow;
 mod history_workflow;
-pub mod import_entity_work;
 mod ingest_publication;
 mod maintenance_workflow;
 mod management_workflow;
@@ -65,9 +64,10 @@ pub use management_workflow::{
     MAX_MANAGEMENT_PAGE_ITEMS, ManagedBranch, ManagementError, ManagementPage, ManagementVersions,
     MemoryProvenance, MemoryStatistics, MemorySummary, RelManagementHealth,
     SemanticOwnerStatistics, TranscriptTurn, create_direct_memory, create_requested_memory,
-    create_requested_memory_at_cut, management_conversations, management_health,
-    management_memories, management_memory, management_provenance, management_statistics,
-    management_transcript, set_management_title, user_mutation_id,
+    create_requested_memory_at_cut, create_timed_phy_memory_at_cut, create_timed_rel_memory_at_cut,
+    management_conversations, management_health, management_memories, management_memory,
+    management_provenance, management_statistics, management_transcript, set_management_title,
+    user_mutation_id,
 };
 pub use management_workflow::{
     CorrectMemoryReceipt, CorrectMemoryRequest, RetireMemoryReceipt, correct_memory_at_cut,
@@ -153,7 +153,9 @@ pub use rel_reconciliation_workflow::{
     ReconciledRelOwner, RelReconciliationEvidence, reconcile_rel_owner,
 };
 pub use reliquary_dream::{DreamClassifier, DreamVerificationPolicy, DreamVerifier};
-pub use reliquary_entity_resolution::TextField;
+pub use reliquary_entity_resolution::{
+    EntityExtractionInput, MAX_ENTITY_EXTRACTION_BATCH, TextField, extract_memory_mentions,
+};
 pub use reliquary_owner_session::{
     ArchivePruneReport, EntityPruneReport, ProfileRepairError, ProfileRepairPlan,
     ProfileRepairReport, RelationshipPruneReport, RetiredProfilePruneReport,

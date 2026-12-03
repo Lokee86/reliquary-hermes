@@ -1,6 +1,6 @@
 use super::*;
 use crate::session::{RelWriter, UserMemoryCorrection};
-use reliquary_archive::{Archive, ArchivePublicationCoordinate, TurnInput};
+use reliquary_archive::{ArchivePublicationCoordinate, TurnInput};
 use reliquary_freshness_store::{FreshnessEventProof, FreshnessMemoryId};
 use reliquary_graph::GraphAdmission;
 use reliquary_memory_core::{MemoryDraft, PayloadState};
@@ -17,7 +17,7 @@ fn admit(
     let lease =
         Container::prepare_checkpoint_open(owner, writable, FileKind::Reliquary, Some(OWNER))?;
     let extent = lease.extent();
-    let (container, session, mut checkpoint) =
+    let (container, session, mut checkpoint, _, _) =
         open_leased(lease, Some(slot.to_path_buf()), extent, writable)?;
     if let Some(checkpoint) = &mut checkpoint
         && checkpoint.attempted_extent.is_none()
@@ -50,7 +50,7 @@ fn failed_checkpoint_publish_keeps_the_verified_prefix_on_the_lease() {
     let covered = writer.container.extent().unwrap();
     assert!(covered > first);
     assert_eq!(checkpoint.prefix.as_ref().unwrap().covered_end(), covered);
-    let mut entry = Entry::open(&slot).unwrap();
+    let mut entry = Entry::open(&slot, None).unwrap();
     assert_eq!(entry.manifest.physical.covered_end, covered);
     assert!(entry.session().is_ok());
     drop(writer);
@@ -86,6 +86,68 @@ pub(super) fn draft() -> MemoryDraft {
         created_at_ns: 1,
         updated_at_ns: 1,
     }
+}
+
+#[test]
+fn protected_checkpoint_is_encrypted_verified_and_falls_back_after_damage() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner_path = directory.path().join("owner.rel");
+    let cache = directory.path().join("private");
+    private_cache::test_directory(&cache).unwrap();
+    let slot = cache.join("owner.checkpoint");
+    let owner = ProtectedOwner {
+        owner_id: OWNER,
+        profile_id: [1; 16],
+        key_id: [2; 16],
+    };
+    let key = ProtectionKey::from_bytes([7; 32]);
+    let plain = directory.path().join("plain.rel");
+    let mut source = RelWriter::create_current_path(&plain, OWNER).unwrap();
+    let memory = source
+        .session
+        .common
+        .memories
+        .publish(&mut source.container, None, 0, draft())
+        .unwrap()
+        .revision;
+    source.container.sync().unwrap();
+    source.session.writer_lease_proof = source.container.writer_lease_proof();
+    let witness = source
+        .write_protected_copy(&owner_path, owner, &key)
+        .unwrap();
+    assert_eq!(witness.logical_extent, source.container.extent().unwrap());
+    drop(source);
+    let (container, session, _) = open_protected(&owner_path, true, owner, &key).unwrap();
+    let mut checkpoint =
+        WriterCheckpoint::new(slot.clone(), None, container.extent().unwrap(), &session);
+    checkpoint.publish(&container, &session).unwrap();
+    drop((container, session));
+
+    let mut encrypted = fs::read(&slot).unwrap();
+    assert!(encrypted.starts_with(PROTECTED_MAGIC));
+    assert!(
+        !encrypted
+            .windows(b"Owner history".len())
+            .any(|bytes| bytes == b"Owner history")
+    );
+    assert!(Entry::open(&slot, None).is_err());
+
+    let open = || {
+        let lease =
+            Container::prepare_protected_checkpoint_open(&owner_path, false, owner, &key).unwrap();
+        let extent = lease.extent();
+        open_leased(lease, Some(slot.clone()), extent, false).unwrap()
+    };
+    let (container, projected, _, mode, status) = open();
+    assert_eq!((mode, status), ("exact_checkpoint", "accepted"));
+    assert_eq!(projected.current_memory(memory.record.id).unwrap(), memory);
+    drop((container, projected));
+
+    encrypted[STATE_START as usize + CHECKPOINT_SEAL_BYTES + 1] ^= 1;
+    fs::write(&slot, encrypted).unwrap();
+    let (_container, projected, _, mode, status) = open();
+    assert_eq!((mode, status), ("full_replay", "rejected"));
+    assert_eq!(projected.current_memory(memory.record.id).unwrap(), memory);
 }
 
 #[test]
@@ -212,7 +274,7 @@ fn copied_rewind_is_admitted_as_a_verified_checkpoint_suffix() {
 
     let (_, before, _) = admit(&owner, &slot, true).unwrap();
     assert!(!before.archive_source_removed(conversation, source));
-    let mut checkpoint = Entry::open(&slot).unwrap();
+    let mut checkpoint = Entry::open(&slot, None).unwrap();
     let physical = checkpoint.manifest.physical.clone();
     let mut seeded = checkpoint.session().unwrap();
     assert_eq!(seeded.archive_version(), before.archive_version());
@@ -322,7 +384,7 @@ fn restores_a_verified_cut_and_replays_a_bound_turn_and_grouped_correction() {
         projected.current_memory(created.record.id).unwrap(),
         created
     );
-    let manifest = Entry::open(&slot).unwrap().manifest;
+    let manifest = Entry::open(&slot, None).unwrap().manifest;
     assert_eq!(manifest.physical.covered_end, covered);
     drop((projected, lease));
 
@@ -429,7 +491,11 @@ fn restores_a_verified_cut_and_replays_a_bound_turn_and_grouped_correction() {
     staging.write_all(MAGIC).unwrap();
     staging.as_file().sync_all().unwrap();
     assert_eq!(
-        Entry::open(&slot).unwrap().manifest.physical.covered_end,
+        Entry::open(&slot, None)
+            .unwrap()
+            .manifest
+            .physical
+            .covered_end,
         covered
     );
     drop(staging);
@@ -485,7 +551,7 @@ fn identity_receipts_restore_from_exact_checkpoint_and_validate_the_suffix() {
     let first_extent = lease.extent().unwrap();
     let first_cut = cold.current_historical_cut();
     let first_proof = cold.historical_proof(OWNER, &first_cut).unwrap();
-    assert_eq!(Entry::open(&slot).unwrap().manifest.identity_cut, 1);
+    assert_eq!(Entry::open(&slot, None).unwrap().manifest.identity_cut, 1);
     drop((lease, cold));
 
     let (lease, warm, _) = admit(&owner, &slot, false).unwrap();
@@ -514,7 +580,7 @@ fn identity_receipts_restore_from_exact_checkpoint_and_validate_the_suffix() {
         refresh.unwrap().attempted_extent,
         Some(lease.extent().unwrap())
     );
-    let manifest = Entry::open(&slot).unwrap().manifest;
+    let manifest = Entry::open(&slot, None).unwrap().manifest;
     assert_eq!(manifest.physical.covered_end, lease.extent().unwrap());
     assert_eq!(manifest.identity_cut, 2);
     assert_eq!(

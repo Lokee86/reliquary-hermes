@@ -92,6 +92,21 @@ pub(super) fn replay_right(
         &mut writer.session.common.memories,
         &mut counts,
     )?;
+    let mut routing_changed = false;
+    for id in right.common.memories.memory_ids() {
+        let Some(route) = right.common.memories.routing_metadata(id) else {
+            continue;
+        };
+        if !writer.session.common.memories.current_body_available(id) {
+            continue;
+        }
+        routing_changed |= writer
+            .session
+            .common
+            .memories
+            .publish_routing_metadata(&mut writer.container, route.clone())
+            .map_err(|error| conflict(error.to_string()))?;
+    }
     perception_graph::replay_perception(
         &mut writer.container,
         &right.common.perception,
@@ -113,13 +128,14 @@ pub(super) fn replay_right(
         &mut counts,
     )?;
     writer.container.sync().map_err(verification)?;
-    counts.semantic_change = counts.archive
-        + counts.memory
-        + counts.entities
-        + counts.relationships
-        + counts.graph
-        + counts.freshness
-        > 0;
+    counts.semantic_change = routing_changed
+        || counts.archive
+            + counts.memory
+            + counts.entities
+            + counts.relationships
+            + counts.graph
+            + counts.freshness
+            > 0;
     Ok(ReplayOutcome {
         counts,
         destination_dream_admissions: imported.destination_dream_admissions,

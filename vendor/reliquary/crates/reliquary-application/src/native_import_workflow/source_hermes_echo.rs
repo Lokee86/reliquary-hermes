@@ -7,7 +7,7 @@ pub(super) const MAX_ECHO_EVENTS: usize = 1_024;
 const MAX_ECHO_TEXT_BYTES: usize = 16_384;
 
 /// One host-redacted, model-visible event tied to a message within the copy.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub struct HermesCopiedEcho {
     pub message_uid: String,
     pub sequence: u64,
@@ -16,7 +16,7 @@ pub struct HermesCopiedEcho {
     pub kind: HermesCopiedEchoKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HermesCopiedEchoKind {
     ModelRoundStarted,
@@ -36,7 +36,7 @@ pub enum HermesCopiedEchoKind {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HermesCopiedToolOutcome {
     Succeeded,

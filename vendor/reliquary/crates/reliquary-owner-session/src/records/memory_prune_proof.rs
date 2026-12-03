@@ -46,6 +46,15 @@ pub(crate) fn frame_history_digest(
         if &prefix == MANIFEST {
             break;
         }
+        if &prefix == b"RELMRTE2" {
+            let mut payload = prefix.to_vec();
+            frame.read_to_end(&mut payload).map_err(|e| e.to_string())?;
+            if !prunes_memory_routing(&payload, pruned)? {
+                hash.update(len.to_le_bytes());
+                hash.update(payload);
+            }
+            continue;
+        }
         if &prefix == b"RELINSC7" {
             let mut payload = prefix.to_vec();
             frame.read_to_end(&mut payload).map_err(|e| e.to_string())?;
@@ -101,6 +110,18 @@ pub(crate) fn frame_history_digest(
         hash.update(id.0);
     }
     Ok(hash.finalize().into())
+}
+
+pub(crate) fn prunes_memory_routing(
+    payload: &[u8],
+    bodies: &BTreeSet<MemoryBodyId>,
+) -> Result<bool, String> {
+    if !payload.starts_with(b"RELMRTE2") {
+        return Ok(false);
+    }
+    let route = reliquary_memory_core::decode_routing_metadata(payload)
+        .map_err(|error| error.to_string())?;
+    Ok(bodies.contains(&route.body_id))
 }
 
 pub(crate) fn memory_structure_digest(

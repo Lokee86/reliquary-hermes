@@ -7,6 +7,8 @@ pub const MAX_EVIDENCE_SEARCH_BYTES: usize = 1 << 20;
 pub const MAX_EVIDENCE_TURNS: usize = 64;
 pub const MAX_EVIDENCE_RESULT_BYTES: usize = 128 << 10;
 pub const MAX_EVIDENCE_SEARCH_RESULTS: usize = 5;
+/// Text limit for one turn admitted by native file import.
+pub const MAX_IMPORT_TURN_BYTES: usize = 256 << 10;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArchiveSearchResult {
@@ -15,6 +17,30 @@ pub struct ArchiveSearchResult {
 }
 
 impl Archive {
+    /// Read the whole accepted Episode for Insomnia. Native imports can put
+    /// one large turn in its own Episode up to the import admission limit.
+    pub fn insomnia_episode_turns(
+        &self,
+        id: EpisodeId,
+    ) -> Result<Option<Vec<ResolvedTurn>>, ArchiveError> {
+        let Some(episode) = self.episodes.get(&id) else {
+            return Ok(None);
+        };
+        if episode.origin != EpisodeOrigin::Import || episode.start_node_id != episode.end_node_id {
+            return self.bounded_episode_turns(id, MAX_EVIDENCE_TURNS, MAX_EVIDENCE_RESULT_BYTES);
+        }
+        if self.source_range_removed(
+            &episode.conversation_id,
+            &episode.start_node_id,
+            &episode.end_node_id,
+        ) {
+            return Ok(None);
+        }
+        let node = self.require_node(&episode.conversation_id, &episode.start_node_id)?;
+        self.validate_evidence_nodes(&[node], 1, MAX_IMPORT_TURN_BYTES)?;
+        self.resolve_path(vec![node]).map(Some)
+    }
+
     /// Rehydrate an Episode only when both its turn and text budgets fit.
     /// Nothing is silently omitted from an Episode range.
     pub fn bounded_episode_turns(

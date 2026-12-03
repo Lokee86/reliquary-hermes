@@ -1,7 +1,7 @@
 use super::*;
 use reliquary_owner_session::model::{NodeRef, Relation};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum GraphNode {
     Memory([u8; 32]),

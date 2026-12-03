@@ -291,8 +291,17 @@ impl InsomniaStore {
         payload: Option<Vec<u8>>,
     ) -> Result<InsomniaWork, InsomniaError> {
         self.check_owner(c)?;
-        let work = self
-            .work
+        let work = self.unreconciled_attempt(id, token, at)?;
+        self.hold_work(c, work, at, reason, payload)
+    }
+
+    fn unreconciled_attempt(
+        &self,
+        id: EpisodeId,
+        token: InsomniaLeaseToken,
+        at: i64,
+    ) -> Result<InsomniaWork, InsomniaError> {
+        self.work
             .get(&id)
             .filter(|work| {
                 work.state == InsomniaWorkState::Processing
@@ -300,8 +309,37 @@ impl InsomniaStore {
                     && at >= work.updated_at_ns
             })
             .cloned()
-            .ok_or(InsomniaError::InvalidLease)?;
-        self.hold_work(c, work, at, reason, payload)
+            .ok_or(InsomniaError::InvalidLease)
+    }
+
+    /// Schedule the exact current attempt for retry, including after lease expiry.
+    pub fn defer_unreconciled_attempt(
+        &mut self,
+        c: &mut Container,
+        id: EpisodeId,
+        token: InsomniaLeaseToken,
+        at: i64,
+        retry: i64,
+        reason: String,
+        payload: Option<Vec<u8>>,
+    ) -> Result<InsomniaWork, InsomniaError> {
+        self.check_owner(c)?;
+        if reason.trim().is_empty()
+            || retry <= at
+            || payload
+                .as_ref()
+                .is_some_and(|payload| payload.is_empty() || payload.len() > MAX_HELD_PAYLOAD_BYTES)
+        {
+            return Err(InsomniaError::InvalidField("retry failure"));
+        }
+        let mut work = self.unreconciled_attempt(id, token, at)?;
+        work.state = InsomniaWorkState::Failed;
+        clear_lease(&mut work);
+        work.retry_after_ns = Some(retry);
+        work.last_error = Some(reason);
+        work.held_payload = payload;
+        work.updated_at_ns = at;
+        self.persist_changed(c, work)
     }
 
     fn hold_work(

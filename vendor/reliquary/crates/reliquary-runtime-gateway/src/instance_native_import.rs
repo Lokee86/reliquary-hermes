@@ -1,10 +1,15 @@
 use super::*;
 use crate::instance_observation_reads::ObservationRead;
 use crate::instance_owner::RelMount;
+use crate::{
+    diagnostics::{self, OperationReference, with_operation_reference},
+    live_status::work_failure,
+};
 use reliquary_application::native_import_source::{
-    HermesCopiedSourceTurn, HermesCopyScope, HermesCopySourceChange, HermesCopySourceChangeReceipt,
-    NativeImportPlan, NativeImportStageError, NativeImportStageResult, NativeImportStatus,
-    apply_hermes_copy_source_change, native_import_status, read_hermes_archive_range,
+    HermesCopiedSource, HermesCopiedSourceTurn, HermesCopyScope, HermesCopySourceChange,
+    HermesCopySourceChangeReceipt, NativeImportPlan, NativeImportStageError,
+    NativeImportStageResult, NativeImportStatus, apply_hermes_copy_source_change,
+    native_import_status, read_hermes_archive_excerpt, read_hermes_archive_range,
     read_hermes_copy_active_message_uids, read_hermes_copy_source, tombstone_hermes_copy,
 };
 use reliquary_owner_session::{MemoryRetentionBinding, MemoryRetentionStatus};
@@ -107,6 +112,22 @@ impl Instance {
         Ok(destination)
     }
 
+    /// Inspect an already accepted copied receipt for the trusted service's exact namespace.
+    pub fn accepted_copied_import(
+        &self,
+        owner: OwnerId,
+        import_id: Option<&str>,
+        namespace: &str,
+    ) -> Result<Option<(String, Option<OwnerId>, bool)>, GatewayError> {
+        let receipt = self.with_reliquary(owner, |rel| {
+            rel.accepted_copied_import(import_id, namespace)
+        })??;
+        if let Some((_, Some(phy), _)) = &receipt {
+            self.authorize_ego_phy(OwnerId::from_bytes(*phy))?;
+        }
+        Ok(receipt.map(|(id, phy, complete)| (id, phy.map(OwnerId::from_bytes), complete)))
+    }
+
     pub fn stage_native_import(
         &self,
         owner: OwnerId,
@@ -117,13 +138,41 @@ impl Instance {
             self.authorize_routed_owners(owner, phy)?;
             self.with_entity_phy_writer(phy, |_| ())?;
         }
-        self.with_rel_writer(owner, |writer| {
-            plan.stage(writer, self.principal(), || match destination {
-                Some(phy) => self.authorize_routed_owners(owner, phy).is_ok(),
-                None => self.ensure_credential_active().is_ok(),
-            })
-        })?
-        .map_err(import_error)
+        let status = self.watch_work(owner, true, LiveWorkflow::Import, || true);
+        let reference = OperationReference::current_or_new();
+        status.queued(reference);
+        with_operation_reference(reference, || {
+            let result = self
+                .with_rel_writer(owner, |writer| {
+                    status.begin(LiveStage::Import, reference, None);
+                    plan.stage(writer, self.principal(), || match destination {
+                        Some(phy) => self.authorize_routed_owners(owner, phy).is_ok(),
+                        None => self.ensure_credential_active().is_ok(),
+                    })
+                })
+                .and_then(|result| result.map_err(import_error));
+            match &result {
+                Ok(receipt) => {
+                    if !receipt.already_staged {
+                        status.committed(
+                            LiveStage::Import,
+                            Some(LiveCounts {
+                                completed: receipt.episode_ids.len(),
+                                pending: None,
+                                partial: false,
+                            }),
+                        );
+                    }
+                    status.complete();
+                }
+                Err(error) => {
+                    let detail = work_failure(error);
+                    status.failed(detail);
+                    diagnostics::report_failure("native_import", "staging", &detail);
+                }
+            }
+            result
+        })
     }
 
     pub fn read_hermes_archive_range(
@@ -143,6 +192,29 @@ impl Instance {
                     conversation_id,
                     start_node_id,
                     end_node_id,
+                    source_archive_version,
+                    self.principal(),
+                ),
+                session.archive_source_removal_version(),
+            )
+        })?;
+        self.recheck_archive_removal_version(owner, &mount, removal_version)?;
+        Ok(result?)
+    }
+
+    pub fn read_hermes_archive_excerpt(
+        &self,
+        owner: OwnerId,
+        fragment: [u8; 32],
+        source_archive_version: u64,
+    ) -> Result<Option<(HermesCopiedSource, String)>, GatewayError> {
+        self.authorize_rel_access(owner)?;
+        let mount = RelMount::capture(self, owner)?;
+        let (result, removal_version) = self.with_reliquary(owner, |session| {
+            (
+                read_hermes_archive_excerpt(
+                    session,
+                    fragment,
                     source_archive_version,
                     self.principal(),
                 ),

@@ -59,6 +59,14 @@ impl Instance {
         owner: OwnerId,
         operation: impl FnOnce(&mut PhyWriter) -> T,
     ) -> Result<T, GatewayError> {
+        self.with_processing_publication(|| self.with_entity_phy_writer_in_fence(owner, operation))?
+    }
+
+    pub(super) fn with_entity_phy_writer_in_fence<T>(
+        &self,
+        owner: OwnerId,
+        operation: impl FnOnce(&mut PhyWriter) -> T,
+    ) -> Result<T, GatewayError> {
         self.ensure_credential_active()?;
         if !self.phy_grants.contains(&owner) {
             return Err(GatewayError::UnauthorizedPhy {

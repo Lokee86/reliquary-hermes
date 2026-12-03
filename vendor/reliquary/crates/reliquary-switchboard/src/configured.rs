@@ -37,13 +37,52 @@ pub enum ConfiguredRuntimeError {
     },
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeEndpointFailure {
     InvalidConfiguration,
     RequestFailed,
     HttpStatus(u16),
     InvalidResponse,
     Backpressure { retry_after: Option<Duration> },
+}
+
+impl From<&GeneralEndpointError> for RuntimeEndpointFailure {
+    fn from(error: &GeneralEndpointError) -> Self {
+        match error {
+            GeneralEndpointError::InvalidConfiguration(_) => Self::InvalidConfiguration,
+            GeneralEndpointError::Failure(_) => Self::RequestFailed,
+            GeneralEndpointError::HttpStatus(status) => Self::HttpStatus(*status),
+            GeneralEndpointError::InvalidResponse(_) => Self::InvalidResponse,
+            GeneralEndpointError::Backpressure { retry_after, .. } => Self::Backpressure {
+                retry_after: *retry_after,
+            },
+        }
+    }
+}
+
+impl From<&DecisionEndpointError> for RuntimeEndpointFailure {
+    fn from(error: &DecisionEndpointError) -> Self {
+        match error {
+            DecisionEndpointError::InvalidConfiguration(_) => Self::InvalidConfiguration,
+            DecisionEndpointError::Failure(_) => Self::RequestFailed,
+            DecisionEndpointError::HttpStatus(status) => Self::HttpStatus(*status),
+            DecisionEndpointError::InvalidResponse(_) => Self::InvalidResponse,
+            DecisionEndpointError::Backpressure { retry_after, .. } => Self::Backpressure {
+                retry_after: *retry_after,
+            },
+        }
+    }
+}
+
+impl From<&EmbeddingEndpointError> for RuntimeEndpointFailure {
+    fn from(error: &EmbeddingEndpointError) -> Self {
+        match error {
+            EmbeddingEndpointError::InvalidConfiguration(_) => Self::InvalidConfiguration,
+            EmbeddingEndpointError::Failure(_) => Self::RequestFailed,
+            EmbeddingEndpointError::HttpStatus(status) => Self::HttpStatus(*status),
+            EmbeddingEndpointError::InvalidResponse(_) => Self::InvalidResponse,
+        }
+    }
 }
 
 impl fmt::Display for ConfiguredRuntimeError {

@@ -33,7 +33,7 @@ fn echo_checkpoint_keeps_verified_positions_and_restores_evidence_on_demand() {
         Container::prepare_checkpoint_open(&owner, true, FileKind::Reliquary, Some(owner_id))
             .unwrap();
     let extent = lease.extent();
-    let (container, session, checkpoint) =
+    let (container, session, checkpoint, _, _) =
         open_leased(lease, Some(slot.clone()), extent, true).unwrap();
     assert!(!slot.exists());
     assert_eq!(
@@ -55,7 +55,8 @@ fn echo_checkpoint_keeps_verified_positions_and_restores_evidence_on_demand() {
     let lease =
         Container::prepare_checkpoint_open(&owner, true, FileKind::Reliquary, Some(owner_id))
             .unwrap();
-    let (container, session, checkpoint) = open_leased(lease, Some(slot), extent, true).unwrap();
+    let (container, session, checkpoint, _, _) =
+        open_leased(lease, Some(slot), extent, true).unwrap();
     assert_eq!(checkpoint.unwrap().attempted_extent, Some(extent));
     assert_eq!(
         session

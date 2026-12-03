@@ -6,6 +6,23 @@ use reliquary_memory_core::{MemoryBody, MemoryRecord};
 const MAX_PAGE: usize = 125;
 const MAX_CHANGES_PER_STREAM: usize = MAX_PAGE / 2;
 
+fn direct_user_save(owner: [u8; 16], record: &MemoryRecord) -> bool {
+    record.scope == "user"
+        && record.authority_kind == "direct"
+        && record.source_episode_id.is_none()
+        && record.mutation_id.starts_with("management:")
+        && record.source_ref.as_ref().is_some_and(|source| {
+            source.owner_id == super::perception_lifecycle::support::owner_hex(&owner)
+                && source.source_episode_id == [0; 32]
+                && source.source_node_id.strip_prefix("management:")
+                    == Some(record.mutation_id.as_str())
+                && source
+                    .principal_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty())
+        })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct PhyAuditCut {
     pub owner_id: [u8; 16],
@@ -75,7 +92,25 @@ macro_rules! phy_audit_reads {
                 cut: PhyAuditCut,
                 after: Option<MemoryId>,
             ) -> Result<PhyAuditInitialPage, OwnerSessionError> {
-                let read = self.phy_audit_read(cut)?;
+                self.phy_source_page(cut, after, false)
+            }
+
+            pub fn phy_retrieval_page(
+                &self,
+                cut: PhyAuditCut,
+                after: Option<MemoryId>,
+            ) -> Result<PhyAuditInitialPage, OwnerSessionError> {
+                self.phy_source_page(cut, after, true)
+            }
+
+            fn phy_source_page(
+                &self,
+                cut: PhyAuditCut,
+                after: Option<MemoryId>,
+                include_user_saves: bool,
+            ) -> Result<PhyAuditInitialPage, OwnerSessionError> {
+                let mut read = self.phy_audit_read(cut)?;
+                read.include_user_saves = include_user_saves;
                 let ids = self.common.memories.memory_ids_page(after, MAX_PAGE);
                 let next = (ids.len() == MAX_PAGE).then(|| ids[MAX_PAGE - 1]);
                 let sources = ids
@@ -111,7 +146,25 @@ macro_rules! phy_audit_reads {
                 cut: PhyAuditCut,
                 id: MemoryId,
             ) -> Result<Option<(MemoryRecord, MemoryBody)>, OwnerSessionError> {
-                let read = self.phy_audit_read(cut)?;
+                self.phy_source_evidence(cut, id, false)
+            }
+
+            pub fn phy_retrieval_evidence(
+                &self,
+                cut: PhyAuditCut,
+                id: MemoryId,
+            ) -> Result<Option<(MemoryRecord, MemoryBody)>, OwnerSessionError> {
+                self.phy_source_evidence(cut, id, true)
+            }
+
+            fn phy_source_evidence(
+                &self,
+                cut: PhyAuditCut,
+                id: MemoryId,
+                include_user_saves: bool,
+            ) -> Result<Option<(MemoryRecord, MemoryBody)>, OwnerSessionError> {
+                let mut read = self.phy_audit_read(cut)?;
+                read.include_user_saves = include_user_saves;
                 let Some(record) = read.current(id) else {
                     return Ok(None);
                 };
@@ -163,6 +216,7 @@ macro_rules! phy_audit_reads {
                 Ok(PhyAuditRead {
                     common: &self.common,
                     cut,
+                    include_user_saves: false,
                 })
             }
         }
@@ -175,6 +229,7 @@ phy_audit_reads!(PhyWriter);
 pub(in crate::session) struct PhyAuditRead<'a> {
     common: &'a CommonState,
     cut: PhyAuditCut,
+    include_user_saves: bool,
 }
 
 impl PhyAuditRead<'_> {
@@ -191,7 +246,8 @@ impl PhyAuditRead<'_> {
         let settled =
             super::observations::PhySettlements::Admitted(&self.common.dreams, cut.settlements)
                 .allows(&self.common.memories, id, cut.memory);
-        (settled
+        let user_saved = self.include_user_saves && direct_user_save(cut.owner_id, record);
+        ((settled || user_saved)
             && !record.archived
             && record.superseded_by.is_none()
             && matches!(record.lifecycle_state.as_str(), "knowledge" | "canonical"))

@@ -322,9 +322,10 @@ impl Instance {
             };
             let mut after = None;
             loop {
-                let page = read_phy!(read, phy_audit_initial_page(phy_cut, after))?;
+                let page = read_phy!(read, phy_retrieval_page(phy_cut, after))?;
                 for id in page.sources {
-                    let Some((record, body)) = read_phy!(read, phy_audit_evidence(phy_cut, id))?
+                    let Some((record, body)) =
+                        read_phy!(read, phy_retrieval_evidence(phy_cut, id))?
                     else {
                         continue;
                     };
@@ -462,7 +463,7 @@ impl Instance {
             let mut records = Vec::with_capacity(memories.len());
             for memory in memories {
                 let id = parse_memory_id(&memory.memory_id)?;
-                let Some((record, _)) = read_phy!(read, phy_audit_evidence(cut, id))? else {
+                let Some((record, _)) = read_phy!(read, phy_retrieval_evidence(cut, id))? else {
                     return Err(GatewayError::StaleRetrieval);
                 };
                 if memory.owner_id != hex(&owner.as_bytes())
@@ -509,7 +510,7 @@ impl Instance {
             let mut records = Vec::new();
             for memory in memories {
                 let id = parse_memory_id(&memory.memory_id)?;
-                let Some((record, body)) = read_phy!(read, phy_audit_evidence(cut, id))? else {
+                let Some((record, body)) = read_phy!(read, phy_retrieval_evidence(cut, id))? else {
                     return Err(GatewayError::StaleRetrieval);
                 };
                 if record.revision != memory.revision

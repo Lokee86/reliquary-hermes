@@ -123,24 +123,7 @@ impl RelWriter {
         draft: MemoryDraft,
     ) -> Result<MemoryRevision, OwnerSessionError> {
         self.ensure_write_ready()?;
-        let expected_owner = self
-            .owner_id()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let source = draft.source_ref.as_ref().ok_or_else(|| {
-            OwnerSessionError::Record("direct Memory requires durable provenance".into())
-        })?;
-        if principal.trim().is_empty()
-            || source.owner_id != expected_owner
-            || source.principal_id.as_deref() != Some(principal)
-            || draft.authority_kind != "direct"
-            || draft.source_episode_id.is_some()
-        {
-            return Err(OwnerSessionError::Record(
-                "direct Memory provenance does not match its owner principal".into(),
-            ));
-        }
+        validate_direct_memory(self.owner_id(), principal, &draft)?;
         let before = self.container.writer_lease_proof();
         let published = self
             .session
@@ -174,4 +157,77 @@ impl RelWriter {
             }
         }
     }
+}
+
+impl PhyWriter {
+    pub fn publish_direct_memory(
+        &mut self,
+        principal: &str,
+        draft: MemoryDraft,
+    ) -> Result<MemoryRevision, OwnerSessionError> {
+        let before = self.container.writer_lease_proof();
+        if self.poisoned || before.is_none() || before != self.writer_lease_proof {
+            return Err(OwnerSessionError::ManagementStale);
+        }
+        validate_direct_memory(self.owner_id, principal, &draft)?;
+        if draft.scope != "user" {
+            return Err(OwnerSessionError::Record(
+                "direct PHY Memory requires user scope".into(),
+            ));
+        }
+        let result = self
+            .common
+            .memories
+            .publish(&mut self.container, None, 0, draft);
+        match result {
+            Ok(result) => {
+                if let Err(error) = self.container.sync() {
+                    self.poisoned = true;
+                    return Err(error.into());
+                }
+                self.writer_lease_proof = self.container.writer_lease_proof();
+                if result.published {
+                    if let Err(error) = self
+                        .common
+                        .refresh_dream_index(&[result.revision.record.id])
+                    {
+                        self.poisoned = true;
+                        return Err(error);
+                    }
+                }
+                Ok(result.revision)
+            }
+            Err(error) => {
+                if before != self.container.writer_lease_proof() {
+                    self.poisoned = true;
+                }
+                Err(error.into())
+            }
+        }
+    }
+}
+
+fn validate_direct_memory(
+    owner: [u8; 16],
+    principal: &str,
+    draft: &MemoryDraft,
+) -> Result<(), OwnerSessionError> {
+    let expected_owner = owner
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let source = draft.source_ref.as_ref().ok_or_else(|| {
+        OwnerSessionError::Record("direct Memory requires durable provenance".into())
+    })?;
+    if principal.trim().is_empty()
+        || source.owner_id != expected_owner
+        || source.principal_id.as_deref() != Some(principal)
+        || draft.authority_kind != "direct"
+        || draft.source_episode_id.is_some()
+    {
+        return Err(OwnerSessionError::Record(
+            "direct Memory provenance does not match its owner principal".into(),
+        ));
+    }
+    Ok(())
 }

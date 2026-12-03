@@ -171,9 +171,11 @@ impl RelSession {
                     None => Unresolved,
                 }
             }
-            InsomniaWorkState::Held | InsomniaWorkState::Failed => Held,
+            InsomniaWorkState::Held => Held,
             InsomniaWorkState::Terminal => Unresolved,
-            InsomniaWorkState::Pending | InsomniaWorkState::Processing => Queued,
+            InsomniaWorkState::Pending
+            | InsomniaWorkState::Processing
+            | InsomniaWorkState::Failed => Queued,
         })
     }
 

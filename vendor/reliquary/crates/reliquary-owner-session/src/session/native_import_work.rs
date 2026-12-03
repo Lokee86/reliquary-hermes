@@ -1,6 +1,7 @@
 //! Imported Episode claim and scoped publication.
 use super::*;
 use reliquary_archive::EpisodeOrigin;
+use reliquary_insomnia_store::InsomniaWorkState;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -9,10 +10,30 @@ pub struct InsomniaEpisodeStatus {
     pub id: reliquary_archive::EpisodeId,
     pub state: reliquary_insomnia_store::InsomniaWorkState,
     pub due: bool,
+    pub retry_after_ns: Option<i64>,
     pub rel_memories: usize,
     pub phy_memories: usize,
     pub rejected: u32,
     pub last_error: Option<String>,
+}
+
+/// The exact durable work revision of a held import Episode.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ImportRetryTarget {
+    pub import_id: String,
+    pub episode_id: reliquary_archive::EpisodeId,
+    pub work_revision: u64,
+}
+
+#[derive(Default)]
+pub struct ImportControlProgress {
+    pub pending: usize,
+    pub processing: usize,
+    pub retrying: usize,
+    pub held: usize,
+    pub failed: usize,
+    pub complete: usize,
+    pub retry_targets: Vec<ImportRetryTarget>,
 }
 
 pub(in crate::session) struct ActiveImportSource {
@@ -63,6 +84,126 @@ impl ImportSourceMap {
 }
 
 impl RelSession {
+    pub fn active_import_processing_destination(
+        &self,
+    ) -> Result<Option<[u8; 16]>, OwnerSessionError> {
+        let Some(start) = self.imports.open_epoch() else {
+            return Ok(None);
+        };
+        if start.source_format == reliquary_archive::HERMES_COPIED_SOURCE_FORMAT {
+            let key = super::decode_import_key(&start.import_key)
+                .ok_or(OwnerSessionError::ManagementConflict)?;
+            if self.native_import_receipt_digest(&key).is_none() {
+                return Ok(None);
+            }
+            return Ok(self.copied_import_destination(&start.import_id)?.flatten());
+        }
+        Ok(self
+            .imports
+            .processing_binding(&start.import_id)
+            .and_then(|binding| binding.destination))
+    }
+
+    pub fn source_import_control_progress(
+        &self,
+        target_limit: usize,
+    ) -> Result<Option<ImportControlProgress>, OwnerSessionError> {
+        use InsomniaWorkState as State;
+        let Some(start) = self.imports.open_epoch() else {
+            return Ok(None);
+        };
+        let key = super::decode_import_key(&start.import_key)
+            .ok_or(OwnerSessionError::ManagementConflict)?;
+        let Some(mapped) = self.native_import_sources(&key)? else {
+            return Ok(None);
+        };
+        let mut progress = ImportControlProgress::default();
+        for work in self
+            .insomnia
+            .work_items()
+            .filter(|work| work.is_import_work())
+        {
+            let episode_id = reliquary_archive::EpisodeId(work.episode_id.0);
+            let Some(episode) = self.archive.episode(episode_id) else {
+                continue;
+            };
+            if !mapped.contains(&episode.conversation_id, &episode.start_node_id) {
+                continue;
+            }
+            match work.state {
+                State::Pending => progress.pending += 1,
+                State::Processing => progress.processing += 1,
+                State::Failed => progress.retrying += 1,
+                State::Terminal => progress.failed += 1,
+                State::Complete => progress.complete += 1,
+                State::Held => {
+                    progress.held += 1;
+                    if progress.retry_targets.len() < target_limit {
+                        match self.validate_import_retry_source(&start.import_id, episode_id) {
+                            Ok(()) => progress.retry_targets.push(ImportRetryTarget {
+                                import_id: start.import_id.clone(),
+                                episode_id,
+                                work_revision: work.revision,
+                            }),
+                            Err(OwnerSessionError::ManagementStale) => (),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(progress))
+    }
+
+    pub fn validate_import_retry_cut(
+        &self,
+        history: [u8; 32],
+        destination: Option<[u8; 16]>,
+        target: &ImportRetryTarget,
+        recovering: bool,
+    ) -> Result<bool, OwnerSessionError> {
+        if self.management_read().history_generation != history
+            || self.active_import_processing_destination()? != destination
+        {
+            return Err(OwnerSessionError::ManagementStale);
+        }
+        self.validate_import_retry_source(&target.import_id, target.episode_id)?;
+        let work = self
+            .insomnia
+            .work(WorkEpisodeId(target.episode_id.0))
+            .ok_or(OwnerSessionError::ManagementStale)?;
+        if work.state == InsomniaWorkState::Held && work.revision == target.work_revision {
+            return Ok(false);
+        }
+        if recovering
+            && work.state == InsomniaWorkState::Pending
+            && target.work_revision.checked_add(1) == Some(work.revision)
+        {
+            return Ok(true);
+        }
+        Err(OwnerSessionError::ManagementStale)
+    }
+
+    fn validate_import_retry_source(
+        &self,
+        import_id: &str,
+        episode: reliquary_archive::EpisodeId,
+    ) -> Result<(), OwnerSessionError> {
+        if self.archive.episode_source_removed(episode)
+            || self.imports.settlement(import_id).is_some()
+            || self.has_native_import_historical_freshness(import_id)
+        {
+            return Err(OwnerSessionError::ManagementStale);
+        }
+        self.validate_import_episode_identity(import_id, episode)
+            .map_err(|error| match error {
+                OwnerSessionError::Record(_) | OwnerSessionError::Insomnia(_) => {
+                    OwnerSessionError::ManagementStale
+                }
+                other => other,
+            })
+    }
+
     // Historic lookups never replace the one cache for the current epoch.
     pub(super) fn native_import_sources(
         &self,
@@ -237,6 +378,13 @@ impl RelSession {
                 id: episode.id,
                 state,
                 due,
+                retry_after_ns: work.and_then(|work| {
+                    if state == State::Processing {
+                        work.lease_expires_ns
+                    } else {
+                        work.retry_after_ns
+                    }
+                }),
                 rel_memories: receipt.map_or(0, |r| r.memory_ids.len()),
                 phy_memories: receipt.map_or(0, |r| r.external_memory_refs.len()),
                 rejected: receipt.map_or(0, |r| r.rejected_count),
@@ -260,6 +408,12 @@ impl RelWriter {
     ) -> Result<RelInsomniaClaimInput, OwnerSessionError> {
         self.ensure_import_scope(import_id)?;
         self.validate_import_episode_identity(import_id, episode_id)?;
+        let episode = self.session.archive.episode(episode_id).cloned().ok_or(
+            OwnerSessionError::Insomnia(InsomniaError::UnacceptedEpisode),
+        )?;
+        let turns = self.session.archive_evidence_episode(episode_id)?.ok_or(
+            OwnerSessionError::Insomnia(InsomniaError::UnacceptedEpisode),
+        )?;
         let result = self.session.insomnia.claim_episode(
             &mut self.container,
             WorkEpisodeId(episode_id.0),
@@ -268,12 +422,6 @@ impl RelWriter {
             lease_duration_ns,
         );
         let work = self.finish_insomnia_write(result)?;
-        let episode = self.session.archive.episode(episode_id).cloned().ok_or(
-            OwnerSessionError::Insomnia(InsomniaError::UnacceptedEpisode),
-        )?;
-        let turns = self.session.archive_evidence_episode(episode_id)?.ok_or(
-            OwnerSessionError::Insomnia(InsomniaError::UnacceptedEpisode),
-        )?;
         Ok(RelInsomniaClaimInput {
             owner_id: self.session.owner_id,
             work,
@@ -380,32 +528,52 @@ impl RelWriter {
         self.finish_insomnia_write(result).map(|_| ())
     }
 
+    pub fn retry_held_import_episode_checked(
+        &mut self,
+        history: [u8; 32],
+        destination: Option<[u8; 16]>,
+        target: &ImportRetryTarget,
+        now_ns: i64,
+    ) -> Result<(), OwnerSessionError> {
+        if !self
+            .session
+            .validate_import_retry_cut(history, destination, target, true)?
+        {
+            self.retry_held_import_episode(&target.import_id, target.episode_id, now_ns)?;
+        }
+        Ok(())
+    }
+
     /// Check that an Episode belongs to this open import before any routed publication.
     pub fn validate_import_episode_identity(
         &self,
         import_id: &str,
         id: reliquary_archive::EpisodeId,
     ) -> Result<(), OwnerSessionError> {
+        self.session.validate_import_episode_identity(import_id, id)
+    }
+}
+
+impl RelSession {
+    fn validate_import_episode_identity(
+        &self,
+        import_id: &str,
+        id: reliquary_archive::EpisodeId,
+    ) -> Result<(), OwnerSessionError> {
         let start = self
-            .session
             .imports
             .open_epoch()
             .filter(|epoch| epoch.import_id == import_id)
             .ok_or_else(|| OwnerSessionError::Record("import episode has no open epoch".into()))?;
         let key = super::decode_import_key(&start.import_key)
             .ok_or_else(|| OwnerSessionError::Record("invalid import source key".into()))?;
-        let mapped = self.session.native_import_sources(&key)?.ok_or_else(|| {
+        let mapped = self.native_import_sources(&key)?.ok_or_else(|| {
             OwnerSessionError::Record("import work requires a durable source receipt".into())
         })?;
-        let episode = self
-            .session
-            .archive
-            .episode(id)
-            .ok_or(OwnerSessionError::Insomnia(
-                InsomniaError::UnacceptedEpisode,
-            ))?;
+        let episode = self.archive.episode(id).ok_or(OwnerSessionError::Insomnia(
+            InsomniaError::UnacceptedEpisode,
+        ))?;
         let work = self
-            .session
             .insomnia
             .work(WorkEpisodeId(id.0))
             .ok_or(OwnerSessionError::Insomnia(InsomniaError::MissingWork))?;
@@ -415,7 +583,6 @@ impl RelWriter {
             ));
         }
         let turns = self
-            .session
             .archive
             .episode_turns(id)?
             .ok_or(OwnerSessionError::Insomnia(

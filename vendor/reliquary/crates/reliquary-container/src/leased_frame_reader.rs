@@ -1,15 +1,18 @@
 //! Bounded lookups of records indexed by the owner stores.
 
-use super::{Container, ContainerError, FRAME_HEADER_LEN, HEADER_LEN, Mode, ObjectRef, read_at};
+use super::{
+    Container, ContainerError, FRAME_HEADER_LEN, HEADER_LEN, Mode, ObjectRef, ProtectedStream,
+    ReadCache, read_owner_at,
+};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-#[derive(Debug)]
 pub(super) struct ReadLease {
     file: File,
+    protection: Option<Arc<ProtectedStream>>,
     // Windows positional reads also move the shared system cursor. Exclude
     // them for the full seek-and-append sequence on this lease.
     cursor: Mutex<()>,
@@ -39,7 +42,7 @@ impl ReadLease {
         digest: [u8; 32],
     ) -> Result<Vec<u8>, ContainerError> {
         let invalid = || ContainerError::InvalidFrameReference;
-        let extent = self.file.metadata()?.len();
+        let extent = self.extent()?;
         let start = object
             .offset
             .checked_add(FRAME_HEADER_LEN)
@@ -55,7 +58,8 @@ impl ReadLease {
         }
 
         let mut header = [0; FRAME_HEADER_LEN as usize];
-        self.read_exact_at(object.offset, &mut header)?;
+        let mut cache = ReadCache::default();
+        self.read_exact_at(object.offset, &mut header, &mut cache)?;
         if u64::from_le_bytes(header) != object.length {
             return Err(invalid());
         }
@@ -63,17 +67,35 @@ impl ReadLease {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length).map_err(|_| invalid())?;
         bytes.resize(length, 0);
-        self.read_exact_at(start + offset, &mut bytes)?;
+        self.read_exact_at(start + offset, &mut bytes, &mut cache)?;
         let actual: [u8; 32] = Sha256::digest(&bytes).into();
-        if actual != digest || self.file.metadata()?.len() != extent {
+        if actual != digest || self.extent()? != extent {
             return Err(invalid());
         }
         Ok(bytes)
     }
 
-    fn read_exact_at(&self, mut offset: u64, mut output: &mut [u8]) -> Result<(), ContainerError> {
+    fn extent(&self) -> Result<u64, ContainerError> {
+        match &self.protection {
+            Some(stream) => Ok(stream.extent(&self.file)?),
+            None => Ok(self.file.metadata()?.len()),
+        }
+    }
+
+    fn read_exact_at(
+        &self,
+        mut offset: u64,
+        mut output: &mut [u8],
+        cache: &mut ReadCache,
+    ) -> Result<(), ContainerError> {
         while !output.is_empty() {
-            match read_at(&self.file, offset, output) {
+            match read_owner_at(
+                &self.file,
+                self.protection.as_deref(),
+                offset,
+                output,
+                cache,
+            ) {
                 Ok(0) => return Err(ContainerError::InvalidFrameReference),
                 Ok(read) => {
                     offset += read as u64;
@@ -145,6 +167,7 @@ impl Container {
             self.read_lease.get_or_init(|| {
                 Arc::new(ReadLease {
                     file,
+                    protection: self.protection.clone(),
                     cursor: Mutex::new(()),
                     write_fenced: AtomicBool::new(false),
                 })

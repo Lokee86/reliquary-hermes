@@ -232,6 +232,7 @@ pub(super) fn archive_vector_input(
         }
         let mut verified_max = 0;
         let mut seen = BTreeSet::new();
+        let mut read_row = packed.f32_row_reader(binding.packed_vector_id);
         for (row, fragment_id) in binding.fragment_ids.into_iter().enumerate() {
             let (fragment, version) = archive
                 .fragment_vector_source(
@@ -256,7 +257,7 @@ pub(super) fn archive_vector_input(
             {
                 continue;
             }
-            let vector = packed.read_f32_row(binding.packed_vector_id, row as u64)?;
+            let vector = read_row(row as u64)?;
             validate_archive_vector_row(&profile, &vector)?;
             existing_max_fragment_archive_version =
                 existing_max_fragment_archive_version.max(version);
@@ -470,6 +471,18 @@ fn publish_archive_vector_batch(
             "Archive vector batch omits a prepared source",
         ));
     }
+    if input.complete_current_generation()
+        && let Some(generation) = input.current_generation()
+    {
+        let binding = session.archive_vectors.get(generation.archive_vector_id)?;
+        if binding
+            .fragment_ids
+            .into_iter()
+            .eq(input.existing_rows.iter().map(|row| row.fragment_id))
+        {
+            return Ok(Some(generation));
+        }
+    }
     let mut union = input
         .existing_rows
         .into_iter()
@@ -659,6 +672,9 @@ pub(super) fn validate_generation_sources(
                 "active Archive generation has pruned backing",
             ));
         }
+        let mut read_row = common
+            .packed_vectors
+            .f32_row_reader(mapping.packed_vector_id);
         for (index, id) in mapping.fragment_ids.iter().enumerate() {
             let version = archive
                 .fragment_vector_source_version(reliquary_archive::FragmentId(id.0), cut)
@@ -670,9 +686,7 @@ pub(super) fn validate_generation_sources(
             // Its marker and owner-exclusive retention manifest are validated
             // by RelSession before this source/fragment history check.
             if !pruned {
-                let row = common
-                    .packed_vectors
-                    .read_f32_row(mapping.packed_vector_id, index as u64)?;
+                let row = read_row(index as u64)?;
                 validate_archive_vector_row(profile, &row)?;
             }
         }

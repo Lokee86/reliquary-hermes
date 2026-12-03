@@ -10,8 +10,8 @@ mod echo;
 mod read;
 pub use echo::{HermesCopiedEcho, HermesCopiedEchoKind, HermesCopiedToolOutcome};
 pub use read::{
-    HermesCopiedSource, HermesCopiedSourceTurn, read_hermes_archive_range,
-    read_hermes_copy_active_message_uids, read_hermes_copy_source,
+    HermesCopiedSource, HermesCopiedSourceTurn, read_hermes_archive_excerpt,
+    read_hermes_archive_range, read_hermes_copy_active_message_uids, read_hermes_copy_source,
 };
 
 #[path = "source_hermes_extension.rs"]
@@ -54,7 +54,8 @@ impl HermesCopyScope {
         format!("hermes-copy:{:x}", digest.finalize())
     }
 
-    pub(super) fn namespace(&self, principal: &str) -> String {
+    /// Namespace retained in source receipts for the verified host principal.
+    pub fn namespace(&self, principal: &str) -> String {
         stage::principal_namespace(&format!("hermes/profile/{}", self.profile_id), principal)
     }
 
@@ -79,7 +80,7 @@ impl HermesCopyScope {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HermesCopiedRole {
     User,
@@ -102,7 +103,7 @@ impl HermesCopiedRole {
 }
 
 /// One already privacy-filtered logical source message. Author metadata is provenance.
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 pub struct HermesCopiedMessage {
     pub message_uid: String,
     pub role: HermesCopiedRole,

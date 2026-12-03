@@ -16,6 +16,31 @@ fn live_processing_recovers_exact_rel_and_phy_work_after_reopen() {
             let schema = request["response_format"]["json_schema"]["name"].as_str();
             let message =
                 |value: Value| json!({"choices":[{"message":{"content":value.to_string()}}]});
+            if schema == Some("insomnia_memory_entity_mentions") {
+                let input: Value = serde_json::from_str(
+                    request["messages"].as_array().unwrap().last().unwrap()["content"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap();
+                let rows = input["memories"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        let span = if row["content"] == PROJECT {
+                            json!({"field":"content","text":"Lantern","occurrence":0})
+                        } else {
+                            json!({"field":"title","text":"Meetup","occurrence":0})
+                        };
+                        (
+                            row["memory_key"].as_str().unwrap().to_owned(),
+                            json!({"entity_mentions":[span]}),
+                        )
+                    })
+                    .collect::<serde_json::Map<_, _>>();
+                return message(json!({"memories":rows}));
+            }
             if schema == Some("entity_resolution") {
                 assert_eq!(request["model"], "entity-live");
                 entity_calls.fetch_add(1, Ordering::Relaxed);
@@ -34,13 +59,7 @@ fn live_processing_recovers_exact_rel_and_phy_work_after_reopen() {
                 )
                 .unwrap();
                 let candidates = result["candidates"].as_array_mut().unwrap();
-                candidates[0]["routing_mentions"] = json!([{
-                    "field":"content","start_byte":0,"end_byte":7,"text":"Lantern"
-                }]);
                 candidates[1]["title"] = json!("Meetup window");
-                candidates[1]["routing_mentions"] = json!([{
-                    "field":"title","start_byte":0,"end_byte":6,"text":"Meetup"
-                }]);
                 reply = message(result);
             }
             reply
@@ -141,6 +160,13 @@ fn live_processing_recovers_exact_rel_and_phy_work_after_reopen() {
         max_episodes: 1,
     };
 
+    for _ in 0..2 {
+        let report = instance
+            .process_and_drain(owner, &full, options.clone())
+            .unwrap();
+        assert_eq!(report.state, ProcessingState::Incomplete);
+        assert_eq!(entity_calls.load(Ordering::Relaxed), 0);
+    }
     assert!(
         instance
             .process_and_drain(owner, &full, options.clone())
@@ -178,11 +204,9 @@ fn live_processing_recovers_exact_rel_and_phy_work_after_reopen() {
     assert_eq!(entity.state, ProcessingState::Incomplete, "{entity:?}");
     let entity = run(&entity_only, LiveProcessingSelection::Entity);
     assert_eq!(entity.state, ProcessingState::Ready, "{entity:?}");
-    assert_eq!(entity.live_stages[0].completed, 2);
+    assert_eq!(entity.live_stages.last().unwrap().completed, 2);
     assert_eq!(entity_calls.load(Ordering::Relaxed), 3);
 
-    let dream = run(&dream_only, LiveProcessingSelection::Dream);
-    assert_eq!(dream.state, ProcessingState::Incomplete, "{dream:?}");
     let dream = run(&dream_only, LiveProcessingSelection::Dream);
     assert_eq!(dream.state, ProcessingState::Ready, "{dream:?}");
     assert_eq!(dream.insomnia.rel_memories, 1);

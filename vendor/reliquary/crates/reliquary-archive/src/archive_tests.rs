@@ -877,6 +877,59 @@ fn bounded_episode_and_conversation_range_are_complete_and_size_limited() {
 }
 
 #[test]
+fn insomnia_reads_large_imported_single_turn_with_full_text() {
+    let temp = TestDirectory::new();
+    let mut container = Container::create(
+        temp.file("large-insomnia-episode.rel"),
+        ContainerIdentity::reliquary(ReliquaryScope::Project),
+        [0xA5; 16],
+    )
+    .unwrap();
+    let mut archive = Archive::empty();
+    let content = "x".repeat(crate::MAX_IMPORT_TURN_BYTES);
+    archive
+        .accept_turn(&mut container, turn("large", None, 10, &content))
+        .unwrap();
+    archive
+        .accept_turn(&mut container, turn("next", Some("large"), 20, "next turn"))
+        .unwrap();
+    let episode = archive
+        .put_episode(
+            &mut container,
+            "conversation-1",
+            "large",
+            "large",
+            EpisodeOrigin::Import,
+            EpisodeBoundary::ImportEnd,
+            10,
+        )
+        .unwrap();
+    let multi = archive
+        .put_episode(
+            &mut container,
+            "conversation-1",
+            "large",
+            "next",
+            EpisodeOrigin::Import,
+            EpisodeBoundary::ImportEnd,
+            20,
+        )
+        .unwrap();
+
+    let exact = archive.insomnia_episode_turns(episode).unwrap().unwrap();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].content, content);
+    assert!(matches!(
+        archive.bounded_episode_turns(episode, MAX_EVIDENCE_TURNS, MAX_EVIDENCE_RESULT_BYTES),
+        Err(ArchiveError::EvidenceLimitExceeded)
+    ));
+    assert!(matches!(
+        archive.insomnia_episode_turns(multi),
+        Err(ArchiveError::EvidenceLimitExceeded)
+    ));
+}
+
+#[test]
 fn bounded_archive_search_respects_owner_conversation_cutoff_and_result_bounds() {
     let temp = TestDirectory::new();
     let mut container = Container::create(

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/reliquary-governance",
     "crates/reliquary-container",
     "crates/reliquary-switchboard",
     "crates/reliquary-chronos",
@@ -30,15 +31,17 @@ members = [
 
 [package]
 name = "reliquary-memory"
-version = "0.2.3"
+version = "0.2.5"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
 
 [features]
+profile-diagnostics = ["reliquary-runtime-gateway/profile-diagnostics"]
 test-support = ["reliquary-switchboard/test-support"]
 
 [dependencies]
+reliquary-governance = { path = "crates/reliquary-governance" }
 reliquary-application = { path = "crates/reliquary-application" }
 reliquary-runtime-gateway = { path = "crates/reliquary-runtime-gateway" }
 reliquary-owner-session = { path = "crates/reliquary-owner-session" }
@@ -60,13 +63,39 @@ reliquary-retrieval = { path = "crates/reliquary-retrieval" }
 reliquary-vectors = { path = "crates/reliquary-vectors" }
 reliquary-context-engine = { path = "crates/reliquary-context-engine" }
 reliquary-project-environment = { path = "crates/reliquary-project-environment" }
+base64 = "0.22"
 blake3 = "1"
+chacha20poly1305 = "=0.10.1"
+getrandom = "0.4"
+hex = "=0.4.3"
+reqwest = { version = "=0.12.23", default-features = false, features = ["blocking", "rustls-tls"] }
+ring = "=0.17.14"
+rusqlite = { version = "0.43", features = ["backup", "bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
 uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 reliquary-container = { path = "crates/reliquary-container" }
+
+[[example]]
+name = "local_performance_open"
+required-features = ["profile-diagnostics"]
 
 [profile.dev.package.sha2]
 opt-level = 3

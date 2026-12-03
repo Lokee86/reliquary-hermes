@@ -1,26 +1,34 @@
 //! Scoped Context investigations and receiving-turn delivery.
 
 use super::{
-    ActivePhyRecall, ChatRetrieval, RetrievalMemoryReference, RetrievalMode, RetrievalRankedHit,
-    RetrievalSession, unavailable, validate_text,
+    ActivePhyRecall, ChatRetrieval, RetrievalLiveStatus, RetrievalMemoryReference, RetrievalMode,
+    RetrievalRankedHit, RetrievalSession, unavailable, validate_text,
+};
+use crate::diagnostics::{
+    self, DiagnosticCode, DiagnosticDetail, OperationReference, with_operation_reference,
 };
 use crate::{
-    CapabilityRouter, ConfiguredRuntime, Instance, MemoryDeliveryOperation, OwnerGrant, OwnerId,
-    ProductError, ProductErrorKind, RelDependencyScope,
+    CapabilityRouter, ConfiguredRuntime, Instance, LiveStage, LiveWorkflow,
+    MemoryDeliveryOperation, OwnerGrant, OwnerId, ProductError, ProductErrorKind,
+    RelDependencyScope,
 };
 use reliquary_application::memory_context::{
     ContextAnswer, ContextInvestigationError, ContextLookupResult, investigate_memory_context,
 };
 pub use reliquary_application::memory_context::{ContextClaim, ContextEvidenceKind};
-use reliquary_runtime_gateway::ContextDeliveryStatus;
+use reliquary_runtime_gateway::{ContextDeliveryStatus, TurnStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Instant;
 use uuid::Uuid;
 
 mod evidence;
 mod host;
+mod inspection;
 use evidence::{Binding, ContextInvestigation};
+pub use inspection::{ContextInspection, ContextInspectionResult, ContextSourceReference};
 
 pub const MEMORY_CONTEXT_TOOL: &str = "memory_context_retrieval";
 pub const MEMORY_CONTEXT_NOTICE: &str =
@@ -59,7 +67,8 @@ pub struct PreparedMemoryContextDelivery {
     pub opens_exact_tools: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum MemoryContextDeliveryOutcome {
     Confirmed { recorded_memory_use: bool },
     Pending,
@@ -71,6 +80,7 @@ pub enum MemoryContextDeliveryOutcome {
 pub struct MemoryContextTurn {
     instance: Instance,
     chat: ChatRetrieval,
+    status: Arc<TurnStatus>,
     knowledge: BTreeMap<OwnerId, ChatRetrieval>,
     dependency_scope: Option<(OwnerId, RelDependencyScope)>,
     conversation: String,
@@ -86,6 +96,12 @@ pub struct MemoryContextTurn {
 struct ContextResult {
     projection: MemoryContextProjection,
     package: bool,
+    bindings: BTreeMap<String, Binding>,
+    used_memories: BTreeSet<String>,
+}
+
+struct InvestigatedContext {
+    answer: ContextAnswer,
     bindings: BTreeMap<String, Binding>,
     used_memories: BTreeSet<String>,
 }
@@ -122,6 +138,7 @@ impl Instance {
             mode: RetrievalMode::Inspect,
             embedding_route: None,
             dependency: false,
+            status: None,
         };
         let Some(preview) = self.memory_query(&session, prompt, runtime)?.preview else {
             return Ok(None);
@@ -223,6 +240,7 @@ impl Instance {
         Ok(MemoryContextTurn {
             instance: self.clone(),
             chat,
+            status: Arc::new(TurnStatus::new(LiveWorkflow::MemoryContext)),
             knowledge,
             dependency_scope,
             conversation: conversation.to_owned(),
@@ -237,6 +255,10 @@ impl Instance {
 }
 
 impl MemoryContextTurn {
+    pub fn live_status_reader(&self) -> RetrievalLiveStatus {
+        self.chat.status_reader(&self.status)
+    }
+
     pub fn has_exact_tools(&self) -> bool {
         self.exact_tools
     }
@@ -271,15 +293,36 @@ impl MemoryContextTurn {
         router: &CapabilityRouter,
         continue_work: impl Fn() -> bool,
     ) -> Result<String, ProductError> {
+        let reference = OperationReference::current_or_new();
+        with_operation_reference(reference, || {
+            self.status.begin(LiveStage::MemoryContext, reference);
+            let result = crate::error::observe("memory_context", "investigation", || {
+                self.investigate(question, earlier, clock, runtime, router, continue_work)
+            });
+            match &result {
+                Ok(_) => self.status.awaiting_delivery(None),
+                Err(error) => self.status.failed(error.safe_diagnostic()),
+            }
+            result
+        })
+    }
+
+    fn investigate(
+        &mut self,
+        question: &str,
+        earlier: &[EarlierMemoryContextPackage],
+        clock: MemoryContextClock<'_>,
+        runtime: &ConfiguredRuntime,
+        router: &CapabilityRouter,
+        continue_work: impl Fn() -> bool,
+    ) -> Result<String, ProductError> {
         validate_text(question)?;
         if earlier.len() > crate::MAX_MANAGEMENT_PAGE_ITEMS {
             return Err(ProductError::invalid("too many earlier Context packages"));
         }
         self.instance.validate_retrieval(self.chat.session())?;
         self.validate_dependencies()?;
-        let endpoint = runtime
-            .memory_context_endpoint()
-            .ok_or_else(|| unavailable("Context requires a Memory Context or General endpoint"))?;
+        let endpoint = Self::investigation_endpoint(runtime)?;
         let mut previous = Vec::new();
         let mut missing = 0;
         for locator in earlier {
@@ -307,6 +350,63 @@ impl MemoryContextTurn {
                 missing += 1;
             }
         }
+        let InvestigatedContext {
+            answer,
+            bindings,
+            used_memories,
+        } = self.investigate_sources(
+            question,
+            runtime,
+            clock,
+            endpoint,
+            previous,
+            missing,
+            continue_work,
+        )?;
+        let id = new_reference();
+        let evidence = bindings
+            .iter()
+            .map(|(reference, binding)| binding.descriptor(reference))
+            .collect::<Vec<_>>();
+        let projection = projection(
+            id.clone(),
+            json!({
+                "package_id": id, "claims": answer.claims, "gaps": answer.gaps, "evidence": evidence,
+            }),
+        );
+        self.results.insert(
+            id.clone(),
+            ContextResult {
+                projection,
+                package: true,
+                bindings,
+                used_memories,
+            },
+        );
+        Ok(id)
+    }
+
+    fn investigation_endpoint(
+        runtime: &ConfiguredRuntime,
+    ) -> Result<Arc<dyn reliquary_switchboard::GeneralEndpoint>, ProductError> {
+        runtime.memory_context_endpoint().ok_or_else(|| {
+            unavailable("Context requires a Memory Context or General endpoint")
+                .with_diagnostic(DiagnosticDetail::new(DiagnosticCode::RouteUnconfigured))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn investigate_sources(
+        &mut self,
+        question: &str,
+        runtime: &ConfiguredRuntime,
+        clock: MemoryContextClock<'_>,
+        endpoint: Arc<dyn reliquary_switchboard::GeneralEndpoint>,
+        previous: Vec<(String, Binding)>,
+        mut missing: usize,
+        continue_work: impl Fn() -> bool,
+    ) -> Result<InvestigatedContext, ProductError> {
+        let endpoint = self.status.context_endpoint(endpoint);
         let mut investigation = ContextInvestigation::new(
             &self.instance,
             &mut self.chat,
@@ -328,7 +428,7 @@ impl MemoryContextTurn {
         }
         let mut authorization_failure = None;
         let answer = investigate_memory_context(
-            endpoint.as_ref(),
+            &endpoint,
             question,
             earlier_evidence,
             |request| {
@@ -351,34 +451,22 @@ impl MemoryContextTurn {
             ContextInvestigationError::Interrupted => {
                 unavailable("Context investigation was interrupted")
             }
-            ContextInvestigationError::Inference(error) => unavailable(&error.to_string()),
+            ContextInvestigationError::Inference(error) => {
+                let detail = DiagnosticDetail::inference((&error).into());
+                unavailable(detail.summary()).with_diagnostic(detail)
+            }
         })?;
         if let Some(error) = authorization_failure {
             return Err(error);
         }
         let (bindings, used_memories) = investigation.answer_bindings(&answer)?;
         self.validate_dependencies()?;
-        let id = new_reference();
-        let evidence = bindings
-            .iter()
-            .map(|(reference, binding)| binding.descriptor(reference))
-            .collect::<Vec<_>>();
-        let projection = projection(
-            id.clone(),
-            json!({
-                "package_id": id, "claims": answer.claims, "gaps": answer.gaps, "evidence": evidence,
-            }),
-        );
-        self.results.insert(
-            id.clone(),
-            ContextResult {
-                projection,
-                package: true,
-                bindings,
-                used_memories,
-            },
-        );
-        Ok(id)
+        self.instance.validate_retrieval(self.chat.session())?;
+        Ok(InvestigatedContext {
+            answer,
+            bindings,
+            used_memories,
+        })
     }
 
     pub fn exact(
@@ -489,6 +577,7 @@ impl MemoryContextTurn {
             ));
         }
         self.pending = Some(operation.clone());
+        self.status.awaiting_delivery(None);
         Ok(PreparedMemoryContextDelivery {
             operation,
             opens_exact_tools,
@@ -498,6 +587,62 @@ impl MemoryContextTurn {
     /// Resolve an in-flight or retained operation through the same trusted host.
     /// Call this on confirmed operations before preparing new work on a resumed turn.
     pub fn resolve_delivery(
+        &mut self,
+        stable_id: &str,
+        router: &CapabilityRouter,
+    ) -> Result<MemoryContextDeliveryOutcome, ProductError> {
+        let reference = OperationReference::current_or_new();
+        with_operation_reference(reference, || {
+            let started = Instant::now();
+            self.status.begin(LiveStage::Delivery, reference);
+            self.status.awaiting_delivery(None);
+            let result = self.resolve_bound_delivery(stable_id, router);
+            match result {
+                Ok(outcome) => {
+                    match outcome {
+                        MemoryContextDeliveryOutcome::Confirmed { .. } => {
+                            self.status.complete();
+                            diagnostics::report_completed(
+                                "memory_context",
+                                "delivery",
+                                started.elapsed(),
+                            );
+                        }
+                        MemoryContextDeliveryOutcome::Pending => {
+                            let detail = DiagnosticDetail::new(DiagnosticCode::DeliveryUnconfirmed);
+                            self.status.awaiting_delivery(Some(detail));
+                            diagnostics::report_deferred(
+                                "memory_context",
+                                "delivery",
+                                &detail,
+                                started.elapsed(),
+                                None,
+                            );
+                        }
+                        MemoryContextDeliveryOutcome::Rejected => {
+                            let detail = DiagnosticDetail::new(DiagnosticCode::HostUnavailable);
+                            self.status.failed(detail);
+                            diagnostics::report_failed_attempt(
+                                "memory_context",
+                                "delivery",
+                                &detail,
+                                started.elapsed(),
+                            )
+                        }
+                    }
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    let error =
+                        crate::error::report_failure("memory_context", "delivery", error, started);
+                    self.status.failed(error.safe_diagnostic());
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn resolve_bound_delivery(
         &mut self,
         stable_id: &str,
         router: &CapabilityRouter,

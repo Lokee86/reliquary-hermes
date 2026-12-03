@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ego_audit_handoff::PhyEgoTarget;
+use crate::live_status::{LiveStage, LiveWorkflow};
 use crate::owner_workers::{OwnerWorkerDriver, OwnerWorkerPoll};
 use reliquary_application::ego_pending::EgoRun;
 
@@ -157,6 +158,8 @@ struct DriverState {
     work: poll::State,
     failures: usize,
     retry_at: Option<Instant>,
+    status: Arc<LiveWork>,
+    audit: Arc<LiveWork>,
 }
 
 impl OwnerWorkerDriver for Driver {
@@ -191,34 +194,63 @@ impl OwnerWorkerDriver for Driver {
         if !state.route.ptr_eq(&route) {
             *state = DriverState {
                 route,
+                status: Arc::new(watch_phy(
+                    &self.admission,
+                    &control,
+                    &routes,
+                    LiveWorkflow::Perception,
+                )),
+                audit: Arc::new(watch_phy(
+                    &self.admission,
+                    &control,
+                    &routes,
+                    LiveWorkflow::Audit,
+                )),
                 ..DriverState::default()
             };
         }
         if state.retry_at.is_some_and(|retry| Instant::now() < retry) {
             return Ok(OwnerWorkerPoll::Idle);
         }
+        let status = state.status.clone();
+        let audit = state.audit.clone();
         let scope = PhyWork {
             admission: &self.admission,
             control: &control,
             routes: &routes,
+            status: &status,
+            audit: None,
         };
-        match poll::tick(&scope, &mut state.work) {
-            Ok(changed) => {
-                state.failures = 0;
-                state.retry_at = None;
-                Ok(if changed {
-                    OwnerWorkerPoll::Progress
-                } else {
-                    OwnerWorkerPoll::Idle
-                })
+        let reference = OperationReference::new();
+        with_operation_reference(reference, || {
+            status.begin(
+                LiveStage::Check,
+                reference,
+                Some(state.failures.saturating_add(1)),
+            );
+            let started = Instant::now();
+            match poll::tick(&scope, &audit, &mut state.work) {
+                Ok(changed) => {
+                    state.failures = 0;
+                    state.retry_at = None;
+                    Ok(if changed {
+                        status.unobserved();
+                        OwnerWorkerPoll::Progress
+                    } else {
+                        status.idle();
+                        OwnerWorkerPoll::Idle
+                    })
+                }
+                Err(error) => {
+                    let delay = RETRY_INTERVALS[state.failures.min(RETRY_INTERVALS.len() - 1)];
+                    state.failures = state.failures.saturating_add(1);
+                    let retry_at = Instant::now() + delay;
+                    state.retry_at = Some(retry_at);
+                    publish_retry(&status, "poll", &error, started, delay, retry_at);
+                    Err(error.to_string())
+                }
             }
-            Err(error) => {
-                let delay = RETRY_INTERVALS[state.failures.min(RETRY_INTERVALS.len() - 1)];
-                state.failures = state.failures.saturating_add(1);
-                state.retry_at = Some(Instant::now() + delay);
-                Err(error.to_string())
-            }
-        }
+        })
     }
 }
 
@@ -226,9 +258,77 @@ pub(super) struct PhyWork<'a> {
     admission: &'a Arc<Admission>,
     control: &'a Arc<Control>,
     routes: &'a Arc<PerceptionRoutes>,
+    status: &'a Arc<LiveWork>,
+    audit: Option<&'a Arc<LiveWork>>,
+}
+
+fn watch_phy(
+    admission: &Arc<Admission>,
+    control: &Arc<Control>,
+    routes: &Arc<PerceptionRoutes>,
+    workflow: LiveWorkflow,
+) -> LiveWork {
+    let weak_admission = Arc::downgrade(admission);
+    let weak_control = Arc::downgrade(control);
+    let weak_routes = Arc::downgrade(routes);
+    admission
+        .instance
+        .watch_work(admission.owner, false, workflow, move || {
+            let (Some(admission), Some(control)) =
+                (weak_admission.upgrade(), weak_control.upgrade())
+            else {
+                return false;
+            };
+            !control.stopping.load(Ordering::Acquire)
+                && admission.check_mount().is_ok()
+                && control.routes.read().is_ok_and(|routes| {
+                    routes
+                        .as_ref()
+                        .is_some_and(|route| weak_routes.ptr_eq(&Arc::downgrade(route)))
+                        && control.allows_owner(admission.owner)
+                })
+        })
+}
+
+fn publish_retry(
+    status: &LiveWork,
+    phase: &'static str,
+    error: &GatewayError,
+    started: Instant,
+    delay: Duration,
+    retry_at: Instant,
+) -> DiagnosticDetail {
+    let (phase, detail) = report_retry("phy_perception", phase, error, started, delay);
+    let stage = match error {
+        GatewayError::PerceptionInference { .. } => perception_stage(phase),
+        _ => status.stage().unwrap_or_else(|| perception_stage(phase)),
+    };
+    status.retry(stage, detail.clone(), retry_at);
+    detail
 }
 
 impl PhyWork<'_> {
+    fn watch(&self, workflow: LiveWorkflow) -> Arc<LiveWork> {
+        Arc::new(watch_phy(
+            self.admission,
+            self.control,
+            self.routes,
+            workflow,
+        ))
+    }
+
+    fn with_status<'a>(
+        &'a self,
+        status: &'a Arc<LiveWork>,
+        audit: Option<&'a Arc<LiveWork>>,
+    ) -> PhyWork<'a> {
+        PhyWork {
+            status,
+            audit,
+            ..*self
+        }
+    }
+
     fn route_guard(
         &self,
     ) -> Result<std::sync::RwLockReadGuard<'_, Option<Arc<PerceptionRoutes>>>, GatewayError> {

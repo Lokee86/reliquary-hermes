@@ -242,7 +242,7 @@ fn suspended_import_checkpoint_replays_large_native_dream_population() {
     let lease =
         Container::prepare_checkpoint_open(&owner, true, FileKind::Reliquary, Some(OWNER)).unwrap();
     let before_dream = lease.extent();
-    let (container, session, mut checkpoint) =
+    let (container, session, mut checkpoint, _, _) =
         open_leased(lease, Some(slot.clone()), before_dream, true).unwrap();
     checkpoint
         .as_mut()
@@ -368,7 +368,7 @@ fn suspended_import_checkpoint_replays_large_native_dream_population() {
     let lease =
         Container::prepare_checkpoint_open(&owner, true, FileKind::Reliquary, Some(OWNER)).unwrap();
     let extent = lease.extent();
-    let (container, warm, mut checkpoint) =
+    let (container, warm, mut checkpoint, _, _) =
         open_leased(lease, Some(slot.clone()), extent, true).unwrap();
     let checkpoint = checkpoint.as_mut().unwrap();
     assert_eq!(checkpoint.attempted_extent, Some(before_dream));
@@ -444,7 +444,7 @@ fn suspended_import_checkpoint_replays_large_native_dream_population() {
 
     let lease =
         Container::prepare_checkpoint_open(&owner, true, FileKind::Reliquary, Some(OWNER)).unwrap();
-    let (container, exact, checkpoint) =
+    let (container, exact, checkpoint, _, _) =
         open_leased(lease, Some(slot.clone()), extent, true).unwrap();
     assert_eq!(checkpoint.unwrap().attempted_extent, Some(extent));
     assert_replay_parity(&exact);
@@ -509,14 +509,18 @@ fn suspended_import_checkpoint_replays_large_native_dream_population() {
                 .unwrap();
         let extent = lease.extent();
         assert_eq!(extent, before_dream);
-        let (mut container, mut baseline, mut checkpoint) =
+        let (mut container, mut baseline, mut checkpoint, _, _) =
             open_leased(lease, Some(slot.clone()), extent, true).unwrap();
         checkpoint
             .as_mut()
             .unwrap()
             .refresh(&container, &baseline, true);
         assert_eq!(
-            Entry::open(&slot).unwrap().manifest.physical.covered_end,
+            Entry::open(&slot, None)
+                .unwrap()
+                .manifest
+                .physical
+                .covered_end,
             extent
         );
         assert!(

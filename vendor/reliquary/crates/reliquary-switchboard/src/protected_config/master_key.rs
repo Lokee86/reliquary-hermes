@@ -6,6 +6,8 @@ use zeroize::Zeroizing;
 
 pub(crate) type MasterKey = Zeroizing<[u8; 32]>;
 
+const CONFIG_SERVICE: &str = "reliquary.master-key.v1";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MasterKeyError {
     Missing,
@@ -58,7 +60,7 @@ pub(super) fn load(path: &Path) -> Result<Option<MasterKey>, MasterKeyError> {
     if let Some(result) = mock::load(&account) {
         return decode(result?);
     }
-    decode(os::load(&account)?)
+    decode(os::load(CONFIG_SERVICE, &account)?)
 }
 
 fn decode(bytes: Option<Zeroizing<Vec<u8>>>) -> Result<Option<MasterKey>, MasterKeyError> {
@@ -89,36 +91,48 @@ fn write(account: &str, key: &MasterKey) -> Result<(), MasterKeyError> {
     if let Some(result) = mock::write(account, key) {
         return result;
     }
-    os::write(account, key)
+    os::write(CONFIG_SERVICE, account, key)
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod os {
     use super::{MasterKey, MasterKeyError, Zeroizing};
 
-    const SERVICE: &str = "reliquary.master-key.v1";
-
-    fn entry(account: &str) -> Result<keyring::Entry, MasterKeyError> {
+    fn entry(service: &str, account: &str) -> Result<keyring::Entry, MasterKeyError> {
         // Select the compiled platform backend directly, independent of global
         // keyring builder overrides by other libraries in the same process.
         keyring::default::default_credential_builder()
-            .build(None, SERVICE, account)
+            .build(None, service, account)
             .map(keyring::Entry::new_with_credential)
             .map_err(|_| MasterKeyError::StoreUnavailable)
     }
 
-    pub(super) fn load(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, MasterKeyError> {
-        match entry(account)?.get_secret() {
+    pub(super) fn load(
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, MasterKeyError> {
+        match entry(service, account)?.get_secret() {
             Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err(MasterKeyError::StoreUnavailable),
         }
     }
 
-    pub(super) fn write(account: &str, key: &MasterKey) -> Result<(), MasterKeyError> {
-        entry(account)?
+    pub(super) fn write(
+        service: &str,
+        account: &str,
+        key: &MasterKey,
+    ) -> Result<(), MasterKeyError> {
+        entry(service, account)?
             .set_secret(&**key)
             .map_err(|_| MasterKeyError::WriteRejected)
+    }
+
+    pub(super) fn delete(service: &str, account: &str) -> Result<(), MasterKeyError> {
+        match entry(service, account)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(MasterKeyError::StoreUnavailable),
+        }
     }
 }
 
@@ -126,12 +140,60 @@ mod os {
 mod os {
     use super::{MasterKey, MasterKeyError, Zeroizing};
 
-    pub(super) fn load(_: &str) -> Result<Option<Zeroizing<Vec<u8>>>, MasterKeyError> {
+    pub(super) fn load(_: &str, _: &str) -> Result<Option<Zeroizing<Vec<u8>>>, MasterKeyError> {
         Err(MasterKeyError::StoreUnavailable)
     }
 
-    pub(super) fn write(_: &str, _: &MasterKey) -> Result<(), MasterKeyError> {
+    pub(super) fn write(_: &str, _: &str, _: &MasterKey) -> Result<(), MasterKeyError> {
         Err(MasterKeyError::StoreUnavailable)
+    }
+
+    pub(super) fn delete(_: &str, _: &str) -> Result<(), MasterKeyError> {
+        Err(MasterKeyError::StoreUnavailable)
+    }
+}
+
+/// OS-backed custody for Reliquary's governance service.
+#[doc(hidden)]
+pub struct ProfileWrappingKeyStore;
+
+impl ProfileWrappingKeyStore {
+    const SERVICE: &str = "reliquary.profile-wrapping-key.v1";
+
+    fn account(profile: [u8; 16], generation: [u8; 16]) -> String {
+        format!("{}/{}", hex::encode(profile), hex::encode(generation))
+    }
+
+    pub fn load(
+        profile: [u8; 16],
+        generation: [u8; 16],
+    ) -> Result<Option<MasterKey>, MasterKeyError> {
+        decode(os::load(
+            Self::SERVICE,
+            &Self::account(profile, generation),
+        )?)
+    }
+
+    /// The service holds its profile key catalog's writer transaction.
+    pub fn install(
+        profile: [u8; 16],
+        generation: [u8; 16],
+        key: &MasterKey,
+    ) -> Result<(), MasterKeyError> {
+        match Self::load(profile, generation)? {
+            Some(stored) if *stored == **key => return Ok(()),
+            Some(_) => return Err(MasterKeyError::Changed),
+            None => {}
+        }
+        os::write(Self::SERVICE, &Self::account(profile, generation), key)?;
+        match Self::load(profile, generation)? {
+            Some(stored) if *stored == **key => Ok(()),
+            _ => Err(MasterKeyError::WriteRejected),
+        }
+    }
+
+    pub fn delete(profile: [u8; 16], generation: [u8; 16]) -> Result<(), MasterKeyError> {
+        os::delete(Self::SERVICE, &Self::account(profile, generation))
     }
 }
 

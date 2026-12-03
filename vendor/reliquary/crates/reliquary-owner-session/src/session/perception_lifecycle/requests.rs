@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct MemoryRetirementRequest {
     pub owner_id: [u8; 16],
     pub memory_id: MemoryId,
@@ -11,7 +11,7 @@ pub struct MemoryRetirementRequest {
     pub successor_body_id: MemoryBodyId,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct EntityRetirementRequest {
     pub owner_id: [u8; 16],
     pub entity_id: EntityId,
@@ -39,14 +39,14 @@ pub struct WithdrawEntityMentionRequest {
     pub withdrawn_at_ns: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct RelationshipParticipantEvidence {
     pub entity_id: EntityId,
     pub entity_revision: u64,
     pub role: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct CreateRelationshipRequest {
     pub owner_id: [u8; 16],
     pub kind: String,
@@ -62,7 +62,7 @@ pub struct CreateRelationshipRequest {
     pub updated_at_ns: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct RelationshipRetirementRequest {
     pub owner_id: [u8; 16],
     pub relationship_id: RelationshipId,

@@ -1,5 +1,6 @@
 use crate::CompatibilityProfileId;
 use crate::{ConfiguredRuntime, Instance, OwnerGrant, OwnerId, ProductError, ProductErrorKind};
+use reliquary_application::processing_plan::ImportProcessingTarget;
 use reliquary_owner_session::model::EpisodeId;
 use reliquary_runtime_gateway as runtime;
 use std::sync::Arc;
@@ -38,6 +39,12 @@ pub struct OwnerProcessingJob {
 impl OwnerProcessingJob {
     pub fn is_finished(&self) -> bool {
         self.inner.is_finished()
+    }
+
+    /// Read live progress for this job's REL. The retained report is available through poll.
+    pub fn live_status(&self) -> Result<crate::LiveStatusSnapshot, ProductError> {
+        self.instance.require(OwnerGrant::OperateRel(self.owner))?;
+        Ok(self.inner.live_status()?)
     }
 
     pub fn poll(&self) -> Result<ProcessingReport, ProductError> {
@@ -200,6 +207,7 @@ impl Instance {
                 max_episodes,
             },
             selection,
+            ImportProcessingTarget::Ready,
             None,
         )
     }
@@ -210,7 +218,41 @@ impl Instance {
         runtime: &ConfiguredRuntime,
         options: ProcessOptions,
     ) -> Result<OwnerProcessingJob, ProductError> {
-        self.start_processing_selected(owner, runtime, options, LiveProcessingSelection::All, None)
+        self.start_processing_selected(
+            owner,
+            runtime,
+            options,
+            LiveProcessingSelection::All,
+            ImportProcessingTarget::Ready,
+            None,
+        )
+    }
+
+    /// Drain Insomnia, extract mentions, settle Dream, and resolve Entity mentions.
+    ///
+    /// An optional Episode ID retries that exact held import Episode. On success the
+    /// report marks Entity complete and the import remains resumable for later stages.
+    pub fn start_import_entity_resolution(
+        &self,
+        owner: OwnerId,
+        runtime: &ConfiguredRuntime,
+        options: ProcessOptions,
+        retry_episode: Option<EpisodeId>,
+    ) -> Result<OwnerProcessingJob, ProductError> {
+        if options.import_id.is_none() {
+            return Err(ProductError::new(
+                ProductErrorKind::InvalidInput,
+                "Entity Resolution processing requires an import ID",
+            ));
+        }
+        self.start_processing_selected(
+            owner,
+            runtime,
+            options,
+            LiveProcessingSelection::All,
+            ImportProcessingTarget::EntityResolution,
+            retry_episode,
+        )
     }
 
     /// Retry an exact held Episode after validating the owner and processing plan.
@@ -226,6 +268,7 @@ impl Instance {
             runtime,
             options,
             LiveProcessingSelection::All,
+            ImportProcessingTarget::Ready,
             Some(episode),
         )
     }
@@ -236,6 +279,7 @@ impl Instance {
         runtime: &ConfiguredRuntime,
         options: ProcessOptions,
         live_selection: LiveProcessingSelection,
+        import_target: ImportProcessingTarget,
         retry_episode: Option<EpisodeId>,
     ) -> Result<OwnerProcessingJob, ProductError> {
         self.require(OwnerGrant::OperateRel(owner))?;
@@ -250,6 +294,7 @@ impl Instance {
             endpoint,
             runtime.insomnia_ownership_endpoint(),
             runtime.dream_endpoint(),
+            runtime.entity_extraction_endpoint(),
             runtime.entity_endpoint(),
             runtime.embedding_endpoint(),
             route_identity,
@@ -260,6 +305,7 @@ impl Instance {
                 max_episodes: options.max_episodes,
                 lease_duration_ns: runtime.worker_lease_duration_ns(),
                 live_selection,
+                import_target,
             },
         )?;
         Ok(OwnerProcessingJob {

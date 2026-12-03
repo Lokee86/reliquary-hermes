@@ -236,6 +236,38 @@ impl Instance {
         })?
     }
 
+    pub fn validate_context_memory(
+        &self,
+        turn: &MemoryRetrievalTurn,
+        generation: [u8; 32],
+        reference: &RetrievalMemoryReference,
+    ) -> Result<(), GatewayError> {
+        self.validate_memory_retrieval(turn)?;
+        if turn
+            .phy
+            .as_ref()
+            .is_some_and(|phy| reference.owner_id == hex(&phy.owner().as_bytes()))
+        {
+            return self.check_phy_delivery(
+                turn,
+                Some(generation),
+                None,
+                std::slice::from_ref(reference),
+                std::iter::empty(),
+            );
+        }
+        if turn.mount.is_none() {
+            return Err(GatewayError::InvalidPreparedRetrieval);
+        }
+        self.with_reliquary(turn.owner, |rel| {
+            if rel.management_read().history_generation != generation {
+                return Err(GatewayError::StaleRetrieval);
+            }
+            exact_context_rel_memory(rel, turn.owner, reference, false)
+        })??;
+        self.validate_memory_retrieval(turn)
+    }
+
     pub fn read_context_observation(
         &self,
         turn: &MemoryRetrievalTurn,

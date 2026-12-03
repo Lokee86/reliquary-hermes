@@ -1,8 +1,15 @@
 use super::{
     PhyWork,
     progress::{Page, PageKind, Progress},
+    publish_retry,
 };
-use crate::{GatewayError, RelSession};
+use crate::{
+    GatewayError, RelSession,
+    diagnostics::{
+        self, DiagnosticCode, DiagnosticDetail, OperationReference, with_operation_reference,
+    },
+    live_status::{LiveCounts, LiveStage, LiveWork, LiveWorkflow},
+};
 use reliquary_application::{
     ego_pending::EgoBatchKey,
     observation_drafts::{
@@ -26,12 +33,13 @@ use reliquary_owner_session::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use super::super::poll::{
-    claim_vectors::ClaimVectorIndex, draft_error, draft_routes, evaluate_contribution_once,
-    prepare_candidates,
+    MALFORMED_NATIVE_DRAFT, claim_vectors::ClaimVectorIndex, draft_error, draft_routes,
+    evaluate_contribution_once, inference_wait, prepare_candidates,
 };
 
 const REVIEW_SCAN_LIMIT: usize = 16;
@@ -44,10 +52,11 @@ pub(super) struct State {
     contribution_vectors: ContributionEmbeddingCache,
     malformed_contribution: Option<[u8; 32]>,
     malformed_reviews: BTreeSet<ObservationId>,
-    review_deferred: BTreeMap<ObservationId, Instant>,
+    review_deferred: BTreeMap<ObservationId, (Instant, Arc<LiveWork>)>,
     claim_vectors: ClaimVectorIndex,
     incoming_first: bool,
     page_retry: [Option<Instant>; 2],
+    page_status: [Option<Arc<LiveWork>>; 2],
 }
 
 impl ScopedObservationRead for PhyWork<'_> {
@@ -69,13 +78,23 @@ impl ScopedObservationRead for PhyWork<'_> {
     }
 }
 
-pub(super) fn tick(owner: &PhyWork<'_>, state: &mut State) -> Result<bool, GatewayError> {
-    let progressed = tick_work(owner, state)?;
-    let indexed = state.claim_vectors.tick_phy(owner, &owner.fenced_routes());
+pub(super) fn tick(
+    owner: &PhyWork<'_>,
+    audit: &Arc<LiveWork>,
+    state: &mut State,
+) -> Result<bool, GatewayError> {
+    let progressed = tick_work(owner, audit, state)?;
+    let indexed = state
+        .claim_vectors
+        .tick_phy(owner, &owner.fenced_routes(LiveStage::Check));
     Ok(progressed || indexed)
 }
 
-fn tick_work(owner: &PhyWork<'_>, state: &mut State) -> Result<bool, GatewayError> {
+fn tick_work(
+    owner: &PhyWork<'_>,
+    audit: &Arc<LiveWork>,
+    state: &mut State,
+) -> Result<bool, GatewayError> {
     let (previous, mut progress) = owner.read(|phy| {
         if let Some(row) = phy.observation_progress() {
             Ok((
@@ -105,19 +124,73 @@ fn tick_work(owner: &PhyWork<'_>, state: &mut State) -> Result<bool, GatewayErro
         };
         if let Some(page) = page {
             state.incoming_first = lane == 0;
-            let result = if page.kind.discovery() {
-                discovery(owner, state, previous, progress, page)
+            let started = Instant::now();
+            let is_discovery = page.kind.discovery();
+            let (stage, phase) = if is_discovery {
+                (LiveStage::Discovery, "discovery")
             } else {
-                contribution(owner, state, previous, progress, page)
+                (LiveStage::Contribution, "contribution")
             };
-            if !matches!(result, Ok(true)) {
-                state.malformed_contribution = None;
-                state.page_retry[lane] = Some(Instant::now() + Duration::from_secs(10));
-            } else {
-                state.page_retry[lane] = None;
-            }
-            return result.or(Ok(true));
+            let status = state.page_status[lane]
+                .get_or_insert_with(|| owner.watch(LiveWorkflow::Perception))
+                .clone();
+            let audit = is_discovery.then_some(audit);
+            let page_owner = owner.with_status(&status, audit);
+            let reference = OperationReference::new();
+            return with_operation_reference(reference, || {
+                status.begin(stage, reference, None);
+                if let Some(audit) = audit {
+                    audit.begin(stage, reference, None);
+                }
+                let result = if is_discovery {
+                    discovery(&page_owner, state, previous, progress, page)
+                } else {
+                    contribution(&page_owner, state, previous, progress, page)
+                };
+                if matches!(result, Ok(true)) {
+                    state.page_retry[lane] = None;
+                    state.page_status[lane] = None;
+                    if let Some(audit) = audit {
+                        audit.unobserved();
+                    }
+                } else {
+                    let delay = Duration::from_secs(10);
+                    state.malformed_contribution = None;
+                    let retry_at = Instant::now() + delay;
+                    state.page_retry[lane] = Some(retry_at);
+                    let detail = match &result {
+                        Err(error)
+                            if !matches!(
+                                error,
+                                GatewayError::RetrievalUnavailable(MALFORMED_NATIVE_DRAFT)
+                            ) =>
+                        {
+                            publish_retry(&status, phase, error, started, delay, retry_at)
+                        }
+                        _ => {
+                            let detail =
+                                DiagnosticDetail::new(DiagnosticCode::InferenceInvalidResponse);
+                            let stage = status.stage().unwrap_or(stage);
+                            diagnostics::report_deferred(
+                                "phy_perception",
+                                if is_discovery { "verification" } else { phase },
+                                &detail,
+                                started.elapsed(),
+                                Some(delay),
+                            );
+                            status.retry(stage, detail.clone(), retry_at);
+                            detail
+                        }
+                    };
+                    if let Some(audit) = audit {
+                        audit.retry(LiveStage::Discovery, detail, retry_at);
+                    }
+                }
+                result.or(Ok(true))
+            });
         }
+        state.page_retry[lane] = None;
+        state.page_status[lane] = None;
         let planned = if lane == 1 {
             owner.read(|writer| progress.plan_incoming(writer))??
         } else {
@@ -126,8 +199,20 @@ fn tick_work(owner: &PhyWork<'_>, state: &mut State) -> Result<bool, GatewayErro
         };
         if planned {
             state.incoming_first = lane == 0;
-            publish(owner, previous, Some(progress), [], Vec::new())?;
+            let audit = (lane == 0).then_some(audit);
+            if let Some(audit) = audit {
+                audit.begin(LiveStage::Audit, OperationReference::current_or_new(), None);
+            }
+            let scheduled = owner.with_status(owner.status, audit);
+            let result = publish(&scheduled, previous, Some(progress), [], Vec::new());
+            if let Some(audit) = audit {
+                audit.unobserved();
+            }
+            result?;
             return Ok(true);
+        }
+        if lane == 0 {
+            audit.idle();
         }
     }
     Ok(false)
@@ -159,7 +244,11 @@ fn run_review(
         });
         let now = Instant::now();
         if state.review_exhausted {
-            if !state.review_deferred.values().any(|retry| *retry <= now) {
+            if !state
+                .review_deferred
+                .values()
+                .any(|(retry, _)| *retry <= now)
+            {
                 return None;
             }
             state.review_after = None;
@@ -173,7 +262,7 @@ fn run_review(
                 && state
                     .review_deferred
                     .get(&id)
-                    .is_none_or(|retry| *retry <= now)
+                    .is_none_or(|(retry, _)| *retry <= now)
                 && matches!(
                     head.standing,
                     ObservationStanding::Pending(
@@ -192,26 +281,38 @@ fn run_review(
         return Ok(false);
     };
     let Some(id) = target else { return Ok(true) };
-    let routes = owner.fenced_routes();
-    let result = (|| {
-        let profile = state.claim_vectors.phy_memory_profile(owner, &routes)?;
-        match evaluate_review(owner, &draft_routes(&routes, profile), id) {
-            Ok(Some(prepared)) => publish(owner, previous, None, [prepared], Vec::new()),
-            Ok(None) => Ok(()),
-            Err(error) if error.malformed_native_reply() => {
-                state.malformed_reviews.insert(id);
-                Ok(())
+    let started = Instant::now();
+    let status = state.review_deferred.remove(&id).map_or_else(
+        || owner.watch(LiveWorkflow::Perception),
+        |(_, status)| status,
+    );
+    let review = owner.with_status(&status, None);
+    let reference = OperationReference::new();
+    with_operation_reference(reference, || {
+        status.begin(LiveStage::Verification, reference, None);
+        let routes = review.fenced_routes(LiveStage::Synthesis);
+        let result = (|| {
+            let profile = state.claim_vectors.phy_memory_profile(&review, &routes)?;
+            match evaluate_review(&review, &draft_routes(&routes, profile), id) {
+                Ok(Some(prepared)) => publish(&review, previous, None, [prepared], Vec::new()),
+                Ok(None) => Ok(()),
+                Err(error) if error.malformed_native_reply() => {
+                    let detail = DiagnosticDetail::new(DiagnosticCode::InferenceInvalidResponse);
+                    diagnostics::report_failure("phy_perception", "verification", &detail);
+                    status.held(detail);
+                    state.malformed_reviews.insert(id);
+                    Ok(())
+                }
+                Err(error) => Err(draft_error(error)),
             }
-            Err(error) => Err(draft_error(error)),
+        })();
+        if let Err(error) = &result {
+            let delay = Duration::from_secs(10);
+            let retry_at = Instant::now() + delay;
+            publish_retry(&status, "review", error, started, delay, retry_at);
+            state.review_deferred.insert(id, (retry_at, status.clone()));
         }
-    })();
-    if result.is_err() {
-        state
-            .review_deferred
-            .insert(id, Instant::now() + Duration::from_secs(10));
-    } else {
-        state.review_deferred.remove(&id);
-    }
+    });
     Ok(true)
 }
 
@@ -226,7 +327,7 @@ fn contribution(
         publish(owner, previous, Some(progress), [], Vec::new())?;
         return Ok(true);
     }
-    let routes = owner.fenced_routes();
+    let routes = owner.fenced_routes(LiveStage::Contribution);
     let profile = state.claim_vectors.phy_memory_profile(owner, &routes)?;
     let work = owner.read(|phy| {
         capture_phy_contribution(
@@ -303,7 +404,7 @@ fn discovery(
     } else {
         Eligibility::PERCEPTION
     };
-    let routes = owner.fenced_routes();
+    let routes = owner.fenced_routes(LiveStage::Discovery);
     let capture = owner.read(|phy| {
         capture_phy_perception_discovery(
             phy,
@@ -369,7 +470,8 @@ fn discovery(
     }
     if !ego_pending && !perception_pending {
         let (drafts, operations) = if let Some(proposals) = page.proposals.take() {
-            evaluate_proposals(owner, state, &routes, &page, proposals)?
+            let draft_routes = owner.fenced_routes(LiveStage::Synthesis);
+            evaluate_proposals(owner, state, &draft_routes, &page, proposals)?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -394,7 +496,13 @@ fn discovery(
         routes.general.as_ref(),
         &mut lookup,
     )
-    .map_err(|_| unavailable("PHY audit discovery remains pending"))?;
+    .map_err(|error| {
+        inference_wait(
+            "discovery",
+            error.inference_failure(),
+            "PHY audit discovery remains pending",
+        )
+    })?;
     let mut changed = false;
     if let ListResult::Accepted { candidates, .. } = result.perception {
         page.proposals = Some(candidates);
@@ -416,6 +524,9 @@ fn discovery(
     };
     if !changed {
         if ego_ack? {
+            if let Some(audit) = owner.audit {
+                audit.committed(LiveStage::Discovery, None);
+            }
             return Ok(true);
         }
         return Err(unavailable("PHY audit list remains pending"));
@@ -479,7 +590,9 @@ fn publish(
             })
         })
         .transpose()?;
-    owner.with_writer(|phy| {
+    let started = Instant::now();
+    owner.status.running(LiveStage::Publication);
+    let receipt = owner.with_writer(|phy| {
         if phy.observation_progress().map(|row| row.fingerprint) != expected_progress {
             return Err(OwnerSessionError::ManagementStale.into());
         }
@@ -502,7 +615,7 @@ fn publish(
         hash.update(
             serde_json::to_vec(&operations).map_err(|_| OwnerSessionError::ManagementEvidence)?,
         );
-        phy.publish_observation_batch(PhyObservationBatch {
+        Ok(phy.publish_observation_batch(PhyObservationBatch {
             cut,
             batch: ObservationBatch {
                 owner_id: cut.audit.owner_id,
@@ -516,9 +629,19 @@ fn publish(
                 operations,
                 progress,
             },
-        })?;
-        Ok(())
-    })
+        })?)
+    })?;
+    let counts = (!receipt.revisions.is_empty()).then_some(LiveCounts {
+        completed: receipt.revisions.len(),
+        pending: None,
+        partial: true,
+    });
+    owner.status.committed(LiveStage::Publication, counts);
+    if let Some(audit) = owner.audit {
+        audit.committed(LiveStage::Audit, None);
+    }
+    diagnostics::report_completed("phy_perception", "publication", started.elapsed());
+    Ok(())
 }
 
 fn unavailable(reason: &'static str) -> GatewayError {

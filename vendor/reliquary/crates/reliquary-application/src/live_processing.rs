@@ -1,8 +1,6 @@
 //! LIVE stage order and exact post-extraction work selection.
 mod dream;
-mod entity;
 pub use dream::{PreparedLiveDream, commit_live_dream, prepare_live_dream};
-pub use entity::{LiveEntityInput, accepted_live_mentions};
 
 use crate::processing_plan::{ImportStage, StageState};
 use reliquary_owner_session::{ManagementRead, model::MemoryId};
@@ -71,9 +69,9 @@ impl LiveProcessingSelection {
         use ImportStage::*;
         match self {
             Self::Insomnia => &[],
-            Self::Entity => &[Entity],
-            Self::Dream => &[Vectors, Dream],
-            Self::All => &[Entity, Vectors, Dream, Relationship],
+            Self::Entity => &[EntityExtraction, Vectors, Dream, Entity],
+            Self::Dream => &[EntityExtraction, Vectors, Dream],
+            Self::All => &[EntityExtraction, Vectors, Dream, Entity, Relationship],
         }
     }
 }

@@ -51,13 +51,23 @@ const C_QUALIFIED: &str =
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Call {
-    Discovered { proposals: usize, sampled: bool },
+    #[cfg(feature = "profile-diagnostics")]
+    RateLimitNextDiscovery,
+    #[cfg(feature = "profile-diagnostics")]
+    RateLimited,
+    Discovered {
+        proposals: usize,
+        sampled: bool,
+    },
     CapturedMemoryTexts(Vec<String>),
     GraphFollowUp,
     Synthesized(String),
     Receptors,
     Verified(String),
-    Compared { claim: String, text: String },
+    Compared {
+        claim: String,
+        text: String,
+    },
 }
 
 struct Script {
@@ -86,6 +96,19 @@ impl GeneralEndpoint for Script {
         let input: Value = serde_json::from_str(payload).unwrap();
         Ok(match schema {
             "memory_web_audit_v3" => {
+                #[cfg(feature = "profile-diagnostics")]
+                {
+                    let mut calls = self.calls.lock().unwrap();
+                    if calls.first() == Some(&Call::RateLimitNextDiscovery)
+                        && !calls.contains(&Call::RateLimited)
+                    {
+                        calls.push(Call::RateLimited);
+                        return Err(GeneralEndpointError::Backpressure {
+                            message: "provider-private-sentinel".into(),
+                            retry_after: Some(Duration::from_secs(3)),
+                        });
+                    }
+                }
                 if self.phase == 8 {
                     assert_eq!(input["active"], json!({"ego":false, "perception":true}));
                 }
@@ -544,6 +567,36 @@ fn audit_idle(rel: &RelSession) -> bool {
     })
 }
 
+fn fixture_routes(general: Arc<dyn GeneralEndpoint>, script: Arc<Script>) -> PerceptionRoutes {
+    let hosted = HostedInferenceIdentity::new(
+        "fixture",
+        general.model(),
+        "fixture",
+        EmbeddingEndpoint::model(script.as_ref()).unwrap(),
+        script.dimensions(),
+        HostedEmbeddingInputSemantics::Shared,
+        script.normalization(),
+    )
+    .unwrap();
+    let routes = ConfiguredRoutes::hosted(general, script.clone(), hosted)
+        .unwrap()
+        .with_native_perception_decision(script, "fixture/native-jev")
+        .unwrap();
+    let identity = routes.processing_route_identity();
+    PerceptionRoutes {
+        general: routes.general_endpoint().unwrap(),
+        contribution: routes
+            .decision_endpoint(DecisionConsumer::ObservationContribution)
+            .unwrap(),
+        verification: routes
+            .decision_endpoint(DecisionConsumer::ObservationVerification)
+            .unwrap(),
+        embedding: routes.embedding_endpoint().unwrap(),
+        identity: identity.perception,
+        embedding_identity: identity.perception_embedding,
+    }
+}
+
 fn run(
     fixture: &Fixture,
     phase: u8,
@@ -581,21 +634,8 @@ fn run(
         phase,
         calls: calls.clone(),
     });
-    let hosted = HostedInferenceIdentity::new(
-        "fixture",
-        GeneralEndpoint::model(script.as_ref()),
-        "fixture",
-        EmbeddingEndpoint::model(script.as_ref()).unwrap(),
-        script.dimensions(),
-        HostedEmbeddingInputSemantics::Shared,
-        script.normalization(),
-    )
-    .unwrap();
-    let routes = ConfiguredRoutes::hosted(script.clone(), script.clone(), hosted)
-        .unwrap()
-        .with_native_perception_decision(script, "fixture/native-jev")
-        .unwrap();
-    let identity = routes.processing_route_identity();
+    let routes = fixture_routes(script.clone(), script);
+    let identity = routes.identity;
     if phase == 8 {
         // Simulate termination after the SQLite commit but before the REL has
         // even published its page acknowledgment.
@@ -607,8 +647,8 @@ fn run(
                     PerceptionAuditAdvance::Updated
                 );
                 let page = progress.page.unwrap();
-                let capture = capture_discovery(rel, &page, identity.perception).unwrap();
-                let run = shared_ego_run(&page.cut, true, identity.perception);
+                let capture = capture_discovery(rel, &page, identity).unwrap();
+                let run = shared_ego_run(&page.cut, true, identity);
                 (
                     reliquary_application::ego_pending::EgoRun {
                         phy: AUDIT_PHY,
@@ -627,20 +667,7 @@ fn run(
             .unwrap();
     }
     let lifecycle = gateway.perception_lifecycle();
-    lifecycle
-        .set_routes(Some(PerceptionRoutes {
-            general: routes.general_endpoint().unwrap(),
-            contribution: routes
-                .decision_endpoint(DecisionConsumer::ObservationContribution)
-                .unwrap(),
-            verification: routes
-                .decision_endpoint(DecisionConsumer::ObservationVerification)
-                .unwrap(),
-            embedding: routes.embedding_endpoint().unwrap(),
-            identity: identity.perception,
-            embedding_identity: identity.perception_embedding,
-        }))
-        .unwrap();
+    lifecycle.set_routes(Some(routes)).unwrap();
     lifecycle.admit(&instance, vec![owner]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let items = loop {
@@ -686,6 +713,308 @@ fn run(
     drop(registration);
     gateway.quiesce_owner(owner).unwrap();
     items
+}
+
+#[cfg(feature = "profile-diagnostics")]
+struct GatedDiscovery {
+    script: Arc<Script>,
+    entered: std::sync::mpsc::Sender<()>,
+    proceed: Mutex<std::sync::mpsc::Receiver<()>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "profile-diagnostics")]
+impl GeneralEndpoint for GatedDiscovery {
+    fn model(&self) -> &str {
+        GeneralEndpoint::model(self.script.as_ref())
+    }
+
+    fn complete_json(
+        &self,
+        prompt: &str,
+        payload: &str,
+        name: &str,
+        schema: &Value,
+    ) -> Result<Value, GeneralEndpointError> {
+        if name == "memory_web_audit_v3" && self.calls.fetch_add(1, Ordering::AcqRel) < 2 {
+            self.entered.send(()).unwrap();
+            self.proceed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+        self.script.complete_json(prompt, payload, name, schema)
+    }
+}
+
+#[cfg(feature = "profile-diagnostics")]
+#[test]
+fn mounted_worker_records_rate_limit_then_commits_once_and_reopens_checkpoint() {
+    use crate::diagnostics::profile_log::capture_profile_log;
+
+    let fixture = Fixture::new();
+    fixture.append(&[("atlas-policy".into(), BASE)], 1050);
+    let calls = Arc::new(Mutex::new(vec![Call::RateLimitNextDiscovery]));
+    let log_dir = fixture.path.with_extension("diagnostics");
+    let (items, failed_reference) = capture_profile_log(&log_dir, || {
+        let (gateway, owner, instance) = fixture.mount();
+        let other = gateway.instance("other-profile", [], []).unwrap();
+        assert!(matches!(
+            other.live_status(owner, true),
+            Err(GatewayError::UnauthorizedRel { .. })
+        ));
+        assert!(matches!(
+            instance.live_status(OwnerId(AUDIT_PHY), false),
+            Err(GatewayError::UnauthorizedPhy { .. })
+        ));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (proceed, proceed_rx) = std::sync::mpsc::channel();
+        let script = Arc::new(Script {
+            phase: 1,
+            calls: calls.clone(),
+        });
+        let general = Arc::new(GatedDiscovery {
+            script: script.clone(),
+            entered: entered_tx,
+            proceed: Mutex::new(proceed_rx),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let routes = fixture_routes(general.clone(), script);
+        let lifecycle = gateway.perception_lifecycle();
+        lifecycle.set_routes(Some(routes)).unwrap();
+        lifecycle.admit(&instance, vec![owner]).unwrap();
+
+        let read = |state| {
+            instance
+                .live_status(owner, true)
+                .unwrap()
+                .items
+                .into_iter()
+                .find(|item| item.workflow == LiveWorkflow::Perception && item.state == state)
+        };
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let waiting = read(LiveState::Waiting).unwrap();
+        assert_eq!(waiting.stage, Some(LiveStage::Discovery));
+        assert_eq!(waiting.route, Some(LiveRoute::General));
+        let failed_reference = waiting.operation_ref.unwrap();
+        for _ in 0..20 {
+            assert_eq!(
+                read(LiveState::Waiting).unwrap().operation_ref,
+                Some(failed_reference)
+            );
+        }
+        assert_eq!(general.calls.load(Ordering::Acquire), 1);
+        proceed.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(retry) = read(LiveState::Retrying) {
+                assert_eq!(retry.operation_ref, Some(failed_reference));
+                assert_eq!(
+                    retry.diagnostic.unwrap().code(),
+                    DiagnosticCode::InferenceBackpressure
+                );
+                assert!((1..=2000).contains(&retry.retry_in_ms.unwrap()));
+                assert!(
+                    !serde_json::to_string(&retry)
+                        .unwrap()
+                        .contains("provider-private-sentinel")
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "scheduler did not report the retry"
+            );
+            thread::yield_now();
+        }
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let successful_reference = read(LiveState::Waiting).unwrap().operation_ref.unwrap();
+        assert_ne!(successful_reference, failed_reference);
+        proceed.send(()).unwrap();
+
+        let items = loop {
+            let page = instance.list_observations(owner, None, 16).unwrap();
+            if page.items.len() == 1
+                && read(LiveState::Complete).is_some_and(|item| item.last_progress_at_ms.is_some())
+            {
+                break page.items;
+            }
+            assert!(Instant::now() < deadline, "Perception did not commit");
+            thread::yield_now();
+        };
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| matches!(call, Call::Verified(_)))
+                .count(),
+            1
+        );
+        lifecycle.set_routes(None).unwrap();
+        assert!(instance.live_status(owner, true).unwrap().items.is_empty());
+        drop(lifecycle);
+        gateway.quiesce_owner(owner).unwrap();
+        let (gateway, reopened, instance) = fixture.mount();
+        assert!(
+            instance
+                .live_status(reopened, true)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert_eq!(
+            instance
+                .list_observations(reopened, None, 16)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        gateway.quiesce_owner(reopened).unwrap();
+        let phy = fixture.path.with_extension("phy");
+        drop(PhyWriter::create_path(&phy, AUDIT_PHY).unwrap());
+        drop(PhySession::open_path_for_owner(&phy, Some(AUDIT_PHY)).unwrap());
+        drop(PhyWriter::open_path_for_owner(&phy, Some(AUDIT_PHY)).unwrap());
+        (items, failed_reference)
+    });
+    assert_eq!(claim(&items, A).standing, ObservationStanding::Current);
+    let log = fs::read_to_string(log_dir.join("diagnostics.jsonl")).unwrap();
+    let rows: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let retries: Vec<_> = rows
+        .iter()
+        .filter(|row| row["outcome"] == "deferred" && row["code"] == "inference_backpressure")
+        .collect();
+    assert_eq!(retries.len(), 1);
+    let retry = retries[0];
+    assert_eq!(retry["operation"], "perception");
+    assert_eq!(retry["phase"], "discovery");
+    assert_eq!(retry["code"], "inference_backpressure");
+    assert_eq!(retry["retry_after_ms"], 3000);
+    assert_eq!(retry["scheduled_delay_ms"], 2000);
+    assert_eq!(retry["operation_ref"], failed_reference.to_string());
+    assert!(!log.contains("provider-private-sentinel"));
+    assert!(rows.iter().any(|row| {
+        row["operation"] == "perception"
+            && row["phase"] == "publication"
+            && row["outcome"] == "completed"
+    }));
+    assert!(rows.iter().any(|row| {
+        row["operation"] == "owner_open"
+            && row["open_mode"] == "exact_checkpoint"
+            && row["checkpoint"] == "accepted"
+    }));
+    assert_eq!(
+        rows.iter()
+            .filter(|row| {
+                row["operation"] == "owner_open"
+                    && row["owner_kind"] == "phy"
+                    && row["open_mode"] == "full_replay"
+                    && row["outcome"] == "completed"
+            })
+            .count(),
+        2,
+    );
+    fs::remove_dir_all(log_dir).unwrap();
+}
+
+#[cfg(feature = "profile-diagnostics")]
+#[test]
+fn route_replacement_retires_an_in_flight_perception_and_audit_attempt() {
+    let fixture = Fixture::new();
+    fixture.append(&[("atlas-policy".into(), BASE)], 1050);
+    let (gateway, owner, instance) = fixture.mount();
+    let gated_routes = || {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (proceed, proceed_rx) = std::sync::mpsc::channel();
+        let script = Arc::new(Script {
+            phase: 1,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let general = Arc::new(GatedDiscovery {
+            script: script.clone(),
+            entered: entered_tx,
+            proceed: Mutex::new(proceed_rx),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        (fixture_routes(general, script), entered, proceed)
+    };
+    let (routes, entered, proceed) = gated_routes();
+    let (mut replacement, new_entered, new_proceed) = gated_routes();
+    replacement.identity[0] ^= 1;
+    let lifecycle = gateway.perception_lifecycle();
+    lifecycle.set_routes(Some(routes)).unwrap();
+    lifecycle.admit(&instance, vec![owner]).unwrap();
+
+    let waiting = || {
+        instance
+            .live_status(owner, true)
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|item| {
+                item.state == LiveState::Waiting && item.stage == Some(LiveStage::Discovery)
+            })
+            .collect::<Vec<_>>()
+    };
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    let initial = waiting();
+    let old_reference = initial
+        .iter()
+        .find(|item| item.workflow == LiveWorkflow::Perception)
+        .unwrap()
+        .operation_ref
+        .unwrap();
+    assert!(
+        initial
+            .iter()
+            .any(|item| item.workflow == LiveWorkflow::Audit
+                && item.operation_ref == Some(old_reference))
+    );
+
+    lifecycle.set_routes(Some(replacement)).unwrap();
+    assert!(instance.live_status(owner, true).unwrap().items.is_empty());
+    proceed.send(()).unwrap();
+    new_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    let new = waiting();
+    assert!(
+        new.iter()
+            .all(|item| item.operation_ref != Some(old_reference))
+    );
+    assert!(
+        new.iter()
+            .any(|item| item.workflow == LiveWorkflow::Perception)
+    );
+    assert!(new.iter().any(|item| item.workflow == LiveWorkflow::Audit));
+    assert!(
+        instance
+            .list_observations(owner, None, 16)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    new_proceed.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while instance
+        .list_observations(owner, None, 16)
+        .unwrap()
+        .items
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "replacement route did not commit"
+        );
+        thread::yield_now();
+    }
+    drop(lifecycle);
+    gateway.quiesce_owner(owner).unwrap();
 }
 
 fn window(name: &str, first: Option<&'static str>) -> Vec<(String, &'static str)> {

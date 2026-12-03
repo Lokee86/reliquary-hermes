@@ -21,6 +21,21 @@ impl Instance {
     pub fn principal(&self) -> &str {
         self.inner.principal()
     }
+
+    /// A read-only snapshot of live operations for an already-mounted owner.
+    pub fn live_status(
+        &self,
+        owner: OwnerId,
+        kind: OwnerKind,
+    ) -> Result<runtime::LiveStatusSnapshot, ProductError> {
+        self.require(match kind {
+            OwnerKind::Rel => OwnerGrant::OperateRel(owner),
+            OwnerKind::Phylactery => OwnerGrant::OperatePhylactery(owner),
+        })?;
+        Ok(self
+            .inner
+            .live_status(owner.into(), kind == OwnerKind::Rel)?)
+    }
     pub(crate) fn require(&self, grant: OwnerGrant) -> Result<(), ProductError> {
         self.inner.ensure_credential_active()?;
         if self.grants.contains(&grant) {

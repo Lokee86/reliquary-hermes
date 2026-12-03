@@ -172,6 +172,57 @@ fn held_insomnia_work_survives_reopen_until_explicit_retry() {
 }
 
 #[test]
+fn timed_retry_reopens_with_checkpoint_and_rejects_superseded_attempt() {
+    let path = Temp::new();
+    let id = EpisodeId([13; 32]);
+    let checkpoint = br#"{"candidates":[]}"#;
+    let token = {
+        let mut container = container(&path.0, 1);
+        let mut store = InsomniaStore::open(&container, [order(id)]).unwrap();
+        store
+            .queue(&mut container, order(id), InsomniaPriority::Live, 10)
+            .unwrap();
+        let token = store
+            .claim_next(&mut container, "first", 10, 2)
+            .unwrap()
+            .unwrap()
+            .lease_token
+            .unwrap();
+        store
+            .defer_unreconciled_attempt(
+                &mut container,
+                id,
+                token,
+                13,
+                20,
+                "retry".into(),
+                Some(checkpoint.to_vec()),
+            )
+            .unwrap();
+        token
+    };
+    let mut container = Container::open_writer(&path.0).unwrap();
+    let mut store = InsomniaStore::open(&container, [order(id)]).unwrap();
+    assert!(
+        store
+            .claim_next(&mut container, "second", 19, 100)
+            .unwrap()
+            .is_none()
+    );
+    let claim = store
+        .claim_next(&mut container, "second", 20, 100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.attempt_count, 2);
+    assert_eq!(claim.held_payload.as_deref(), Some(checkpoint.as_slice()));
+    assert!(matches!(
+        store.defer_unreconciled_attempt(&mut container, id, token, 21, 30, "retry".into(), None),
+        Err(InsomniaError::InvalidLease)
+    ));
+    assert_eq!(store.work(id), Some(&claim));
+}
+
+#[test]
 fn expired_claim_reuses_synced_model_checkpoint_after_reopen() {
     let path = Temp::new();
     let id = EpisodeId([10; 32]);

@@ -204,7 +204,7 @@ impl Instance {
         })
     }
 
-    fn publish_archive_vectors_for_scope(
+    pub(super) fn publish_archive_vectors_for_scope(
         &self,
         owner: OwnerId,
         import_id: Option<&str>,

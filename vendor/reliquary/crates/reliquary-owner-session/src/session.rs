@@ -8,7 +8,8 @@ use crate::records::{
 };
 use reliquary_archive::{Archive, EchoStore, Node};
 use reliquary_container::{
-    Container, ContainerError, ContainerIdentity, FileKind, LeasedFrameReader, WriterLeaseProof,
+    Container, ContainerError, ContainerIdentity, FileKind, LeasedFrameReader,
+    PassphraseProtection, ProtectedOwner, ProtectionKey, WriterLeaseProof,
 };
 use reliquary_ego_store::{
     EgoAnchor, EgoAnchorId, EgoError, EgoIdentity, EgoIdentityId, EgoPersonality, EgoStore,
@@ -80,6 +81,7 @@ pub enum OwnerSessionError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OwnerFailureKind {
     Io,
+    ProtectionRequired,
     UnsupportedFormat,
     WrongFileKind,
     Admission,
@@ -88,16 +90,29 @@ pub enum OwnerFailureKind {
 }
 
 impl OwnerSessionError {
+    pub fn is_processing_race(&self) -> bool {
+        matches!(
+            self,
+            Self::StaleDreamCut
+                | Self::ManagementStale
+                | Self::Insomnia(InsomniaError::InvalidLease)
+        )
+    }
+
     pub fn failure_kind(&self) -> OwnerFailureKind {
         match self {
             Self::WrongFileKind { .. } | Self::Container(ContainerError::WrongFileKind { .. }) => {
                 OwnerFailureKind::WrongFileKind
             }
             Self::Container(ContainerError::Io(_)) => OwnerFailureKind::Io,
+            Self::Container(ContainerError::ProtectionRequired) => {
+                OwnerFailureKind::ProtectionRequired
+            }
             Self::Container(
                 ContainerError::InvalidSignature
                 | ContainerError::UnsupportedFormatSignature
-                | ContainerError::UnsupportedVersion(_),
+                | ContainerError::UnsupportedVersion(_)
+                | ContainerError::UnsupportedProtectionVersion(_),
             ) => OwnerFailureKind::UnsupportedFormat,
             Self::Container(
                 ContainerError::WriterConflict | ContainerError::WriteRecoveryRequired,
@@ -929,6 +944,28 @@ impl RelSession {
 }
 common_reads!(RelSession, common);
 
+fn trace_full_replay<T>(
+    owner_kind: &'static str,
+    open: impl FnOnce() -> Result<T, OwnerSessionError>,
+) -> Result<T, OwnerSessionError> {
+    let started = std::time::Instant::now();
+    let result = open();
+    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    match &result {
+        Ok(_) => tracing::info!(
+            target: "reliquary::diagnostics", operation = "owner_open",
+            phase = "admission", outcome = "completed", owner_kind,
+            open_mode = "full_replay", elapsed_ms,
+        ),
+        Err(_) => tracing::warn!(
+            target: "reliquary::diagnostics", operation = "owner_open",
+            phase = "admission", outcome = "failed", owner_kind,
+            code = "admission_failed", elapsed_ms,
+        ),
+    }
+    result
+}
+
 impl PhySession {
     /// Replay PHY owner domains. This deliberately has no Archive, imported
     /// turn, or REL-only external-source API.
@@ -995,8 +1032,10 @@ impl PhySession {
         path: impl AsRef<Path>,
         expected: Option<[u8; 16]>,
     ) -> Result<Self, OwnerSessionError> {
-        let container = Container::open_read_only_for(path, FileKind::Phylactery, expected)?;
-        Self::open_current(&container)
+        trace_full_replay("phy", || {
+            let container = Container::open_read_only_for(path, FileKind::Phylactery, expected)?;
+            Self::open_current(&container)
+        })
     }
 
     #[cfg(feature = "d02-observation")]
@@ -1092,7 +1131,7 @@ pub use profile_repair::{
 pub use retired_profile_prune::{RetiredProfilePruneReport, prune_retired_profile_vectors_copy};
 pub use storage_reclamation::{StorageReclamationReport, reclaim_storage_copy};
 mod native_import;
-pub use native_import::InsomniaEpisodeStatus;
+pub use native_import::{ImportControlProgress, ImportRetryTarget, InsomniaEpisodeStatus};
 mod memory_retention;
 pub use memory_retention::{MemoryRetentionBinding, MemoryRetentionStatus};
 mod live_processing;
@@ -1112,6 +1151,7 @@ mod community_recompute;
 pub use community_recompute::{CommunityRecomputeCut, CommunityRecomputeInput};
 mod management;
 mod management_association;
+mod memory_routing;
 pub use management_association::MemoryAssociationCut;
 #[path = "session/user_memory.rs"]
 mod user_memory;
@@ -1147,6 +1187,7 @@ mod rel_writer;
 pub use management::{
     ManagementRead, RelConversationSummary, RelImportedSource, RelSourceTurn, RelTranscriptTurn,
 };
+pub use rel_writer::ProtectedCopyWitness;
 
 mod replay;
 mod validation;
@@ -1156,7 +1197,7 @@ mod dream_empty;
 mod dream_initial;
 mod dream_initial_replay;
 mod dream_population;
-pub use dream_initial::InitialDreamSnapshot;
+pub use dream_initial::{InitialDreamSnapshot, MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS};
 mod dream_group;
 mod dream_no_link;
 mod dream_supersession;

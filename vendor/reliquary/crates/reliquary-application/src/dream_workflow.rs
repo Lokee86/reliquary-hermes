@@ -1,11 +1,11 @@
 //! Owner-local, read-only Dream organization proposal preparation.
 
-use crate::EntityOwnerSession;
+use crate::{EntityOwnerSession, processing_plan::retry_model_decision};
 use reliquary_dream::{
-    DreamCandidateContexts, DreamClassifier, DreamMemory, DreamPairClassification,
-    DreamPairVerification, DreamRelationDirection, DreamRelationKind, DreamVerificationPolicy,
-    DreamVerificationVerdict, DreamVerifier, EvaluationPlan, MemoryFact, PairDecision,
-    PairDirection, PairRelation,
+    DreamCandidateContexts, DreamClassificationError, DreamClassifier, DreamMemory,
+    DreamPairClassification, DreamPairVerification, DreamRelationDirection, DreamRelationKind,
+    DreamVerificationError, DreamVerificationPolicy, DreamVerificationVerdict, DreamVerifier,
+    EvaluationPlan, MemoryFact, PairDecision, PairDirection, PairRelation,
 };
 use reliquary_owner_session::model::{
     MemoryBodyId, MemoryId, MemoryTemporalInference, NodeRef, PayloadState, Relation, RelationKind,
@@ -325,6 +325,16 @@ impl PreparedDreamOrganization {
         verifier: Option<&DreamVerifier<V>>,
         verification_policy: DreamVerificationPolicy,
     ) -> Result<DreamOrganizationDraft, DreamWorkflowError> {
+        self.evaluate_with_recovery(classifier, verifier, verification_policy, false)
+    }
+
+    pub(crate) fn evaluate_with_recovery<C: GeneralEndpoint, V: GeneralEndpoint>(
+        self,
+        classifier: &DreamClassifier<C>,
+        verifier: Option<&DreamVerifier<V>>,
+        verification_policy: DreamVerificationPolicy,
+        recover: bool,
+    ) -> Result<DreamOrganizationDraft, DreamWorkflowError> {
         let Self {
             owner_id,
             graph_version,
@@ -333,11 +343,29 @@ impl PreparedDreamOrganization {
             memories,
             set,
             existing_relations,
-            skipped,
+            mut skipped,
         } = self;
-        let classifications = classifier
-            .classify_candidates(&set)
-            .map_err(|error| DreamWorkflowError::Classifier(error.to_string()))?;
+        let mut classifications = Vec::new();
+        for candidate in &set.candidates {
+            let classify = || classifier.classify_pair(&set.source, candidate);
+            let result = if recover {
+                retry_model_decision(classify, |result| {
+                    matches!(result, Err(DreamClassificationError::InvalidOutput(_)))
+                })
+            } else {
+                classify()
+            };
+            match result {
+                Ok(classification) => classifications.push(classification),
+                Err(
+                    DreamClassificationError::InvalidOutput(_)
+                    | DreamClassificationError::Endpoint(
+                        reliquary_switchboard::GeneralEndpointError::InvalidResponse(_),
+                    ),
+                ) if recover => skipped.push(candidate.id),
+                Err(error) => return Err(DreamWorkflowError::Classifier(error.to_string())),
+            }
+        }
         let by_id: HashMap<_, _> = memories.iter().map(|memory| (memory.id, memory)).collect();
         let mut verifications = Vec::new();
         let mut accepted_decisions = Vec::new();
@@ -354,15 +382,41 @@ impl PreparedDreamOrganization {
                 let right = by_id
                     .get(&classification.b)
                     .ok_or(DreamWorkflowError::MemoryUnavailable(classification.b))?;
-                let Some(verification) = verifier
-                    .verify_if_required(verification_policy, classification, *left, *right)
-                    .map_err(|error| DreamWorkflowError::Verifier(error.to_string()))?
-                else {
-                    pending.push((classification.a, classification.b));
-                    continue;
+                let verify = || verifier.verify_pair(classification, *left, *right);
+                let result = if recover {
+                    retry_model_decision(verify, |result| match result {
+                        Ok(verification) => {
+                            verification.verdict == DreamVerificationVerdict::Uncertain
+                        }
+                        Err(error) => matches!(error, DreamVerificationError::InvalidOutput(_)),
+                    })
+                } else {
+                    verify()
+                };
+                let other = if classification.a == set.source.id {
+                    classification.b
+                } else {
+                    classification.a
+                };
+                let verification = match result {
+                    Ok(verification) => verification,
+                    Err(
+                        DreamVerificationError::InvalidOutput(_)
+                        | DreamVerificationError::Endpoint(
+                            reliquary_switchboard::GeneralEndpointError::InvalidResponse(_),
+                        ),
+                    ) if recover => {
+                        skipped.push(other);
+                        continue;
+                    }
+                    Err(error) => return Err(DreamWorkflowError::Verifier(error.to_string())),
                 };
                 if verification.verdict == DreamVerificationVerdict::Uncertain {
-                    pending.push((classification.a, classification.b));
+                    if recover {
+                        skipped.push(other);
+                    } else {
+                        pending.push((classification.a, classification.b));
+                    }
                 }
                 let accepted = verification.verdict == DreamVerificationVerdict::Accept;
                 verifications.push(verification);

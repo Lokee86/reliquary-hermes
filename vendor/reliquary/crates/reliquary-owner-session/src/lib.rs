@@ -4,6 +4,9 @@
 //! accepted Episodes are derived from durable owners; Dream first-cycle
 //! populations still require externally supplied admission evidence.
 
+pub use reliquary_container::{
+    PassphraseProtection, ProtectedOwner, ProtectionKey, ProtectionMode,
+};
 pub use reliquary_ego_store::{
     EgoAnchor, EgoAnchorId, EgoAnchorPriority, EgoCitation, EgoCompletion, EgoEmbedding,
     EgoIdentity, EgoIdentityId, EgoIdentitySelection, EgoItemChange, EgoParagraph,
@@ -33,17 +36,22 @@ pub use reliquary_insomnia_store::MAX_HELD_PAYLOAD_BYTES as MAX_INSOMNIA_CHECKPO
 pub use reliquary_insomnia_store::{
     CompletionCheck, InsomniaLeaseToken, InsomniaWorkState, MemoryRetention, RetainedMemory,
 };
+pub use session::ProtectedCopyWitness;
 pub use session::{
     CommunityRecomputeCut, CommunityRecomputeInput, MemoryRetentionBinding, MemoryRetentionStatus,
 };
-pub use session::{CompletedImportExtraction, InsomniaEpisodeStatus, LiveExtractionOutput};
+pub use session::{
+    CompletedImportExtraction, ImportControlProgress, ImportRetryTarget, InsomniaEpisodeStatus,
+    LiveExtractionOutput,
+};
 pub use session::{
     DreamBatchCut, DreamCandidatePool, DreamLifecyclePublication, DreamPairPublication,
-    InitialDreamSnapshot, NativeImportFreshnessInput, NativeImportHistoricalEvent,
-    NativeImportMemoryAvailability, NativeImportRetainedEvent, OwnerFailureKind, OwnerScope,
-    OwnerSessionError, PhySession, PhyWriter, PrunedOwnerCopyReport, RelInsomniaClaimInput,
-    RelRetrievalMemory, RelRetrievalSnapshot, RelSession, RelWriter, RoutedUserMemoryProof,
-    RoutedUserMemoryReceipt, promote_terminal_memory_copy, prune_terminal_memory_copy,
+    InitialDreamSnapshot, MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS, NativeImportFreshnessInput,
+    NativeImportHistoricalEvent, NativeImportMemoryAvailability, NativeImportRetainedEvent,
+    OwnerFailureKind, OwnerScope, OwnerSessionError, PhySession, PhyWriter, PrunedOwnerCopyReport,
+    RelInsomniaClaimInput, RelRetrievalMemory, RelRetrievalSnapshot, RelSession, RelWriter,
+    RoutedUserMemoryProof, RoutedUserMemoryReceipt, promote_terminal_memory_copy,
+    prune_terminal_memory_copy,
 };
 pub use session::{
     FreshHistoryArchive, FreshHistoryFreshness, FreshHistoryIdentity, FreshHistoryLineage,

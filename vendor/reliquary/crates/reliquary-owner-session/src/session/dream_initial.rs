@@ -3,6 +3,9 @@ use super::*;
 use crate::records::dream_empty::InitialDreamSettlement;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Maximum recipient count in a published first-cycle Dream Freshness settlement.
+pub const MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS: usize = 64;
+
 /// Selected immutable facts for Application's pure Freshness evaluator.
 #[derive(Clone, Debug)]
 pub struct InitialDreamSnapshot {
@@ -64,7 +67,7 @@ pub(super) fn validate_effects(
             Err(OwnerSessionError::StaleDreamCut)
         };
     };
-    if effects.len() > 64
+    if effects.len() > MAX_INITIAL_DREAM_FRESHNESS_RECIPIENTS
         || record.credit_roots.is_empty() != effects.is_empty()
         || effects.contains_key(&record.source)
         || record

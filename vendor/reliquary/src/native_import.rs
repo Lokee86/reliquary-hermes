@@ -132,13 +132,15 @@ impl Instance {
         turn_key: [u8; 32],
         phy: Option<OwnerId>,
     ) -> Result<MemoryRetentionBinding, ProductError> {
-        self.require(OwnerGrant::OperateRel(owner))?;
-        if let Some(phy) = phy {
-            self.require(OwnerGrant::OperatePhylactery(phy))?;
-        }
-        Ok(self
-            .inner
-            .prepare_memory_retention(owner.into(), turn_key, phy.map(Into::into))?)
+        crate::error::observe("create_memory", "prepare", || {
+            self.require(OwnerGrant::OperateRel(owner))?;
+            if let Some(phy) = phy {
+                self.require(OwnerGrant::OperatePhylactery(phy))?;
+            }
+            Ok(self
+                .inner
+                .prepare_memory_retention(owner.into(), turn_key, phy.map(Into::into))?)
+        })
     }
 
     /// Request retention of the authenticated native user turn committed on this branch.
@@ -150,17 +152,19 @@ impl Instance {
         branch: &str,
         node: &str,
     ) -> Result<(), ProductError> {
-        self.require(OwnerGrant::OperateRel(owner))?;
-        if let Some(phy) = binding.phy.map(OwnerId::from_bytes) {
-            self.require(OwnerGrant::OperatePhylactery(phy))?;
-        }
-        Ok(self.inner.admit_native_memory_retention(
-            owner.into(),
-            binding,
-            conversation,
-            branch,
-            node,
-        )?)
+        crate::error::observe("create_memory", "admission", || {
+            self.require(OwnerGrant::OperateRel(owner))?;
+            if let Some(phy) = binding.phy.map(OwnerId::from_bytes) {
+                self.require(OwnerGrant::OperatePhylactery(phy))?;
+            }
+            Ok(self.inner.admit_native_memory_retention(
+                owner.into(),
+                binding,
+                conversation,
+                branch,
+                node,
+            )?)
+        })
     }
 
     /// Reopen the outcome for the original principal while its evidence is eligible.

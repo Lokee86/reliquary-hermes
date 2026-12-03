@@ -48,6 +48,7 @@ impl ContributionWork {
 
 pub enum ContributionFailure {
     MalformedReply,
+    Inference(reliquary_switchboard::RuntimeEndpointFailure),
     Owner(OwnerSessionError),
 }
 
@@ -492,6 +493,9 @@ pub fn evaluate_contribution(
             )
             .map_err(|error| match error {
                 NativeDecisionError::InvalidReply(_) => ContributionFailure::MalformedReply,
+                NativeDecisionError::Endpoint(error) => {
+                    ContributionFailure::Inference((&error).into())
+                }
                 _ => {
                     OwnerSessionError::Record("Perception contribution decision unavailable".into())
                         .into()

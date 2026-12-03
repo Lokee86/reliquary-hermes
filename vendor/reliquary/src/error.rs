@@ -1,10 +1,13 @@
-use crate::ExternalSourceError;
+use crate::{
+    ExternalSourceError,
+    diagnostics::{DiagnosticCode, DiagnosticDetail},
+};
 use reliquary_owner_session::{OwnerFailureKind, OwnerSessionError};
 use reliquary_runtime_gateway::GatewayError;
 use serde::Serialize;
-use std::{fmt, io};
+use std::{fmt, io, time::Instant};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProductErrorKind {
     WrongFormat,
@@ -27,6 +30,7 @@ pub enum ProductErrorKind {
 pub struct ProductError {
     kind: ProductErrorKind,
     message: String,
+    diagnostic: Option<DiagnosticDetail>,
 }
 
 impl ProductError {
@@ -34,6 +38,7 @@ impl ProductError {
         Self {
             kind,
             message: message.into(),
+            diagnostic: None,
         }
     }
     pub fn kind(&self) -> ProductErrorKind {
@@ -42,9 +47,64 @@ impl ProductError {
     pub fn message(&self) -> &str {
         &self.message
     }
+    /// Content-free diagnostic detail for covered runtime failures.
+    pub fn diagnostic(&self) -> Option<&DiagnosticDetail> {
+        self.diagnostic.as_ref()
+    }
+
+    pub(crate) fn with_diagnostic(mut self, diagnostic: DiagnosticDetail) -> Self {
+        self.diagnostic = Some(diagnostic);
+        self
+    }
+
+    /// Return the recorded diagnostic or project a safe summary from the kind.
+    /// A fallback uses the current operation reference if one is bound.
+    pub fn safe_diagnostic(&self) -> DiagnosticDetail {
+        self.diagnostic.unwrap_or_else(|| self.kind.diagnostic())
+    }
+
+    pub(crate) fn diagnosed(mut self) -> Self {
+        self.diagnostic = Some(self.safe_diagnostic());
+        self
+    }
+
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::new(ProductErrorKind::InvalidInput, message)
     }
+}
+
+pub(crate) fn observe<T>(
+    operation: &'static str,
+    phase: &'static str,
+    run: impl FnOnce() -> Result<T, ProductError>,
+) -> Result<T, ProductError> {
+    use crate::diagnostics::{self, OperationReference, with_operation_reference};
+    with_operation_reference(OperationReference::current_or_new(), || {
+        let started = Instant::now();
+        match run() {
+            Ok(value) => {
+                diagnostics::report_completed(operation, phase, started.elapsed());
+                Ok(value)
+            }
+            Err(error) => Err(report_failure(operation, phase, error, started)),
+        }
+    })
+}
+
+pub(crate) fn report_failure(
+    operation: &'static str,
+    phase: &'static str,
+    error: ProductError,
+    started: Instant,
+) -> ProductError {
+    let error = error.diagnosed();
+    crate::diagnostics::report_failed_attempt(
+        operation,
+        phase,
+        &error.safe_diagnostic(),
+        started.elapsed(),
+    );
+    error
 }
 
 impl fmt::Display for ProductError {
@@ -53,6 +113,28 @@ impl fmt::Display for ProductError {
     }
 }
 impl std::error::Error for ProductError {}
+
+impl ProductErrorKind {
+    fn diagnostic(self) -> DiagnosticDetail {
+        let code = match self {
+            Self::WrongFormat => DiagnosticCode::WrongFormat,
+            Self::Admission => DiagnosticCode::OwnerAdmission,
+            Self::Unauthorized => DiagnosticCode::AuthorizationDenied,
+            Self::Revoked => DiagnosticCode::AuthorizationRevoked,
+            Self::Unavailable => DiagnosticCode::HostUnavailable,
+            Self::Unsupported => DiagnosticCode::Unsupported,
+            Self::Stale => DiagnosticCode::StaleCut,
+            Self::Conflict => DiagnosticCode::Conflict,
+            Self::WriterUnavailable => DiagnosticCode::WriterUnavailable,
+            Self::PublicationCollision => DiagnosticCode::PublicationCollision,
+            Self::Io => DiagnosticCode::Io,
+            Self::Verification => DiagnosticCode::Verification,
+            Self::InvalidInput => DiagnosticCode::InvalidInput,
+            Self::TemporalQueryRequired => DiagnosticCode::TemporalQueryRequired,
+        };
+        DiagnosticDetail::new(code)
+    }
+}
 
 fn owner_kind(error: &OwnerSessionError) -> ProductErrorKind {
     match error {
@@ -66,6 +148,7 @@ fn owner_kind(error: &OwnerSessionError) -> ProductErrorKind {
             ProductErrorKind::WrongFormat
         }
         OwnerFailureKind::Admission => ProductErrorKind::Admission,
+        OwnerFailureKind::ProtectionRequired => ProductErrorKind::Unauthorized,
         OwnerFailureKind::WriterConflict => ProductErrorKind::WriterUnavailable,
         OwnerFailureKind::Io => ProductErrorKind::Io,
         OwnerFailureKind::Corruption => ProductErrorKind::Verification,
@@ -74,7 +157,8 @@ fn owner_kind(error: &OwnerSessionError) -> ProductErrorKind {
 
 impl From<OwnerSessionError> for ProductError {
     fn from(error: OwnerSessionError) -> Self {
-        Self::new(owner_kind(&error), error.to_string())
+        let kind = owner_kind(&error);
+        Self::new(kind, error.to_string()).with_diagnostic(kind.diagnostic())
     }
 }
 
@@ -138,12 +222,29 @@ impl From<GatewayError> for ProductError {
             | GatewayError::InvalidPreparedRetrieval => ProductErrorKind::InvalidInput,
             _ => ProductErrorKind::Verification,
         };
-        Self::new(kind, error.to_string())
+        let diagnostic = match &error {
+            GatewayError::PerceptionInference { failure, .. } => {
+                DiagnosticDetail::inference(*failure)
+            }
+            GatewayError::HostStatusUnknown => {
+                DiagnosticDetail::new(DiagnosticCode::DeliveryUnconfirmed)
+            }
+            GatewayError::ExternalSource(ExternalSourceError::TemporalDecisionBackpressure {
+                retry_after_ns,
+            }) => DiagnosticDetail::inference(
+                reliquary_switchboard::RuntimeEndpointFailure::Backpressure {
+                    retry_after: retry_after_ns.map(std::time::Duration::from_nanos),
+                },
+            ),
+            _ => kind.diagnostic(),
+        };
+        Self::new(kind, error.to_string()).with_diagnostic(diagnostic)
     }
 }
 
 impl From<io::Error> for ProductError {
     fn from(error: io::Error) -> Self {
         Self::new(ProductErrorKind::Io, error.to_string())
+            .with_diagnostic(ProductErrorKind::Io.diagnostic())
     }
 }

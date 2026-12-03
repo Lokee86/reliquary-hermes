@@ -24,7 +24,7 @@ pub use retained::{
 pub use archive::{
     Archive, ArchiveReplayFrame, ArchiveSearchResult, ImportReceiptIdentity, ImportedTurnReference,
     MAX_EVIDENCE_RESULT_BYTES, MAX_EVIDENCE_SEARCH_BYTES, MAX_EVIDENCE_SEARCH_RESULTS,
-    MAX_EVIDENCE_SEARCH_SCAN, MAX_EVIDENCE_TURNS,
+    MAX_EVIDENCE_SEARCH_SCAN, MAX_EVIDENCE_TURNS, MAX_IMPORT_TURN_BYTES,
 };
 pub use echo_model::{EchoError, EchoEvent, EchoEventKind};
 pub use echo_store::EchoStore;

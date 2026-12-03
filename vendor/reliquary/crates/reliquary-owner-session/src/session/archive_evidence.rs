@@ -16,18 +16,13 @@ impl RelSession {
             .map_err(OwnerSessionError::Archive)
     }
 
-    /// Read a complete accepted Episode only when it fits the bounded evidence
-    /// contract. Oversized ranges fail instead of returning a misleading prefix.
+    /// Read the complete accepted Insomnia Episode within its evidence budget.
     pub fn archive_evidence_episode(
         &self,
         id: reliquary_archive::EpisodeId,
     ) -> Result<Option<Vec<reliquary_archive::ResolvedTurn>>, OwnerSessionError> {
         self.archive
-            .bounded_episode_turns(
-                id,
-                reliquary_archive::MAX_EVIDENCE_TURNS,
-                reliquary_archive::MAX_EVIDENCE_RESULT_BYTES,
-            )
+            .insomnia_episode_turns(id)
             .map_err(OwnerSessionError::Archive)
     }
 

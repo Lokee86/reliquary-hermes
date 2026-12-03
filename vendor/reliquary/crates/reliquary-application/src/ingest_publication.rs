@@ -156,15 +156,19 @@ pub fn prepare_routed_user_proofs(
     principal: &str,
 ) -> Result<Vec<RoutedUserMemoryProof>, IngestPublicationError> {
     validate_prepared_episode(rel, prepared)?;
+    let turns = rel
+        .archive_evidence_episode(prepared.episode_id())
+        .map_err(|error| IngestPublicationError::OwnerSession(error.to_string()))?
+        .ok_or(IngestPublicationError::MissingSourceTurn)?;
     let mut ids = HashSet::new();
     prepared
         .user_memories()
         .map(|candidate| {
-            let turn = rel
-                .archive_evidence_turn(prepared.conversation_id(), &candidate.source_node_id)
-                .map_err(|error| IngestPublicationError::OwnerSession(error.to_string()))?
+            let turn = turns
+                .iter()
+                .find(|turn| turn.node_id == candidate.source_node_id)
                 .ok_or(IngestPublicationError::MissingSourceTurn)?;
-            let draft = prepare_routed_user_memory(rel, prepared, candidate, &turn, principal)?;
+            let draft = prepare_routed_user_memory(rel, prepared, candidate, turn, principal)?;
             if !ids.insert(memory_id(&draft.mutation_id)) {
                 return Err(IngestPublicationError::InvalidMetadata(
                     "duplicate routed Memory identity",

@@ -154,6 +154,36 @@ impl Instance {
         .map_err(management_error)
     }
 
+    pub fn management_save_timed_memory_at_cut(
+        &self,
+        owner: OwnerId,
+        private: bool,
+        expected: reliquary_application::inspection::InspectionCut,
+        request: CreateMemoryRequest,
+    ) -> Result<CreateMemoryReceipt, GatewayError> {
+        if private {
+            self.with_entity_phy_writer(owner, |writer| {
+                reliquary_application::create_timed_phy_memory_at_cut(
+                    writer,
+                    self.principal(),
+                    expected,
+                    request,
+                )
+            })?
+            .map_err(management_error)
+        } else {
+            self.with_rel_writer(owner, |writer| {
+                reliquary_application::create_timed_rel_memory_at_cut(
+                    writer,
+                    self.principal(),
+                    expected,
+                    request,
+                )
+            })?
+            .map_err(management_error)
+        }
+    }
+
     pub fn management_change_memory_association(
         &self,
         owner: OwnerId,

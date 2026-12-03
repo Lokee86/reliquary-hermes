@@ -2,7 +2,7 @@ use super::*;
 use crate::session::archive_lexical::{ArchiveLexicalIndexPublication, StoredArchiveLexicalIndex};
 use reliquary_archive::{
     ArchiveError, Fragment, FragmentId, FragmentLexicalIndex, FragmentLexicalIndexStats,
-    LexicalMatchCounts,
+    LexicalMatchCounts, ResolvedTurn,
 };
 use sha2::{Digest, Sha256};
 use std::sync::{Mutex, PoisonError};
@@ -185,6 +185,36 @@ impl ArchiveHybridView {
 }
 
 impl RelSession {
+    /// Resolve one accepted fragment at its source cut, including passage bounds.
+    pub fn archive_fragment_evidence(
+        &self,
+        id: [u8; 32],
+        source_archive_version: u64,
+    ) -> Result<Option<(&str, Vec<ResolvedTurn>)>, OwnerSessionError> {
+        if source_archive_version > self.archive_version() {
+            return Ok(None);
+        }
+        let Some((fragment, _)) = self
+            .archive
+            .fragment_vector_source(FragmentId(id), source_archive_version)
+        else {
+            return Ok(None);
+        };
+        if self.archive_source_range_removed(
+            &fragment.conversation_id,
+            &fragment.start_node_id,
+            &fragment.end_node_id,
+            source_archive_version,
+        ) {
+            return Ok(None);
+        }
+        match self.archive.bounded_fragment_turns(fragment) {
+            Ok(turns) => Ok(Some((&fragment.conversation_id, turns))),
+            Err(ArchiveError::MissingContent | ArchiveError::EvidenceLimitExceeded) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Capture exact readable paths only for a temporal request.
     pub fn archive_temporal_hybrid_view(
         &self,

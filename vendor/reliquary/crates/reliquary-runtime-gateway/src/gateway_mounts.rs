@@ -158,13 +158,9 @@ impl Gateway {
                 (session.owner_id(), MountedOwner::Rel(Arc::new(session)))
             }
             WritableRel => {
-                let writer = RelWriter::open_path_for_owner(path, expected)?;
-                (
-                    writer.owner_id(),
-                    MountedOwner::RelWriter(Arc::new(MountedRelWriter {
-                        writer: std::sync::Mutex::new(writer),
-                    })),
-                )
+                return Ok(Self::prepared_rel_writer(RelWriter::open_path_for_owner(
+                    path, expected,
+                )?));
             }
             ReadOnlyPhy => {
                 let session = PhySession::open_path_for_owner(path, expected)?;
@@ -195,6 +191,34 @@ impl Gateway {
             owner: OwnerId(owner),
             state,
         })
+    }
+
+    /// Admit an encrypted owner with a key supplied by its unlock path.
+    pub fn prepare_protected_rel_mount(
+        path: impl AsRef<Path>,
+        owner: reliquary_owner_session::ProtectedOwner,
+        key: &reliquary_owner_session::ProtectionKey,
+        writable: bool,
+    ) -> Result<PreparedOwnerMount, GatewayError> {
+        if writable {
+            return Ok(Self::prepared_rel_writer(RelWriter::open_protected_path(
+                path, owner, key,
+            )?));
+        }
+        let session = RelSession::open_protected_path(path, owner, key)?;
+        Ok(PreparedOwnerMount {
+            owner: OwnerId(session.owner_id()),
+            state: MountedOwner::Rel(Arc::new(session)),
+        })
+    }
+
+    fn prepared_rel_writer(writer: RelWriter) -> PreparedOwnerMount {
+        PreparedOwnerMount {
+            owner: OwnerId(writer.owner_id()),
+            state: MountedOwner::RelWriter(Arc::new(MountedRelWriter {
+                writer: Mutex::new(writer),
+            })),
+        }
     }
 
     pub fn install_owner_mount(
@@ -252,6 +276,7 @@ impl Gateway {
         owners
             .remove(&owner)
             .ok_or(GatewayError::UnknownOwner(owner))?;
+        self.live_status.unmount(owner);
         Ok(())
     }
 
@@ -281,12 +306,14 @@ impl Gateway {
         Ok(Instance {
             credential_publication: Arc::clone(&self.credential_publication),
             owners: Arc::clone(&self.owners),
+            live_status: Arc::clone(&self.live_status),
             rel_topology: Arc::clone(&self.rel_topology),
             principal: Arc::from(principal),
             instance_id: Uuid::new_v4(),
             rel_grants: Arc::new(rel_grants),
             phy_grants: Arc::new(phy_grants),
             credential_active,
+            processing_publication: None,
         })
     }
 
@@ -354,6 +381,7 @@ impl Gateway {
             return Err(GatewayError::DuplicateOwner(owner));
         }
         owners.insert(owner, mounted);
+        self.live_status.mount(owner);
         Ok(())
     }
 }

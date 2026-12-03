@@ -1,8 +1,8 @@
 //! Verification of an admitted physical prefix and its append-only suffix.
 
 use super::{
-    Container, ContainerError, ContainerIdentity, FileKind, FormatVersion, HEADER_LEN, Mode,
-    PhysicalClock, PositionedFile,
+    CheckpointProtection, Container, ContainerError, ContainerIdentity, FileKind, FormatVersion,
+    HEADER_LEN, Mode, PhysicalClock, ProtectedOwner, ProtectionKey,
 };
 use blake3::Hasher;
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,10 @@ impl LeasedContainer {
         self.extent
     }
 
+    pub fn checkpoint_protection(&self) -> Option<&CheckpointProtection> {
+        self.container.checkpoint_protection()
+    }
+
     /// A supplied checkpoint must have passed its private cache integrity and
     /// schema checks. An unusable physical prefix restarts validation at the
     /// native header with the same lease.
@@ -153,8 +157,23 @@ impl Container {
         Ok(LeasedContainer { container, extent })
     }
 
+    pub fn prepare_protected_checkpoint_open(
+        path: impl AsRef<Path>,
+        writable: bool,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<LeasedContainer, ContainerError> {
+        let mode = if writable { Mode::Write } else { Mode::Read };
+        let container = Self::open_protected_leased(path.as_ref(), mode, owner, key)?;
+        let extent = container.extent()?;
+        Ok(LeasedContainer { container, extent })
+    }
+
     pub fn extent(&self) -> Result<u64, ContainerError> {
-        Ok(self.file.metadata()?.len())
+        match &self.protection {
+            Some(stream) => Ok(stream.extent(&self.file)?),
+            None => Ok(self.file.metadata()?.len()),
+        }
     }
 
     pub fn require_extent(&self, extent: u64) -> Result<(), ContainerError> {
@@ -176,7 +195,13 @@ impl Container {
         clock: PhysicalClock,
     ) -> Result<(), ContainerError> {
         self.validate_and_rebuild_clock_from(offset, extent, clock)?;
-        self.require_extent(extent)
+        self.require_extent(extent)?;
+        if let Some(stream) = &self.protection
+            && stream.has_torn_suffix()?
+        {
+            return Err(ContainerError::RepairRequired { valid_end: extent });
+        }
+        Ok(())
     }
 
     /// Capture a synced, semantically admitted cut. Reuse hash state only if
@@ -230,10 +255,7 @@ impl Container {
         if offset == end {
             return Ok(hash);
         }
-        let mut file = PositionedFile {
-            file: self.file.try_clone()?,
-            offset,
-        };
+        let mut file = self.owner_stream_from(offset)?;
         let mut remaining = end - offset;
         let mut bytes = vec![0; HASH_BUFFER_SIZE.min(remaining.try_into().unwrap_or(usize::MAX))];
         while remaining > 0 {

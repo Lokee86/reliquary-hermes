@@ -45,7 +45,7 @@ fn commit(
         || text.get(request.key.start_byte as usize..request.key.end_byte as usize)
             != Some(request.surface.as_str())
     {
-        return Err(OwnerSessionError::Record("mention source changed".into()));
+        return Err(OwnerSessionError::ManagementStale);
     }
 
     if let Some((kind, summary)) = request.new_entity.take() {
@@ -98,9 +98,7 @@ fn commit(
                     return Ok(current.clone());
                 }
             }
-            return Err(OwnerSessionError::Record(
-                "mention revision changed before Entity creation".into(),
-            ));
+            return Err(OwnerSessionError::ManagementStale);
         }
         if actual == u32::MAX
             || existing.is_some_and(|value| value.updated_at_ns > request.updated_at_ns)
@@ -117,9 +115,7 @@ fn commit(
                     .chain(&entity.aliases)
                     .any(|name| normalize_surface(name) == normalized)
         }) {
-            return Err(OwnerSessionError::Record(
-                "matching Entity appeared before creation".into(),
-            ));
+            return Err(OwnerSessionError::ManagementConflict);
         }
         let entity = common.perception.publish_entity(
             container,

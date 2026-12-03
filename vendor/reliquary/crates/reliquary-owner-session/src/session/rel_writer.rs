@@ -2,6 +2,25 @@ use super::*;
 
 mod archive_import;
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProtectedCopyWitness {
+    pub owner_id: [u8; 16],
+    pub logical_extent: u64,
+    pub digest: [u8; 32],
+}
+
+/// Lease-bound plan for repairing one REL tail.
+pub struct PreparedRelTailRepair {
+    container: Container,
+    plan: reliquary_container::TailRepairPlan,
+}
+
+impl PreparedRelTailRepair {
+    pub fn apply(mut self) -> Result<(), OwnerSessionError> {
+        Ok(self.container.repair_incomplete_tail(self.plan)?)
+    }
+}
+
 impl Drop for RelWriter {
     fn drop(&mut self) {
         if let Some(checkpoint) = &mut self.checkpoint {
@@ -70,9 +89,37 @@ impl RelWriter {
         scope: reliquary_container::ReliquaryScope,
         owner_id: [u8; 16],
     ) -> Result<Self, OwnerSessionError> {
-        let mut container = Container::create(path, ContainerIdentity::reliquary(scope), owner_id)?;
+        let container = Container::create(path, ContainerIdentity::reliquary(scope), owner_id)?;
+        Self::initialize(container)
+    }
+
+    pub fn create_protected_path(
+        path: impl AsRef<Path>,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<Self, OwnerSessionError> {
+        Self::initialize(Container::create_protected_rel(
+            path,
+            reliquary_container::ReliquaryScope::Unspecified,
+            owner,
+            key,
+        )?)
+    }
+
+    pub fn create_passphrase_path(
+        path: impl AsRef<Path>,
+        protection: &PassphraseProtection,
+    ) -> Result<Self, OwnerSessionError> {
+        Self::initialize(Container::create_passphrase_rel(
+            path,
+            reliquary_container::ReliquaryScope::Unspecified,
+            protection,
+        )?)
+    }
+
+    fn initialize(mut container: Container) -> Result<Self, OwnerSessionError> {
         super::create::initialize_owner(&mut container)?;
-        let admission = GraphAdmission::for_replay(owner_id, [], [], [], [], []);
+        let admission = GraphAdmission::for_replay(container.owner_id(), [], [], [], [], []);
         let session = RelSession::open(&container, &admission, [], [])?;
         Ok(Self {
             container,
@@ -121,6 +168,132 @@ impl RelWriter {
             session,
             checkpoint,
             verified_dream_import: None,
+        })
+    }
+
+    pub fn open_protected_path(
+        path: impl AsRef<Path>,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<Self, OwnerSessionError> {
+        let (container, session, checkpoint) =
+            super::checkpoint::open_protected(path.as_ref(), true, owner, key)?;
+        Ok(Self {
+            container,
+            session,
+            checkpoint,
+            verified_dream_import: None,
+        })
+    }
+
+    /// Authenticate the protected stream and plan truncation of a torn append.
+    pub fn prepare_protected_tail_repair(
+        path: impl AsRef<Path>,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<Option<PreparedRelTailRepair>, OwnerSessionError> {
+        Self::prepare_tail_repair(Container::open_protected_for_repair(path, owner, key)?)
+    }
+
+    pub fn prepare_plain_tail_repair(
+        path: impl AsRef<Path>,
+        owner: [u8; 16],
+    ) -> Result<Option<PreparedRelTailRepair>, OwnerSessionError> {
+        let container = Container::open_for_repair(path, FileKind::Reliquary)?;
+        if container.owner_id() != owner {
+            return Err(ContainerError::WrongOwner.into());
+        }
+        Self::prepare_tail_repair(container)
+    }
+
+    fn prepare_tail_repair(
+        mut container: Container,
+    ) -> Result<Option<PreparedRelTailRepair>, OwnerSessionError> {
+        Ok(container
+            .plan_tail_repair()?
+            .map(|plan| PreparedRelTailRepair { container, plan }))
+    }
+
+    /// Capture the current logical stream witness under the existing writer lease.
+    pub fn protected_source_witness(&self) -> Result<ProtectedCopyWitness, OwnerSessionError> {
+        self.session.ensure_write_certain()?;
+        let (source, _) = self.container.capture_checkpoint(None)?;
+        Ok(ProtectedCopyWitness {
+            owner_id: source.owner_id,
+            logical_extent: source.covered_end,
+            digest: source.digest,
+        })
+    }
+
+    /// Seal an exact logical copy while the current owner is write leased.
+    /// The service selects the destination only after verifying this witness.
+    pub fn write_protected_copy(
+        &self,
+        destination: impl AsRef<Path>,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<ProtectedCopyWitness, OwnerSessionError> {
+        let source = self.protected_source_witness()?;
+        self.container
+            .copy_to_protected(destination.as_ref(), owner, key)?;
+        Self::verify_copy_witness(destination, owner, key, source)
+    }
+
+    pub fn write_passphrase_copy(
+        &self,
+        destination: impl AsRef<Path>,
+        protection: &PassphraseProtection,
+    ) -> Result<ProtectedCopyWitness, OwnerSessionError> {
+        let source = self.protected_source_witness()?;
+        self.container
+            .copy_to_passphrase(&destination, protection)?;
+        Self::verify_copy_witness(destination, protection.owner(), protection.key(), source)
+    }
+
+    fn verify_copy_witness(
+        destination: impl AsRef<Path>,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+        source: ProtectedCopyWitness,
+    ) -> Result<ProtectedCopyWitness, OwnerSessionError> {
+        let witness = Self::verify_protected_copy(destination, owner, key)?;
+        if witness != source {
+            return Err(OwnerSessionError::Record(
+                "protected conversion changed the logical owner stream".into(),
+            ));
+        }
+        Ok(witness)
+    }
+
+    /// Reopen a staged destination, validate its semantic history, and hash
+    /// the admitted logical stream without exporting its plaintext.
+    pub fn verify_protected_copy(
+        path: impl AsRef<Path>,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<ProtectedCopyWitness, OwnerSessionError> {
+        let (container, _) =
+            Container::prepare_protected_checkpoint_open(path, true, owner, key)?.finish(None)?;
+        Self::verify_copy(&container)
+    }
+
+    pub fn verify_plain_copy(
+        path: impl AsRef<Path>,
+        owner: [u8; 16],
+    ) -> Result<ProtectedCopyWitness, OwnerSessionError> {
+        let (container, _) =
+            Container::prepare_checkpoint_open(path, true, FileKind::Reliquary, Some(owner))?
+                .finish(None)?;
+        Self::verify_copy(&container)
+    }
+
+    fn verify_copy(container: &Container) -> Result<ProtectedCopyWitness, OwnerSessionError> {
+        RelSession::open_leased_current(container)?;
+        let (physical, _) = container.capture_checkpoint(None)?;
+        Ok(ProtectedCopyWitness {
+            owner_id: physical.owner_id,
+            logical_extent: physical.covered_end,
+            digest: physical.digest,
         })
     }
 
@@ -470,6 +643,44 @@ impl RelWriter {
     ) -> Result<InsomniaWork, OwnerSessionError> {
         self.ensure_write_ready()?;
         self.checkpoint_scoped_insomnia_claim(claim, checkpointed_at_ns, payload)
+    }
+
+    pub fn defer_insomnia_claim(
+        &mut self,
+        import_id: Option<&str>,
+        claim: &RelInsomniaClaimInput,
+        now: i64,
+        retry: i64,
+        reason: String,
+        payload: Option<Vec<u8>>,
+    ) -> Result<InsomniaWork, OwnerSessionError> {
+        if let Some(import_id) = import_id {
+            self.ensure_import_scope(import_id)?;
+            self.validate_import_episode_identity(import_id, claim.episode.id)?;
+        } else {
+            self.ensure_write_ready()?;
+            if claim.episode.origin != reliquary_archive::EpisodeOrigin::Live {
+                return Err(OwnerSessionError::Insomnia(
+                    InsomniaError::UnacceptedEpisode,
+                ));
+            }
+        }
+        if claim.owner_id != self.owner_id() || claim.work.episode_id.0 != claim.episode.id.0 {
+            return Err(OwnerSessionError::Insomnia(
+                InsomniaError::UnacceptedEpisode,
+            ));
+        }
+        let token = claim.work.lease_token.ok_or(InsomniaError::InvalidLease)?;
+        let result = self.session.insomnia.defer_unreconciled_attempt(
+            &mut self.container,
+            claim.work.episode_id,
+            token,
+            now,
+            retry,
+            reason,
+            payload,
+        );
+        self.finish_insomnia_write(result)
     }
 
     pub(super) fn checkpoint_scoped_insomnia_claim(

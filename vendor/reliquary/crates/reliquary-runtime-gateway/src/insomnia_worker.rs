@@ -181,15 +181,37 @@ fn worker_loop(
                 continue;
             }
         };
-        let _ = processing::process_claim(
-            &instance,
-            owner,
-            &endpoint,
-            config.destination_phy_owner,
-            claim,
-            None,
-            None,
-        );
+        let operation = if claim.work.retention.is_some() {
+            "create_memory"
+        } else {
+            "insomnia"
+        };
+        use crate::diagnostics::{
+            self, DiagnosticCode, DiagnosticDetail, OperationReference, with_operation_reference,
+        };
+        with_operation_reference(OperationReference::new(), || {
+            let result = processing::process_claim(
+                &instance,
+                owner,
+                &endpoint,
+                config.destination_phy_owner,
+                claim,
+                None,
+                None,
+            );
+            if let Ok(processing::ClaimOutcome::ProviderPaused(delay)) = result {
+                wait(&control, delay);
+            } else if let Ok(processing::ClaimOutcome::ProviderBlocked) = result {
+                control.stopped.store(true, Ordering::Release);
+                control.wait.1.notify_all();
+            } else if result.is_err() {
+                diagnostics::report_failure(
+                    operation,
+                    "processing",
+                    &DiagnosticDetail::new(DiagnosticCode::HostUnavailable),
+                );
+            }
+        });
     }
 }
 

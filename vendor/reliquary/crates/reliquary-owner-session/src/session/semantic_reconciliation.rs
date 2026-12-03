@@ -372,6 +372,7 @@ fn require_supported_tail(records: &[Vec<u8>]) -> Result<(), RelReconciliationEr
         b"RELMCRT1",
         b"RELMDLT1",
         b"RELMTMB1",
+        b"RELMRTE2",
         b"RELPER01",
         b"RELETM01",
         b"RELRLP01",

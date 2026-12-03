@@ -59,20 +59,22 @@ impl Instance {
             .with_rel_writer(owner, |writer| {
                 prepare_native_import_dream(writer, import_id, source, candidates)
             })?
-            .map_err(postprocessing_error)?;
+            .map_err(dream_import_error)?;
         let Some(prepared) = prepared else {
             return Ok(true);
         };
-        let evaluated = prepared
-            .evaluate(classifier, verifier, policy)
-            .map_err(postprocessing_error)?;
+        let evaluated = match verifier {
+            Some(verifier) => prepared.evaluate_for_processing(classifier, verifier, policy),
+            None => prepared.evaluate::<C, V>(classifier, None, policy),
+        }
+        .map_err(dream_import_error)?;
         let result = self.with_rel_writer(owner, |writer| {
             commit_native_import_dream(writer, &evaluated, updated_at_ns)
         })?;
         match result {
             Ok(_) => Ok(true),
             Err(DreamWorkflowError::IncompleteFrontier) => Ok(false),
-            Err(error) => Err(postprocessing_error(error)),
+            Err(error) => Err(dream_import_error(error)),
         }
     }
 
@@ -177,4 +179,11 @@ impl Instance {
 
 fn postprocessing_error(error: impl std::fmt::Display) -> GatewayError {
     OwnerSessionError::Record(error.to_string()).into()
+}
+
+fn dream_import_error(error: DreamWorkflowError) -> GatewayError {
+    match error {
+        DreamWorkflowError::StaleSnapshot => OwnerSessionError::StaleDreamCut.into(),
+        other => postprocessing_error(other),
+    }
 }

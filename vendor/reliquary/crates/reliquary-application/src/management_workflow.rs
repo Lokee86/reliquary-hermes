@@ -1,7 +1,7 @@
 use reliquary_owner_session::model::{
     MemoryDraft, MemoryId, MemorySourceRef, PayloadState, memory_id,
 };
-use reliquary_owner_session::{RelSession, RelWriter};
+use reliquary_owner_session::{ManagementRead, PhyWriter, RelSession, RelWriter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -280,6 +280,21 @@ pub fn create_requested_memory_at_cut(
 ) -> Result<CreateMemoryReceipt, ManagementError> {
     let mutation_id = user_mutation_id(principal, "memory", &request.request_id)?;
     let read = writer.read_session().management_read();
+    let accepted = direct_memory_creation(&read, expected, &mutation_id)?.is_some();
+    let memory = publish_direct_memory(writer, principal, mutation_id, request)?;
+    let cut = inspection::inspection_cut(&writer.read_session().management_read());
+    Ok(CreateMemoryReceipt {
+        memory,
+        cut,
+        created: !accepted,
+    })
+}
+
+fn direct_memory_creation(
+    read: &ManagementRead<'_>,
+    expected: inspection::InspectionCut,
+    mutation_id: &str,
+) -> Result<Option<i64>, ManagementError> {
     let current = inspection::inspection_cut(&read);
     if current.owner_id != expected.owner_id || current.generation != expected.generation {
         return Err(ManagementError::Stale);
@@ -287,19 +302,85 @@ pub fn create_requested_memory_at_cut(
 
     // An accepted request can replay after the write advanced the cut. The
     // owner still verifies exact draft equality through its mutation index.
-    let accepted = read
-        .memory_record(memory_id(&mutation_id), Some(1))
-        .is_ok_and(|record| record.mutation_id == mutation_id);
-    if !accepted && current != expected {
+    let created_at = read
+        .memory_record(memory_id(mutation_id), Some(1))
+        .ok()
+        .filter(|record| record.mutation_id == mutation_id)
+        .map(|record| record.created_at_ns);
+    if created_at.is_none() && current != expected {
         return Err(ManagementError::Stale);
     }
+    Ok(created_at)
+}
 
-    let memory = publish_direct_memory(writer, principal, mutation_id, request)?;
+/// An interactive request supplies the current clock. A prior mutation keeps its
+/// original time, so a replay can compare the same draft after reopening.
+fn timed_direct_draft(
+    read: &ManagementRead<'_>,
+    principal: &str,
+    expected: inspection::InspectionCut,
+    mut request: CreateMemoryRequest,
+    scope: &str,
+) -> Result<(MemoryDraft, bool), ManagementError> {
+    let mutation_id = user_mutation_id(principal, "memory", &request.request_id)?;
+    let recorded_time = direct_memory_creation(read, expected, &mutation_id)?;
+    if let Some(recorded_time) = recorded_time {
+        request.created_at_ns = recorded_time;
+    }
+    let draft = direct_memory_draft(read.owner_id, principal, mutation_id, request, scope)?;
+    Ok((draft, recorded_time.is_none()))
+}
+
+pub fn create_timed_rel_memory_at_cut(
+    writer: &mut RelWriter,
+    principal: &str,
+    expected: inspection::InspectionCut,
+    request: CreateMemoryRequest,
+) -> Result<CreateMemoryReceipt, ManagementError> {
+    let (draft, created) = timed_direct_draft(
+        &writer.read_session().management_read(),
+        principal,
+        expected,
+        request,
+        "project",
+    )?;
+    let memory = summary(
+        writer
+            .publish_direct_memory(principal, draft)
+            .map_err(inspection::write_error)?,
+    )?;
     let cut = inspection::inspection_cut(&writer.read_session().management_read());
     Ok(CreateMemoryReceipt {
         memory,
         cut,
-        created: !accepted,
+        created,
+    })
+}
+
+pub fn create_timed_phy_memory_at_cut(
+    writer: &mut PhyWriter,
+    principal: &str,
+    expected: inspection::InspectionCut,
+    request: CreateMemoryRequest,
+) -> Result<CreateMemoryReceipt, ManagementError> {
+    let (draft, created) = timed_direct_draft(
+        &writer.management_read().map_err(inspection::write_error)?,
+        principal,
+        expected,
+        request,
+        "user",
+    )?;
+    let memory = summary(
+        writer
+            .publish_direct_memory(principal, draft)
+            .map_err(inspection::write_error)?,
+    )?;
+    let cut =
+        inspection::inspection_cut(&writer.management_read().map_err(inspection::write_error)?);
+    Ok(CreateMemoryReceipt {
+        memory,
+        cut,
+        created,
     })
 }
 
@@ -333,6 +414,26 @@ fn publish_direct_memory(
     mutation_id: String,
     request: CreateMemoryRequest,
 ) -> Result<MemorySummary, ManagementError> {
+    let draft = direct_memory_draft(
+        writer.owner_id(),
+        principal,
+        mutation_id,
+        request,
+        "project",
+    )?;
+    let revision = writer
+        .publish_direct_memory(principal, draft)
+        .map_err(inspection::write_error)?;
+    summary(revision)
+}
+
+fn direct_memory_draft(
+    owner: [u8; 16],
+    principal: &str,
+    mutation_id: String,
+    request: CreateMemoryRequest,
+    scope: &str,
+) -> Result<MemoryDraft, ManagementError> {
     let CreateMemoryRequest {
         title,
         content,
@@ -357,16 +458,16 @@ fn publish_direct_memory(
     {
         return Err(ManagementError::PageBytesExceeded);
     }
-    let owner_id = hex(&writer.owner_id());
+    let owner_id = hex(&owner);
     let source_node_id = format!("management:{mutation_id}");
-    let draft = MemoryDraft {
+    Ok(MemoryDraft {
         title,
         content,
         category,
         memory_type,
         authority_kind: "direct".into(),
         temporal_status: "current".into(),
-        scope: "project".into(),
+        scope: scope.into(),
         lifecycle_state: "knowledge".into(),
         archived: false,
         parent_id: None,
@@ -392,11 +493,7 @@ fn publish_direct_memory(
         mutation_id,
         created_at_ns,
         updated_at_ns: created_at_ns,
-    };
-    let revision = writer
-        .publish_direct_memory(principal, draft)
-        .map_err(inspection::write_error)?;
-    summary(revision)
+    })
 }
 
 pub fn management_memory(

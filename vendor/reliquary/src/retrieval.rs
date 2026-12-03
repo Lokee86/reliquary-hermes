@@ -8,6 +8,7 @@ use reliquary_runtime_gateway::{
     GatewayError, MemoryQueryEmbedding, MemoryRetrievalRoute, MemoryRetrievalTurn,
 };
 use reliquary_switchboard::DecisionConsumer;
+use std::sync::{Arc, Weak};
 mod archive;
 mod archive_publication;
 mod chat;
@@ -80,6 +81,35 @@ pub struct RetrievalSession {
     mode: RetrievalMode,
     embedding_route: Option<String>,
     dependency: bool,
+    status: Option<Arc<reliquary_runtime_gateway::TurnStatus>>,
+}
+
+/// Read authority for one live retrieval controller. It expires with the controller.
+pub struct RetrievalLiveStatus {
+    instance: Weak<Instance>,
+    turn: Weak<RetrievalSession>,
+    status: Weak<reliquary_runtime_gateway::TurnStatus>,
+}
+
+impl RetrievalLiveStatus {
+    pub fn snapshot(&self) -> Result<crate::LiveStatusSnapshot, ProductError> {
+        let instance = self
+            .instance
+            .upgrade()
+            .ok_or_else(|| retrieval_error(GatewayError::StaleRetrieval))?;
+        let turn = self
+            .turn
+            .upgrade()
+            .ok_or_else(|| retrieval_error(GatewayError::StaleRetrieval))?;
+        let status = self
+            .status
+            .upgrade()
+            .ok_or_else(|| retrieval_error(GatewayError::StaleRetrieval))?;
+        instance.validate_retrieval(&turn)?;
+        let snapshot = status.snapshot(turn.owner().into(), turn.rel_owner().is_some());
+        instance.validate_retrieval(&turn)?;
+        Ok(snapshot)
+    }
 }
 
 impl RetrievalSession {
@@ -244,6 +274,7 @@ impl Instance {
             mode,
             embedding_route: embedding_route.map(str::to_owned),
             dependency: false,
+            status: None,
         })
     }
 
@@ -303,6 +334,7 @@ impl Instance {
             mode,
             embedding_route: None,
             dependency: false,
+            status: None,
         })
     }
 
@@ -523,17 +555,24 @@ impl Instance {
         policy: reliquary_application::RetrievalConfig,
     ) -> Result<RetrievalOutcome, ProductError> {
         self.validate_retrieval(session)?;
-        let route = runtime
+        let decision = runtime
             .decision_endpoint_for(DecisionConsumer::MemoryRetrieval)
-            .map(MemoryRetrievalRoute::from_endpoint)
             .ok_or_else(|| unavailable("Memory retrieval decision route is unavailable"))?;
+        let route = MemoryRetrievalRoute::from_endpoint(match &session.status {
+            Some(status) => status.decision_endpoint(decision),
+            None => decision,
+        });
         let query = match &action {
             RetrievalAction::Query(query) => Some(query.clone()),
             _ => None,
         };
         let endpoint = query
             .as_ref()
-            .and_then(|_| embedding_endpoint(runtime, session.embedding_route.as_deref()));
+            .and_then(|_| embedding_endpoint(runtime, session.embedding_route.as_deref()))
+            .map(|endpoint| match &session.status {
+                Some(status) => status.embedding_endpoint(endpoint),
+                None => endpoint,
+            });
         if query.is_some() && session.embedding_route.is_some() && endpoint.is_none() {
             return Err(unavailable(
                 "requested retrieval embedding route is unavailable",
@@ -589,7 +628,11 @@ fn unavailable(message: &str) -> ProductError {
 fn retrieval_error(error: GatewayError) -> ProductError {
     match error {
         GatewayError::HostStatusUnknown => {
-            ProductError::new(ProductErrorKind::Conflict, error.to_string())
+            ProductError::new(ProductErrorKind::Conflict, error.to_string()).with_diagnostic(
+                crate::diagnostics::DiagnosticDetail::new(
+                    crate::diagnostics::DiagnosticCode::DeliveryUnconfirmed,
+                ),
+            )
         }
         GatewayError::RetrievalUnavailable(reason) => unavailable(reason),
         _ => error.into(),

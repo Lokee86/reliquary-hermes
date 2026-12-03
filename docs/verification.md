@@ -6,6 +6,10 @@ Record reproducible checks for the standalone provider, native host, and dashboa
 
 ## Overview
 
+### Core v0.2.5 pin
+
+The v0.3.7 source snapshot matches 922 files at the tagged Core revision. The detached host lock resolves against that snapshot. The native workflow builds and checks the host for Windows and verifies the Linux and macOS packages. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)
+
 ### Stock Hermes native embedding target
 
 The stock smoke uses Hermes v0.23.4 at `8fc0374447313e276f6b9a2764bfc750190c966a`. It runs the real completion facade with disposable profiles, synthetic HTTP providers, and copied or fresh REL and PHY files. A signed synthetic source fixture stages a durable receipt before Switchboard is configured. The tests check processing and recall after configuration and restart, typed query and document requests, exact receipt replay, and the original identity marker after key rotation. The mismatch and unbound cases exercise the embedding owner guard. Two concurrent profiles use independent configuration files and embedding credentials. Stock can recall existing active-PHY material and assemble Ego requests. Automatic publication from a new chat waits for Hermes to supply trusted history eligibility and to include exact completed-turn attribution in the provider callback. [Host audit](host-audit.md#current-stock-hermes-target)

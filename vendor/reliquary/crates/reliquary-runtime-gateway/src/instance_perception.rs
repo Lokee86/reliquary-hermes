@@ -6,7 +6,11 @@ mod poll;
 mod tests;
 
 use super::*;
+use crate::diagnostics::{
+    self, DiagnosticCode, DiagnosticDetail, OperationReference, with_operation_reference,
+};
 use crate::instance_owner::RelMount;
+use crate::live_status::LiveWork;
 use reliquary_owner_session::model::CompatibilityProfileId;
 use reliquary_owner_session::observation::ObservationId;
 use std::{
@@ -177,10 +181,11 @@ impl PerceptionLifecycle {
             .map_err(|_| GatewayError::RegistryPoisoned)?;
         if worker.is_none() {
             let control = self.control.clone();
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
             *worker = Some(
                 thread::Builder::new()
                     .name("reliquary-perception".into())
-                    .spawn(move || run(&control))
+                    .spawn(move || tracing::dispatcher::with_default(&dispatch, || run(&control)))
                     .map_err(|error| GatewayError::HostAdapter(error.to_string()))?,
             );
         }
@@ -218,6 +223,7 @@ struct WorkerState {
     malformed_contribution: Option<[u8; 32]>,
     malformed_creation: Option<([u8; 32], u32)>,
     ego_retry: Option<(([u8; 32], u32), Instant)>,
+    audit_retry_status: Option<LiveWork>,
     contribution_vectors: reliquary_application::perception_workflow::ContributionEmbeddingCache,
     probed_profiles: BTreeSet<CompatibilityProfileId>,
     memory_profile: Option<CompatibilityProfileId>,
@@ -226,6 +232,9 @@ struct WorkerState {
     retry_at: Option<Instant>,
     route: Option<Weak<PerceptionRoutes>>,
     mount: Option<RelMount>,
+    instance: Weak<Instance>,
+    status: Arc<LiveWork>,
+    audit: Arc<LiveWork>,
 }
 
 fn run(control: &Arc<Control>) {
@@ -267,6 +276,26 @@ fn run(control: &Arc<Control>) {
                         ..WorkerState::default()
                     };
                 }
+                if !state.instance.ptr_eq(&Arc::downgrade(&instance)) {
+                    state.instance = Arc::downgrade(&instance);
+                    state.status = Arc::new(watch_rel_perception(
+                        control,
+                        &instance,
+                        id,
+                        &mount,
+                        &routes,
+                        LiveWorkflow::Perception,
+                    ));
+                    state.audit = Arc::new(watch_rel_perception(
+                        control,
+                        &instance,
+                        id,
+                        &mount,
+                        &routes,
+                        LiveWorkflow::Audit,
+                    ));
+                    state.audit_retry_status = None;
+                }
                 if state.retry_at.is_some_and(|retry| Instant::now() < retry) {
                     continue;
                 }
@@ -274,31 +303,132 @@ fn run(control: &Arc<Control>) {
                 let Some(_lease) = WorkLease::try_acquire(&control.leases, key) else {
                     continue;
                 };
+                let status = state.status.clone();
+                let audit = state.audit.clone();
                 let owner = OwnerWork {
                     instance: &instance,
                     control,
                     id,
                     mount,
                     routes: &routes,
+                    status: &status,
+                    audit: &audit,
+                    audit_active: std::cell::Cell::new(false),
                 };
-                match poll::tick(&owner, state) {
-                    Ok(changed) => {
-                        state.failures = 0;
-                        state.retry_at = None;
-                        progress |= changed;
+                let reference = OperationReference::new();
+                with_operation_reference(reference, || {
+                    let started = Instant::now();
+                    status.begin(
+                        LiveStage::Check,
+                        reference,
+                        Some(state.failures.saturating_add(1)),
+                    );
+                    match poll::tick(&owner, state) {
+                        Ok(changed) => {
+                            state.failures = 0;
+                            state.retry_at = None;
+                            progress |= changed;
+                            if !changed {
+                                status.idle();
+                            }
+                        }
+                        Err(error) => {
+                            let delay =
+                                RETRY_INTERVALS[state.failures.min(RETRY_INTERVALS.len() - 1)];
+                            state.failures = state.failures.saturating_add(1);
+                            let retry_at = Instant::now() + delay;
+                            state.retry_at = Some(retry_at);
+                            let (phase, detail) =
+                                report_retry("perception", "poll", &error, started, delay);
+                            if owner.audit_active.get() {
+                                audit.retry(LiveStage::Audit, detail.clone(), retry_at);
+                            }
+                            status.retry(perception_stage(phase), detail, retry_at);
+                        }
                     }
-                    Err(_) => {
-                        let delay = RETRY_INTERVALS[state.failures.min(RETRY_INTERVALS.len() - 1)];
-                        state.failures = state.failures.saturating_add(1);
-                        state.retry_at = Some(Instant::now() + delay);
-                    }
-                }
+                });
             }
         }
         if !progress && let Ok(admissions) = control.admissions.lock() {
             let _guard = control.wake.wait_timeout(admissions, POLL_INTERVAL);
         }
     }
+}
+
+fn watch_rel_perception(
+    control: &Arc<Control>,
+    instance: &Arc<Instance>,
+    owner: OwnerId,
+    mount: &RelMount,
+    routes: &Arc<PerceptionRoutes>,
+    workflow: LiveWorkflow,
+) -> LiveWork {
+    let origin = Arc::downgrade(instance);
+    let control = Arc::downgrade(control);
+    let routes = Arc::downgrade(routes);
+    let mount = mount.clone();
+    instance.watch_work(owner, true, workflow, move || {
+        let (Some(control), Some(instance)) = (control.upgrade(), origin.upgrade()) else {
+            return false;
+        };
+        !control.stopping.load(Ordering::Acquire)
+            && control.routes.read().is_ok_and(|live| {
+                live.as_ref()
+                    .is_some_and(|live| routes.ptr_eq(&Arc::downgrade(live)))
+            })
+            && control.admissions.lock().is_ok_and(|admissions| {
+                admissions
+                    .iter()
+                    .any(|a| a.instance.ptr_eq(&origin) && a.managed.contains(&owner))
+            })
+            && RelMount::capture(&instance, owner).is_ok_and(|current| current == mount)
+            && control.allows_owner(owner)
+    })
+}
+
+fn perception_stage(phase: &str) -> LiveStage {
+    match phase {
+        "discovery" => LiveStage::Discovery,
+        "contribution" => LiveStage::Contribution,
+        "verification" | "review" => LiveStage::Verification,
+        "synthesis" => LiveStage::Synthesis,
+        _ => LiveStage::Check,
+    }
+}
+
+fn report_retry(
+    operation: &'static str,
+    phase: &'static str,
+    error: &GatewayError,
+    started: Instant,
+    delay: Duration,
+) -> (&'static str, DiagnosticDetail) {
+    let (phase, detail) = perception_detail(phase, error);
+    diagnostics::report_deferred(operation, phase, &detail, started.elapsed(), Some(delay));
+    (phase, detail)
+}
+
+fn perception_detail(
+    phase: &'static str,
+    error: &GatewayError,
+) -> (&'static str, DiagnosticDetail) {
+    let code = match error {
+        GatewayError::PerceptionInference { phase, failure } => {
+            return (phase, DiagnosticDetail::inference(*failure));
+        }
+        GatewayError::StaleRetrieval
+        | GatewayError::StaleRelContext
+        | GatewayError::OwnerSession(OwnerSessionError::ManagementStale) => {
+            DiagnosticCode::StaleCut
+        }
+        GatewayError::CredentialRevoked => DiagnosticCode::AuthorizationRevoked,
+        GatewayError::UnauthorizedRel { .. } | GatewayError::UnauthorizedPhy { .. } => {
+            DiagnosticCode::AuthorizationDenied
+        }
+        GatewayError::WriterUnavailable => DiagnosticCode::WriterUnavailable,
+        _ => DiagnosticCode::HostUnavailable,
+    };
+    (phase, DiagnosticDetail::new(code))
 }
 
 fn collect_admissions(control: &Control) -> BTreeMap<OwnerId, Vec<Weak<Instance>>> {
@@ -380,10 +510,13 @@ impl Drop for WorkLease<'_> {
 
 struct OwnerWork<'a> {
     instance: &'a Instance,
-    control: &'a Control,
+    control: &'a Arc<Control>,
     id: OwnerId,
     mount: RelMount,
     routes: &'a Arc<PerceptionRoutes>,
+    status: &'a LiveWork,
+    audit: &'a LiveWork,
+    audit_active: std::cell::Cell<bool>,
 }
 
 impl OwnerWork<'_> {

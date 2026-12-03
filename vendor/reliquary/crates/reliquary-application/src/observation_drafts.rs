@@ -85,7 +85,11 @@ pub enum ObservationWorkflowError {
     Embedding,
     InvalidDraft,
     Owner(OwnerSessionError),
-    General(StageError),
+    General {
+        phase: &'static str,
+        error: StageError,
+    },
+    EmbeddingInference(reliquary_switchboard::RuntimeEndpointFailure),
     Native(NativeDecisionError),
 }
 
@@ -95,16 +99,43 @@ impl fmt::Display for ObservationWorkflowError {
             Self::Stale => "Observation capture changed",
             Self::PendingEvidence => "Observation evidence awaits an eligible source",
             Self::EvidenceLimit => "required Observation evidence exceeds the prepared batch",
-            Self::Embedding => "Observation embedding route is unavailable or incompatible",
+            Self::Embedding | Self::EmbeddingInference(_) => {
+                "Observation embedding route is unavailable or incompatible"
+            }
             Self::InvalidDraft => "Observation draft could not be validated",
             Self::Owner(_) => "Observation capture could not read owner evidence",
-            Self::General(_) => "Observation structured inference could not complete",
+            Self::General { .. } => "Observation structured inference could not complete",
             Self::Native(_) => "Observation native verification could not complete",
         })
     }
 }
 
 impl ObservationWorkflowError {
+    /// The checked inference stage and content-free provider failure, if available.
+    pub fn inference_failure(
+        &self,
+    ) -> Option<(&'static str, reliquary_switchboard::RuntimeEndpointFailure)> {
+        use reliquary_switchboard::RuntimeEndpointFailure as Failure;
+        match self {
+            Self::General {
+                phase,
+                error: StageError::Endpoint(failure),
+            } => Some((phase, *failure)),
+            Self::General {
+                phase,
+                error: StageError::InvalidReply,
+            } => Some((phase, Failure::InvalidResponse)),
+            Self::EmbeddingInference(failure) => Some(("embedding", *failure)),
+            Self::Native(NativeDecisionError::Endpoint(error)) => {
+                Some(("verification", Failure::from(error)))
+            }
+            Self::Native(NativeDecisionError::InvalidReply(_)) => {
+                Some(("verification", Failure::InvalidResponse))
+            }
+            _ => None,
+        }
+    }
+
     pub fn malformed_native_reply(&self) -> bool {
         matches!(self, Self::Native(NativeDecisionError::InvalidReply(_)))
     }
@@ -227,7 +258,10 @@ impl SynthesisInput {
             },
             StageLimits::default(),
         )
-        .map_err(Error::General)
+        .map_err(|error| Error::General {
+            phase: "synthesis",
+            error,
+        })
     }
 
     fn add(&mut self, row: Passage) -> Result<()> {
@@ -541,7 +575,10 @@ fn receptors(
         },
         StageLimits::default(),
     )
-    .map_err(Error::General)?;
+    .map_err(|error| Error::General {
+        phase: "receptors",
+        error,
+    })?;
     let inputs: Vec<_> = set
         .receptors
         .iter()
@@ -554,7 +591,7 @@ fn receptors(
             &inputs,
             crate::vector_workflow::MAX_EMBEDDING_RESPONSE_BYTES,
         )
-        .map_err(|_| Error::Embedding)?;
+        .map_err(|error| Error::EmbeddingInference((&error).into()))?;
     if rows.len() != inputs.len()
         || rows.iter().any(|row| {
             row.len() != routes.embedding.dimensions() as usize

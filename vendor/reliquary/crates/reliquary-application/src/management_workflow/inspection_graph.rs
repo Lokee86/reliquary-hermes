@@ -11,7 +11,7 @@ const MAX_EDGES: usize = 1000;
 const MAX_INITIAL_CANDIDATES: usize = 512;
 const MAX_RELATIONS_EXAMINED: usize = 4096;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct MemoryGraphQuery {
     pub seed_ids: Vec<MemoryId>,
     pub community_id: Option<[u8; 32]>,

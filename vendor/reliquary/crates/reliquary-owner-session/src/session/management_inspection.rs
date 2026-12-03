@@ -149,6 +149,15 @@ impl<'a> ManagementRead<'a> {
         self.common.memories.revision_record(id, revision)
     }
 
+    pub fn memory_routing_metadata(
+        &self,
+        id: MemoryId,
+    ) -> Option<&reliquary_memory_core::MemoryRoutingMetadata> {
+        self.memory_is_source_eligible(id)
+            .then(|| self.common.memories.routing_metadata(id))
+            .flatten()
+    }
+
     /// Read the current score for an admitted, unarchived REL Memory.
     pub fn active_memory_freshness(&self, id: MemoryId) -> Result<Option<i16>, OwnerSessionError> {
         let Some(rel) = self.rel else {

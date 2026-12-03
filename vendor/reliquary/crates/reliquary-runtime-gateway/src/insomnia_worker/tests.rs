@@ -643,6 +643,7 @@ fn explicit_memory_copy_reopens_after_phy_write_and_requires_the_admitted_owner(
         max_episodes: 1,
         lease_duration_ns: 120_000_000_000,
         live_selection: Default::default(),
+        import_target: reliquary_application::processing_plan::ImportProcessingTarget::Ready,
     };
     let stop = AtomicBool::new(false);
     assert!(
@@ -806,6 +807,8 @@ fn explicit_memory_copy_without_grounded_evidence_stays_unresolved() {
                 destination: None,
                 lease_duration_ns: 120_000_000_000,
                 live_selection: Default::default(),
+                import_target:
+                    reliquary_application::processing_plan::ImportProcessingTarget::Ready,
             },
             &AtomicBool::new(false),
         )

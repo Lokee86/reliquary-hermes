@@ -4,14 +4,14 @@ use super::*;
 use crate::management_workflow::user_mutation_id;
 use reliquary_owner_session::{MemoryAssociationCut, RelWriter};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryAssociationAction {
     Link,
     Unlink,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct MemoryAssociationRequest {
     pub request_id: String,
     pub source_id: MemoryId,

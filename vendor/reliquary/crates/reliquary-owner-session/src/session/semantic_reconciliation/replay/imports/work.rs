@@ -77,7 +77,7 @@ pub(super) fn replay_before_completion(
             (InsomniaWorkState::Processing, InsomniaWorkState::Failed) => writer
                 .session
                 .insomnia
-                .fail(
+                .defer_unreconciled_attempt(
                     &mut writer.container,
                     id,
                     prior
@@ -91,6 +91,7 @@ pub(super) fn replay_before_completion(
                         .last_error
                         .clone()
                         .ok_or_else(|| conflict("missing failure reason"))?,
+                    expected.held_payload.clone(),
                 )
                 .map_err(conflict)?,
             (InsomniaWorkState::Held, InsomniaWorkState::Pending) => writer

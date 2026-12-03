@@ -1,5 +1,8 @@
 use super::{Admission, Control, PhyWork};
-use crate::{GatewayError, OwnerSessionError};
+use crate::{
+    GatewayError, OwnerSessionError,
+    live_status::{LiveRoute, LiveStage, LiveWork},
+};
 use reliquary_application::perception_workflow::PerceptionRoutes;
 use reliquary_switchboard::{
     DecisionEndpoint, DecisionEndpointError, EmbeddingEndpoint, EmbeddingEndpointError,
@@ -43,6 +46,9 @@ impl Fence {
 struct Endpoint<T: ?Sized> {
     fence: Fence,
     inner: Arc<T>,
+    status: Arc<LiveWork>,
+    audit: Option<Arc<LiveWork>>,
+    stage: LiveStage,
 }
 
 impl GeneralEndpoint for Endpoint<dyn GeneralEndpoint> {
@@ -60,6 +66,11 @@ impl GeneralEndpoint for Endpoint<dyn GeneralEndpoint> {
         self.fence
             .check()
             .map_err(|_| GeneralEndpointError::Failure(STALE.into()))?;
+        let _wait = self.status.provider(self.stage, LiveRoute::General);
+        let _audit = self
+            .audit
+            .as_ref()
+            .map(|status| status.provider(LiveStage::Discovery, LiveRoute::General));
         self.inner.complete_json(prompt, payload, name, schema)
     }
 }
@@ -73,6 +84,7 @@ impl DecisionEndpoint for Endpoint<dyn DecisionEndpoint> {
         self.fence
             .check()
             .map_err(|_| DecisionEndpointError::Failure(STALE.into()))?;
+        let _wait = self.status.provider(self.stage, LiveRoute::Decision);
         self.inner.evaluate(state, questions)
     }
 
@@ -85,6 +97,7 @@ impl DecisionEndpoint for Endpoint<dyn DecisionEndpoint> {
         self.fence
             .check()
             .map_err(|_| DecisionEndpointError::Failure(STALE.into()))?;
+        let _wait = self.status.provider(self.stage, LiveRoute::Decision);
         self.inner.evaluate_bounded(state, questions, limit)
     }
 }
@@ -111,6 +124,7 @@ impl EmbeddingEndpoint for Endpoint<dyn EmbeddingEndpoint> {
         self.fence
             .check()
             .map_err(|_| EmbeddingEndpointError::Failure(STALE.into()))?;
+        let _wait = self.status.provider(self.stage, LiveRoute::Embedding);
         self.inner.embed(mode, inputs)
     }
 
@@ -123,12 +137,13 @@ impl EmbeddingEndpoint for Endpoint<dyn EmbeddingEndpoint> {
         self.fence
             .check()
             .map_err(|_| EmbeddingEndpointError::Failure(STALE.into()))?;
+        let _wait = self.status.provider(self.stage, LiveRoute::Embedding);
         self.inner.embed_bounded(mode, inputs, limit)
     }
 }
 
 impl PhyWork<'_> {
-    pub(super) fn fenced_routes(&self) -> PerceptionRoutes {
+    pub(super) fn fenced_routes(&self, general_stage: LiveStage) -> PerceptionRoutes {
         let fence = Fence {
             admission: self.admission.clone(),
             control: Arc::downgrade(self.control),
@@ -138,18 +153,33 @@ impl PhyWork<'_> {
             general: Arc::new(Endpoint {
                 fence: fence.clone(),
                 inner: self.routes.general.clone(),
+                status: self.status.clone(),
+                audit: self
+                    .audit
+                    .filter(|_| general_stage == LiveStage::Discovery)
+                    .cloned(),
+                stage: general_stage,
             }),
             contribution: Arc::new(Endpoint {
                 fence: fence.clone(),
                 inner: self.routes.contribution.clone(),
+                status: self.status.clone(),
+                audit: None,
+                stage: LiveStage::Contribution,
             }),
             verification: Arc::new(Endpoint {
                 fence: fence.clone(),
                 inner: self.routes.verification.clone(),
+                status: self.status.clone(),
+                audit: None,
+                stage: LiveStage::Verification,
             }),
             embedding: Arc::new(Endpoint {
                 fence,
                 inner: self.routes.embedding.clone(),
+                status: self.status.clone(),
+                audit: None,
+                stage: LiveStage::Embedding,
             }),
             identity: self.routes.identity,
             embedding_identity: self.routes.embedding_identity,

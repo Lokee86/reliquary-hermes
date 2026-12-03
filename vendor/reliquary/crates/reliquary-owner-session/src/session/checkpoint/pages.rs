@@ -1,7 +1,16 @@
+use reliquary_container::{CHECKPOINT_SEAL_BYTES, CheckpointProtection};
 use std::io::{self, Read, Write};
 
 pub(super) const PAGE_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PROJECTION_BYTES: usize = 256 * 1024 * 1024;
+
+pub(super) fn record_overhead(protection: Option<&CheckpointProtection>) -> usize {
+    if protection.is_some() {
+        CHECKPOINT_SEAL_BYTES
+    } else {
+        32
+    }
+}
 
 fn digest(seal: &[u8; 32], index: u64, bytes: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -18,16 +27,22 @@ pub(super) struct PageWriter<'a> {
     seal: [u8; 32],
     total: usize,
     index: u64,
+    protection: Option<&'a CheckpointProtection>,
 }
 
 impl<'a> PageWriter<'a> {
-    pub fn new(file: &'a mut dyn Write, seal: [u8; 32]) -> Self {
+    pub fn new(
+        file: &'a mut dyn Write,
+        seal: [u8; 32],
+        protection: Option<&'a CheckpointProtection>,
+    ) -> Self {
         Self {
             file,
             buffer: Vec::with_capacity(PAGE_BYTES),
             seal,
             total: 0,
             index: 0,
+            protection,
         }
     }
 
@@ -39,8 +54,13 @@ impl<'a> PageWriter<'a> {
     }
 
     fn commit_page(&mut self) -> io::Result<()> {
-        self.file
-            .write_all(&digest(&self.seal, self.index, &self.buffer))?;
+        if let Some(protection) = self.protection {
+            let seal = protection.seal(&self.seal, self.index, &mut self.buffer)?;
+            self.file.write_all(&seal)?;
+        } else {
+            self.file
+                .write_all(&digest(&self.seal, self.index, &self.buffer))?;
+        }
         self.file.write_all(&self.buffer)?;
         self.buffer.clear();
         self.index += 1;
@@ -77,10 +97,16 @@ pub(super) struct PageReader<'a> {
     consumed: usize,
     remaining: usize,
     index: u64,
+    protection: Option<&'a CheckpointProtection>,
 }
 
 impl<'a> PageReader<'a> {
-    pub fn new(file: &'a mut dyn Read, seal: [u8; 32], remaining: usize) -> Self {
+    pub fn new(
+        file: &'a mut dyn Read,
+        seal: [u8; 32],
+        remaining: usize,
+        protection: Option<&'a CheckpointProtection>,
+    ) -> Self {
         Self {
             file,
             buffer: Vec::with_capacity(PAGE_BYTES),
@@ -88,6 +114,7 @@ impl<'a> PageReader<'a> {
             consumed: 0,
             remaining,
             index: 0,
+            protection,
         }
     }
 
@@ -97,11 +124,14 @@ impl<'a> PageReader<'a> {
 
     fn load_page(&mut self) -> io::Result<()> {
         let len = self.remaining.min(PAGE_BYTES);
-        let mut expected = [0; 32];
-        self.file.read_exact(&mut expected)?;
+        let overhead = record_overhead(self.protection);
+        let mut expected = [0; CHECKPOINT_SEAL_BYTES];
+        self.file.read_exact(&mut expected[..overhead])?;
         self.buffer.resize(len, 0);
         self.file.read_exact(&mut self.buffer)?;
-        if digest(&self.seal, self.index, &self.buffer) != expected {
+        if let Some(protection) = self.protection {
+            protection.open(&self.seal, self.index, &expected, &mut self.buffer)?;
+        } else if digest(&self.seal, self.index, &self.buffer)[..] != expected[..overhead] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "checkpoint page checksum",

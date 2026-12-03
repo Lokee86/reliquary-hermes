@@ -163,6 +163,23 @@ pub struct HostAdmissionAdapter {
 }
 impl HostAdmissionAdapter {
     pub fn authenticate(&self, token: &str) -> Result<Instance, ProductError> {
+        let instance = self.authenticate_request(token)?;
+        let recording: Vec<_> = instance
+            .grants
+            .iter()
+            .filter_map(|grant| match grant {
+                OwnerGrant::ManageRel(owner) => Some((*owner).into()),
+                _ => None,
+            })
+            .collect();
+        self.gateway
+            .identity
+            .admit(&instance.inner, recording.clone())?;
+        self.gateway.admit_perception(&instance.inner, recording)?;
+        Ok(instance)
+    }
+
+    pub(crate) fn authenticate_request(&self, token: &str) -> Result<Instance, ProductError> {
         let inner = self.inner.authenticate(token)?;
         let grants = self
             .grants
@@ -174,18 +191,8 @@ impl HostAdmissionAdapter {
                     "credential has no product grants",
                 )
             })?;
-        let inner = Arc::new(inner);
-        let recording: Vec<_> = grants
-            .iter()
-            .filter_map(|grant| match grant {
-                OwnerGrant::ManageRel(owner) => Some((*owner).into()),
-                _ => None,
-            })
-            .collect();
-        self.gateway.identity.admit(&inner, recording.clone())?;
-        self.gateway.admit_perception(&inner, recording)?;
         Ok(Instance {
-            inner,
+            inner: Arc::new(inner),
             installation: self.installation.clone(),
             grants: Arc::new(grants),
             gateway: self.gateway.clone(),

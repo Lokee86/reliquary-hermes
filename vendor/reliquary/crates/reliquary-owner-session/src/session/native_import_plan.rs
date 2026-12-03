@@ -157,6 +157,41 @@ impl RelSession {
         Ok(Some(receipt.copied_source_phy))
     }
 
+    /// Resolve the one open copied import, or a named durable receipt, under
+    /// its originally accepted source namespace.
+    pub fn accepted_copied_import(
+        &self,
+        import_id: Option<&str>,
+        source_namespace: &str,
+    ) -> Result<Option<(String, Option<[u8; 16]>, bool)>, OwnerSessionError> {
+        let (start, complete) = match import_id {
+            Some(id) => match self.import_status(id) {
+                Some(ImportEpochStatus::Open(start)) => (start, false),
+                Some(ImportEpochStatus::Completed { start, .. }) => (start, true),
+                None => return Ok(None),
+            },
+            None => match self.imports.open_epoch() {
+                Some(start) => (start.clone(), false),
+                None => return Ok(None),
+            },
+        };
+        if start.source_format != reliquary_archive::HERMES_COPIED_SOURCE_FORMAT
+            || start.source_namespace != source_namespace
+        {
+            return Ok(None);
+        }
+        let key = super::decode_import_key(&start.import_key)
+            .ok_or(OwnerSessionError::ManagementConflict)?;
+        let Some(receipt) = self.native_import_receipt(&key)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            start.import_id.clone(),
+            receipt.copied_source_phy,
+            complete,
+        )))
+    }
+
     /// Read the active profile pinned to the import, including after settlement.
     pub fn native_import_processing_profile(
         &self,

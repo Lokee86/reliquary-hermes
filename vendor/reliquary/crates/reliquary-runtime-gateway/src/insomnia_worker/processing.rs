@@ -1,12 +1,54 @@
 use super::{Instance, OwnerId, SharedEndpoint, now_ns};
-use crate::{GatewayError, RelInsomniaClaimInput};
+use crate::{
+    GatewayError, RelInsomniaClaimInput,
+    diagnostics::{self, DiagnosticCode, DiagnosticDetail},
+};
 use reliquary_application::processing_plan::PERSONAL_ATTRIBUTION_REQUIRED;
 use reliquary_application::{
     INSOMNIA_EXTRACTOR_CONTRACT_VERSION, NativeInsomniaExtraction,
     commit_prepared_native_import_with_routed_receipts, extract_native_insomnia_with_ownership,
     resolve_import_insomnia_evidence, resolve_native_insomnia_evidence,
 };
-use reliquary_switchboard::GeneralEndpoint;
+use reliquary_switchboard::{GeneralEndpoint, GeneralEndpointError, RuntimeEndpointFailure};
+use serde_json::Value;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub(crate) enum ClaimOutcome {
+    Settled,
+    Held,
+    Deferred,
+    ProviderPaused(Duration),
+    ProviderBlocked,
+}
+
+#[derive(Clone)]
+struct ClaimEndpoint {
+    endpoint: SharedEndpoint,
+    failure: Arc<Mutex<Option<RuntimeEndpointFailure>>>,
+}
+
+impl GeneralEndpoint for ClaimEndpoint {
+    fn model(&self) -> &str {
+        self.endpoint.model()
+    }
+
+    fn complete_json(
+        &self,
+        prompt: &str,
+        input: &str,
+        name: &str,
+        schema: &Value,
+    ) -> Result<Value, GeneralEndpointError> {
+        let result = self.endpoint.complete_json(prompt, input, name, schema);
+        if let Ok(mut failure) = self.failure.lock() {
+            *failure = result.as_ref().err().map(RuntimeEndpointFailure::from);
+        }
+        result
+    }
+}
 
 pub(crate) fn process_claim(
     instance: &Instance,
@@ -16,7 +58,13 @@ pub(crate) fn process_claim(
     mut claim: RelInsomniaClaimInput,
     import_id: Option<&str>,
     ownership: Option<&SharedEndpoint>,
-) -> Result<bool, GatewayError> {
+) -> Result<ClaimOutcome, GatewayError> {
+    let started = Instant::now();
+    let operation = if claim.work.retention.is_some() {
+        "create_memory"
+    } else {
+        "insomnia"
+    };
     let phy = if claim
         .work
         .retention
@@ -42,7 +90,42 @@ pub(crate) fn process_claim(
                 payload,
             )?;
         }
-        Ok(false)
+        diagnostics::report_deferred(
+            operation,
+            "processing",
+            &DiagnosticDetail::new(DiagnosticCode::ProcessingHeld),
+            started.elapsed(),
+            None,
+        );
+        Ok(ClaimOutcome::Held)
+    };
+    let defer = |claim: &RelInsomniaClaimInput, detail: DiagnosticDetail, payload| {
+        let seconds = 1u64 << claim.work.attempt_count.saturating_sub(1).min(6);
+        let delay = Duration::from_secs(seconds).max(detail.retry_delay().unwrap_or_default());
+        let now = now_ns();
+        let retry = now.saturating_add(i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX));
+        instance.with_rel_writer(owner, |writer| {
+            writer.defer_insomnia_claim(
+                import_id,
+                claim,
+                now,
+                retry,
+                detail.summary().into(),
+                payload,
+            )
+        })??;
+        diagnostics::report_deferred(
+            operation,
+            "processing",
+            &detail.delay(delay),
+            started.elapsed(),
+            None,
+        );
+        Ok(if detail.pauses_provider() {
+            ClaimOutcome::ProviderPaused(delay)
+        } else {
+            ClaimOutcome::Deferred
+        })
     };
     if claim
         .work
@@ -56,17 +139,22 @@ pub(crate) fn process_claim(
             claim.work.held_payload.clone(),
         );
     }
+    let failure = Arc::new(Mutex::new(None));
+    let observe = |endpoint: SharedEndpoint| ClaimEndpoint {
+        endpoint,
+        failure: failure.clone(),
+    };
     let extraction = match claim.work.held_payload.as_deref() {
         Some(payload) if import_id.is_some() => {
             NativeInsomniaExtraction::reopen_import_checkpoint(&claim, destination, payload)
         }
         Some(payload) => NativeInsomniaExtraction::reopen_checkpoint(&claim, destination, payload),
         None => extract_native_insomnia_with_ownership(
-            endpoint.clone(),
+            observe(endpoint.clone()),
             &claim,
             destination,
             (import_id.is_some() || destination.is_some())
-                .then(|| ownership.unwrap_or(endpoint).clone()),
+                .then(|| observe(ownership.unwrap_or(endpoint).clone())),
             |requests| {
                 if let Some(id) = import_id {
                     instance
@@ -96,10 +184,28 @@ pub(crate) fn process_claim(
     };
     let extraction = match extraction {
         Ok(value) => value,
+        Err(_) if claim.work.held_payload.is_none() => {
+            let detail = failure
+                .lock()
+                .ok()
+                .and_then(|failure| *failure)
+                .map_or_else(
+                    || DiagnosticDetail::new(DiagnosticCode::InferenceInvalidResponse),
+                    DiagnosticDetail::inference,
+                );
+            if detail.is_processing_retry() {
+                return defer(&claim, detail, None);
+            }
+            if detail.blocks_provider() {
+                hold(&claim, detail.summary(), None)?;
+                return Ok(ClaimOutcome::ProviderBlocked);
+            }
+            return hold(&claim, detail.summary(), None);
+        }
         Err(_) => {
             return hold(
                 &claim,
-                "Insomnia extraction failed validation or provider execution",
+                "Insomnia cannot validate the saved extraction checkpoint",
                 claim.work.held_payload.clone(),
             );
         }
@@ -122,11 +228,11 @@ pub(crate) fn process_claim(
             Ok(Err(_)) => return hold(&claim, "Insomnia source validation failed", Some(payload)),
             Err(error) => return Err(error),
         };
-    if !prepared.rejected().is_empty() && import_id.is_none() {
-        return hold(
+    if !prepared.rejected().is_empty() && prepared.candidates().is_empty() {
+        return defer(
             &claim,
-            "Insomnia returned rejected candidates",
-            Some(payload),
+            DiagnosticDetail::new(DiagnosticCode::InferenceInvalidResponse),
+            None,
         );
     }
     let needs_phy = prepared.user_memories().next().is_some();
@@ -158,6 +264,13 @@ pub(crate) fn process_claim(
     claim.work = match checkpoint {
         Ok(work) => work,
         Err(error) => {
+            if crate::live_status::work_failure(&error).is_processing_retry() {
+                return defer(
+                    &claim,
+                    DiagnosticDetail::new(DiagnosticCode::StaleCut),
+                    Some(payload),
+                );
+            }
             if hold(
                 &claim,
                 "Insomnia claim expired before publication",
@@ -165,7 +278,7 @@ pub(crate) fn process_claim(
             )
             .is_ok()
             {
-                return Ok(false);
+                return Ok(ClaimOutcome::Held);
             }
             return Err(error);
         }
@@ -180,8 +293,11 @@ pub(crate) fn process_claim(
         &model,
     );
     if let Err(error) = published {
-        // A routed write may already have reached PHY. Keep the exact saved
-        // proposal so an operator can retry its idempotent publication.
+        // Retrying a transient publication must reuse the exact saved proposal.
+        let detail = crate::live_status::work_failure(&error);
+        if detail.is_processing_retry() {
+            return defer(&claim, detail, claim.work.held_payload.clone());
+        }
         if hold(
             &claim,
             "Insomnia publication requires reconciliation",
@@ -189,11 +305,12 @@ pub(crate) fn process_claim(
         )
         .is_ok()
         {
-            return Ok(false);
+            return Ok(ClaimOutcome::Held);
         }
         return Err(error);
     }
-    Ok(true)
+    diagnostics::report_completed(operation, "settlement", started.elapsed());
+    Ok(ClaimOutcome::Settled)
 }
 
 fn publish(

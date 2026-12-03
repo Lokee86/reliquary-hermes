@@ -1,15 +1,19 @@
 //! Shared result authorization for one host-admitted assistant turn.
 
 use super::{
-    ActivePhyRecall, ArchiveSearchOptions, RetrievalMemoryReference, RetrievalMode,
-    RetrievalPreview, RetrievalSession,
+    ActivePhyRecall, ArchiveSearchOptions, RetrievalLiveStatus, RetrievalMemoryReference,
+    RetrievalMode, RetrievalPreview, RetrievalSession,
 };
+use crate::diagnostics::{OperationReference, with_operation_reference};
 use crate::{
     ConfiguredRuntime, HermesCopiedSourceTurn, InspectionCut, Instance, MemoryId,
     ObservationCitation, OwnerId, OwnerKind, ProductError, ProductErrorKind, TemporalBasis,
     TemporalFilter,
 };
+use crate::{LiveStage, LiveWorkflow};
+use reliquary_runtime_gateway::TurnStatus;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const ARCHIVE_RESULT_LIMIT: usize = 10;
@@ -17,8 +21,9 @@ const ARCHIVE_RESULT_LIMIT: usize = 10;
 /// A read-only retrieval controller bound to an authenticated Instance and owner scope.
 /// Hosts accept a result after their transcript disclosure checks succeed.
 pub struct ChatRetrieval {
-    instance: Instance,
-    session: RetrievalSession,
+    instance: Arc<Instance>,
+    session: Arc<RetrievalSession>,
+    status: Arc<TurnStatus>,
     returned: Option<Selection>,
     pending: Option<Selection>,
     archive: BTreeMap<String, ArchiveReference>,
@@ -116,10 +121,13 @@ impl Instance {
         Ok(self.chat_retrieval(session))
     }
 
-    fn chat_retrieval(&self, session: RetrievalSession) -> ChatRetrieval {
+    fn chat_retrieval(&self, mut session: RetrievalSession) -> ChatRetrieval {
+        let status = Arc::new(TurnStatus::new(LiveWorkflow::Recall));
+        session.status = Some(status.clone());
         ChatRetrieval {
-            instance: self.clone(),
-            session,
+            instance: Arc::new(self.clone()),
+            session: Arc::new(session),
+            status,
             returned: None,
             pending: None,
             archive: BTreeMap::new(),
@@ -132,8 +140,50 @@ impl ChatRetrieval {
     pub(super) fn session(&self) -> &RetrievalSession {
         &self.session
     }
+
+    pub fn live_status_reader(&self) -> RetrievalLiveStatus {
+        self.status_reader(&self.status)
+    }
+
+    pub(super) fn status_reader(&self, status: &Arc<TurnStatus>) -> RetrievalLiveStatus {
+        RetrievalLiveStatus {
+            instance: Arc::downgrade(&self.instance),
+            turn: Arc::downgrade(&self.session),
+            status: Arc::downgrade(status),
+        }
+    }
+
+    fn observe<R>(
+        &mut self,
+        recall: impl FnOnce(&mut Self) -> Result<R, ProductError>,
+    ) -> Result<R, ProductError> {
+        let reference = OperationReference::current_or_new();
+        with_operation_reference(reference, || {
+            self.status.begin(LiveStage::Recall, reference);
+            let result = recall(self);
+            match &result {
+                Ok(_) => self.status.awaiting_delivery(None),
+                Err(error) => self.status.failed(error.safe_diagnostic()),
+            }
+            result
+        })
+    }
+
     /// Search the bound REL. The host confirms the results it discloses.
     pub fn search_chat_archive(
+        &mut self,
+        query: &str,
+        basis: TemporalBasis,
+        request_time_ns: i64,
+        calendar_zone: &str,
+        runtime: &ConfiguredRuntime,
+    ) -> Result<ChatArchiveResult, ProductError> {
+        self.observe(|chat| {
+            chat.search_archive(query, basis, request_time_ns, calendar_zone, runtime)
+        })
+    }
+
+    fn search_archive(
         &mut self,
         query: &str,
         basis: TemporalBasis,
@@ -231,6 +281,7 @@ impl ChatRetrieval {
             self.archive.insert(reference.clone(), claim);
         }
         self.pending_archive.clear();
+        self.status.complete();
         Ok(())
     }
 
@@ -292,16 +343,18 @@ impl ChatRetrieval {
         runtime: &ConfiguredRuntime,
         limit: Option<usize>,
     ) -> Result<ChatMemoryResult, ProductError> {
-        self.returned = None;
-        self.pending = None;
-        let cut = self.cut()?;
-        let outcome = if let Some(limit) = limit {
-            self.instance
-                .memory_query_limited(&self.session, query, runtime, limit)?
-        } else {
-            self.instance.memory_query(&self.session, query, runtime)?
-        };
-        self.prepare(Uuid::new_v4().simple().to_string(), cut, outcome.preview)
+        self.observe(|chat| {
+            chat.returned = None;
+            chat.pending = None;
+            let cut = chat.cut()?;
+            let outcome = if let Some(limit) = limit {
+                chat.instance
+                    .memory_query_limited(&chat.session, query, runtime, limit)?
+            } else {
+                chat.instance.memory_query(&chat.session, query, runtime)?
+            };
+            chat.prepare(Uuid::new_v4().simple().to_string(), cut, outcome.preview)
+        })
     }
 
     pub fn refine_memory(
@@ -311,13 +364,25 @@ impl ChatRetrieval {
         query: &str,
         runtime: &ConfiguredRuntime,
     ) -> Result<ChatMemoryResult, ProductError> {
-        let cut = self.validate_followup(search_id, selected_ids, false)?;
-        self.pending = None;
-        let outcome = self.instance.refine_query(&self.session, query, runtime)?;
-        self.prepare(search_id.to_owned(), cut, outcome.preview)
+        self.observe(|chat| {
+            let cut = chat.validate_followup(search_id, selected_ids, false)?;
+            chat.pending = None;
+            let outcome = chat.instance.refine_query(&chat.session, query, runtime)?;
+            chat.prepare(search_id.to_owned(), cut, outcome.preview)
+        })
     }
 
     pub fn traverse_memory(
+        &mut self,
+        search_id: &str,
+        result_id: &str,
+        seed_ids: &[String],
+        runtime: &ConfiguredRuntime,
+    ) -> Result<ChatMemoryResult, ProductError> {
+        self.observe(|chat| chat.traverse(search_id, result_id, seed_ids, runtime))
+    }
+
+    fn traverse(
         &mut self,
         search_id: &str,
         result_id: &str,
@@ -409,6 +474,7 @@ impl ChatRetrieval {
         let mut selection = self.pending.take().expect("validated pending result");
         selection.ids.retain(|id| disclosed_ids.contains(id));
         self.returned = Some(selection);
+        self.status.complete();
         Ok(())
     }
 
@@ -446,6 +512,7 @@ impl ChatRetrieval {
         selection.memories = unique_memories;
         selection.observations = unique_observations;
         self.returned = Some(selection);
+        self.status.complete();
         Ok(())
     }
 

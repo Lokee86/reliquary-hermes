@@ -2,6 +2,7 @@ use super::*;
 use std::io::Read;
 
 const CODEX_COMPAT_VERSION: &str = "0.156.0";
+const MAX_EMBEDDING_REQUEST_INPUTS: usize = 16;
 
 /// OpenAI-compatible embedding provider configured from an explicit route.
 #[derive(Clone)]
@@ -65,8 +66,8 @@ impl ConfiguredEmbeddingEndpoint {
         inputs: &[String],
         limit: usize,
         timeout: Duration,
-    ) -> Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
-        if inputs.is_empty() || inputs.len() > 16 || limit == 0 {
+    ) -> Result<(Vec<Vec<f32>>, usize), EmbeddingEndpointError> {
+        if inputs.is_empty() || inputs.len() > MAX_EMBEDDING_REQUEST_INPUTS || limit == 0 {
             return Err(EmbeddingEndpointError::InvalidConfiguration(
                 "bounded request population",
             ));
@@ -99,7 +100,38 @@ impl ConfiguredEmbeddingEndpoint {
                 "bounded response exceeded",
             ));
         }
-        decode_embedding_response(&bytes, inputs.len(), self.dimensions, self.normalization)
+        let vectors =
+            decode_embedding_response(&bytes, inputs.len(), self.dimensions, self.normalization)?;
+        Ok((vectors, bytes.len()))
+    }
+
+    fn embed_batches(
+        &self,
+        mode: EmbeddingMode,
+        inputs: &[String],
+        mut response_bytes_remaining: Option<usize>,
+    ) -> Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut result = Vec::with_capacity(inputs.len());
+        for batch in inputs.chunks(MAX_EMBEDDING_REQUEST_INPUTS) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(EmbeddingEndpointError::Failure("embedding timeout".into()));
+            }
+            let limit = response_bytes_remaining.unwrap_or(MAX_RESPONSE_BYTES);
+            if limit == 0 {
+                return Err(EmbeddingEndpointError::InvalidResponse(
+                    "bounded response exceeded",
+                ));
+            }
+            let (vectors, response_bytes) =
+                self.request(mode, batch, limit, remaining.min(REQUEST_TIMEOUT))?;
+            if let Some(budget) = &mut response_bytes_remaining {
+                *budget -= response_bytes;
+            }
+            result.extend(vectors);
+        }
+        Ok(result)
     }
 }
 
@@ -122,31 +154,19 @@ impl EmbeddingEndpoint for ConfiguredEmbeddingEndpoint {
         inputs: &[String],
         max_response_bytes: usize,
     ) -> Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
-        self.request(mode, inputs, max_response_bytes, REQUEST_TIMEOUT)
+        if inputs.is_empty() || max_response_bytes == 0 {
+            return Err(EmbeddingEndpointError::InvalidConfiguration(
+                "bounded request population",
+            ));
+        }
+        self.embed_batches(mode, inputs, Some(max_response_bytes))
     }
     fn embed(
         &self,
         mode: EmbeddingMode,
         inputs: &[String],
     ) -> Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
-        if inputs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        let mut result = Vec::with_capacity(inputs.len());
-        for batch in inputs.chunks(16) {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(EmbeddingEndpointError::Failure("embedding timeout".into()));
-            }
-            result.extend(self.request(
-                mode,
-                batch,
-                MAX_RESPONSE_BYTES,
-                remaining.min(REQUEST_TIMEOUT),
-            )?);
-        }
-        Ok(result)
+        self.embed_batches(mode, inputs, None)
     }
 }
 

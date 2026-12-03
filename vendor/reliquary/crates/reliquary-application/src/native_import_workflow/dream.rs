@@ -46,6 +46,22 @@ impl PreparedNativeImportDream {
             draft: self.batch.evaluate_import(classifier, verifier, policy)?,
         })
     }
+
+    pub fn evaluate_for_processing<C: GeneralEndpoint, V: GeneralEndpoint>(
+        self,
+        classifier: &DreamClassifier<C>,
+        verifier: &DreamVerifier<V>,
+        policy: DreamVerificationPolicy,
+    ) -> Result<EvaluatedNativeImportDream, DreamWorkflowError> {
+        Ok(EvaluatedNativeImportDream {
+            owner: self.owner,
+            import_id: self.import_id,
+            source: self.source,
+            draft: self
+                .batch
+                .evaluate_for_processing(classifier, verifier, policy)?,
+        })
+    }
 }
 
 pub struct EvaluatedNativeImportDream {

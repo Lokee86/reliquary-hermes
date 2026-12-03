@@ -54,20 +54,22 @@ impl PhyWriter {
         path: impl AsRef<Path>,
         expected: Option<[u8; 16]>,
     ) -> Result<Self, OwnerSessionError> {
-        let container = Container::open_writer_for(path, FileKind::Phylactery, expected)?;
-        require_kind(&container, FileKind::Phylactery)?;
-        reject_rel_only_records(&container)?;
-        let common = open_common_for_owner(&container, container.owner_id(), [], false)?;
-        let writer_lease_proof = container.writer_lease_proof();
-        Ok(Self {
-            container_file_identity: container.physical_file_identity()?,
-            history_generation: owner_history_generation_from_container(&container)
-                .map_err(OwnerSessionError::Record)?,
-            owner_id: container.owner_id(),
-            container,
-            common,
-            writer_lease_proof,
-            poisoned: false,
+        trace_full_replay("phy", || {
+            let container = Container::open_writer_for(path, FileKind::Phylactery, expected)?;
+            require_kind(&container, FileKind::Phylactery)?;
+            reject_rel_only_records(&container)?;
+            let common = open_common_for_owner(&container, container.owner_id(), [], false)?;
+            let writer_lease_proof = container.writer_lease_proof();
+            Ok(Self {
+                container_file_identity: container.physical_file_identity()?,
+                history_generation: owner_history_generation_from_container(&container)
+                    .map_err(OwnerSessionError::Record)?,
+                owner_id: container.owner_id(),
+                container,
+                common,
+                writer_lease_proof,
+                poisoned: false,
+            })
         })
     }
 

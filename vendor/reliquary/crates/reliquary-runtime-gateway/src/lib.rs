@@ -11,9 +11,11 @@ use reliquary_owner_session::{
 use uuid::Uuid;
 
 mod conversation_queue;
+pub mod diagnostics;
 mod generation_stream;
 mod host_lifecycle;
 mod host_runtime;
+mod live_status;
 use conversation_queue::ArchiveCommitProof;
 pub use conversation_queue::{
     ArchiveReceipt, ConversationQueue, ConversationSubmissionId, DurableGeneration,
@@ -33,6 +35,10 @@ pub use host_lifecycle::{
 pub use host_runtime::{
     HostDispatchOutcome, HostOperation, HostQueueGuarantees, HostReconcileStatus,
     TrustedHostAdapter,
+};
+pub use live_status::{
+    LiveCounts, LiveRoute, LiveStage, LiveState, LiveStatusItem, LiveStatusSnapshot,
+    LiveWaitReason, LiveWorkflow, TurnStatus,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -109,6 +115,10 @@ pub enum GatewayError {
     ContextDependencyBounds(String),
     Retrieval(String),
     RetrievalUnavailable(&'static str),
+    PerceptionInference {
+        phase: &'static str,
+        failure: reliquary_switchboard::RuntimeEndpointFailure,
+    },
     IncompleteHostContract(RuntimeCapability),
     UnsupportedHostCapability(RuntimeCapability),
     RoutedMemory(String),
@@ -180,6 +190,9 @@ impl fmt::Display for GatewayError {
             Self::ContextDependencyBounds(reason) => f.write_str(reason),
             Self::Retrieval(reason) => write!(f, "agentic retrieval failed: {reason}"),
             Self::RetrievalUnavailable(reason) => f.write_str(reason),
+            Self::PerceptionInference { phase, .. } => {
+                write!(f, "Perception {phase} inference could not complete")
+            }
             Self::IncompleteHostContract(capability) => {
                 write!(f, "host queue contract is incomplete for {capability:?}")
             }
@@ -232,6 +245,7 @@ impl MountedOwner {
 #[derive(Clone, Default)]
 pub struct Gateway {
     owners: Arc<RwLock<HashMap<OwnerId, MountedOwner>>>,
+    live_status: Arc<live_status::LiveRegistry>,
     owner_worker_leases: Arc<Mutex<BTreeSet<(OwnerId, u8)>>>,
     pub(crate) ego_audit_registry: Arc<ego_audit_handoff::EgoAuditRegistry>,
     credential_publication: Arc<RwLock<()>>,
@@ -416,13 +430,19 @@ impl HostAdmissionAdapter {
 pub struct Instance {
     credential_publication: Arc<RwLock<()>>,
     owners: Arc<RwLock<HashMap<OwnerId, MountedOwner>>>,
+    live_status: Arc<live_status::LiveRegistry>,
     rel_topology: Arc<RwLock<()>>,
     principal: Arc<str>,
     instance_id: Uuid,
     rel_grants: Arc<BTreeSet<OwnerId>>,
     phy_grants: Arc<BTreeSet<OwnerId>>,
     credential_active: Option<Arc<AtomicBool>>,
+    processing_publication: Option<ProcessingPublicationFence>,
 }
+
+/// Authorize and execute a trusted processing write under its publication fence.
+pub type ProcessingPublicationFence =
+    Arc<dyn Fn(&mut dyn FnMut()) -> Result<(), GatewayError> + Send + Sync>;
 #[cfg(test)]
 mod g4_completed_maintenance;
 #[cfg(test)]
@@ -493,6 +513,7 @@ pub use workflow_workers::{
     DreamWorker, EntityWorker, FreshnessWorker, OwnerWorkflowSet, VectorWorker,
 };
 
+mod entity_processing;
 mod host_memory_delivery;
 mod instance_entity;
 mod instance_identity;

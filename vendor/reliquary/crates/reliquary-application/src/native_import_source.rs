@@ -14,7 +14,9 @@ mod normalized;
 mod stage;
 
 use crate::native_import_workflow::NativeImportEpisode;
-use reliquary_owner_session::model::{Branch, ImportedConversation, TurnInput};
+use reliquary_owner_session::model::{
+    Branch, ImportedConversation, MAX_IMPORT_TURN_BYTES, TurnInput,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -28,8 +30,9 @@ use std::{
 pub use hermes::{
     HermesCopiedEcho, HermesCopiedEchoKind, HermesCopiedMessage, HermesCopiedRole,
     HermesCopiedSnapshot, HermesCopiedSource, HermesCopiedSourceTurn, HermesCopiedToolOutcome,
-    HermesCopyScope, apply_hermes_copy_source_change, read_hermes_archive_range,
-    read_hermes_copy_active_message_uids, read_hermes_copy_source, tombstone_hermes_copy,
+    HermesCopyScope, apply_hermes_copy_source_change, read_hermes_archive_excerpt,
+    read_hermes_archive_range, read_hermes_copy_active_message_uids, read_hermes_copy_source,
+    tombstone_hermes_copy,
 };
 pub use reliquary_owner_session::model::{
     CopiedSourceChange as HermesCopySourceChange,
@@ -44,7 +47,7 @@ pub use stage::{
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONVERSATIONS: usize = 4_096;
 const MAX_NODES: usize = 32_768;
-const MAX_TURN_BYTES: usize = 256 * 1024;
+const MAX_TURN_BYTES: usize = MAX_IMPORT_TURN_BYTES;
 const MAX_ACTION_BYTES: usize = 64 * 1024 * 1024;
 const EPISODE_TURNS: usize = 24;
 const EPISODE_BYTES: usize = 24_000;

@@ -1,5 +1,8 @@
 use crate::{ProductError, ProductErrorKind};
-use reliquary_owner_session::{PhySession, PhyWriter, RelSession, RelWriter};
+use reliquary_owner_session::{
+    OwnerSessionError, PassphraseProtection, PhySession, PhyWriter, ProtectedOwner, ProtectionMode,
+    RelSession, RelWriter,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     fmt,
@@ -109,12 +112,43 @@ pub struct OwnerInfo {
     pub rel_turn_count: Option<u64>,
 }
 
+/// Readable routing metadata from the encrypted REL header.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProtectedRelInfo {
+    pub owner_id: OwnerId,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub governing_profile_id: String,
+    pub key_id: String,
+}
+
+impl ProtectedRelInfo {
+    /// A portable REL can be unlocked directly with its owner passphrase.
+    pub fn is_passphrase_protected(&self) -> bool {
+        self.governing_profile_id.is_empty()
+    }
+}
+
 #[derive(Clone)]
 pub struct Rel {
     path: Arc<PathBuf>,
     session: Arc<RelSession>,
+    protection: Option<Arc<PassphraseProtection>>,
 }
 impl Rel {
+    pub fn protected_info(
+        path: impl AsRef<Path>,
+    ) -> Result<Option<ProtectedRelInfo>, ProductError> {
+        let protected = ProtectedOwner::inspect_with_mode(path).map_err(OwnerSessionError::from)?;
+        Ok(protected.map(|(owner, mode)| ProtectedRelInfo {
+            owner_id: OwnerId::from_bytes(owner.owner_id),
+            governing_profile_id: match mode {
+                ProtectionMode::Managed => Uuid::from_bytes(owner.profile_id).to_string(),
+                ProtectionMode::Passphrase => String::new(),
+            },
+            key_id: Uuid::from_bytes(owner.key_id).to_string(),
+        }))
+    }
+
     /// Create a current REL at a new path with a fresh owner identity.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, ProductError> {
         let writer = RelWriter::create_current_path(path.as_ref(), *Uuid::new_v4().as_bytes())?;
@@ -127,8 +161,76 @@ impl Rel {
         Ok(Self {
             path: Arc::new(path),
             session: Arc::new(session),
+            protection: None,
         })
     }
+
+    /// Create a portable encrypted REL at a new path.
+    pub fn create_with_passphrase(
+        path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<Self, ProductError> {
+        let path = path.as_ref();
+        let protection = new_protection(*Uuid::new_v4().as_bytes(), passphrase)?;
+        drop(RelWriter::create_passphrase_path(path, &protection)?);
+        Self::open_unlocked(path, protection)
+    }
+
+    /// Unlock a portable REL for owner-local operations.
+    pub fn open_with_passphrase(
+        path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<Self, ProductError> {
+        let path = path.as_ref();
+        let protection =
+            PassphraseProtection::unlock(path, passphrase).map_err(OwnerSessionError::from)?;
+        Self::open_unlocked(path, protection)
+    }
+
+    /// Publish an independently verified encrypted copy with the source owner ID.
+    pub fn encrypt_copy(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<Self, ProductError> {
+        let destination = destination.as_ref();
+        if destination.try_exists()? {
+            return Err(publication_collision(destination));
+        }
+        let writer = RelWriter::open_path_current(source)?;
+        let protection = new_protection(writer.owner_id(), passphrase)?;
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stage = tempfile::tempdir_in(parent)?;
+        let candidate = stage.path().join("owner.rel");
+        writer.write_passphrase_copy(&candidate, &protection)?;
+        std::fs::hard_link(&candidate, destination).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                publication_collision(destination)
+            } else {
+                error.into()
+            }
+        })?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Self::open_unlocked(destination, protection)
+    }
+
+    fn open_unlocked(path: &Path, protection: PassphraseProtection) -> Result<Self, ProductError> {
+        let session = RelSession::open_protected_path(path, protection.owner(), protection.key())?;
+        Ok(Self {
+            path: Arc::new(path.to_path_buf()),
+            session: Arc::new(session),
+            protection: Some(Arc::new(protection)),
+        })
+    }
+
+    pub(crate) fn passphrase_protection(&self) -> Option<&Arc<PassphraseProtection>> {
+        self.protection.as_ref()
+    }
+
     pub fn verify(path: impl AsRef<Path>) -> Result<OwnerInfo, ProductError> {
         Self::open(path)?.info()
     }
@@ -139,6 +241,39 @@ impl Rel {
         read: impl FnOnce(&RelRead<'_>) -> Result<T, ProductError>,
     ) -> Result<T, ProductError> {
         RelSession::with_scoped_read(path, |session| read(&RelRead { session }))?
+    }
+
+    /// Unlock and inspect a portable REL under a scoped reader lease.
+    pub fn read_with_passphrase<T>(
+        path: impl AsRef<Path>,
+        passphrase: &str,
+        read: impl FnOnce(&RelRead<'_>) -> Result<T, ProductError>,
+    ) -> Result<T, ProductError> {
+        let path = path.as_ref();
+        let protection =
+            PassphraseProtection::unlock(path, passphrase).map_err(OwnerSessionError::from)?;
+        RelSession::with_protected_scoped_read(
+            path,
+            protection.owner(),
+            protection.key(),
+            |session| read(&RelRead { session }),
+        )?
+    }
+
+    pub fn repair_tail_with_passphrase(
+        path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<bool, ProductError> {
+        let path = path.as_ref();
+        let protection =
+            PassphraseProtection::unlock(path, passphrase).map_err(OwnerSessionError::from)?;
+        let plan =
+            RelWriter::prepare_protected_tail_repair(path, protection.owner(), protection.key())?;
+        if let Some(plan) = plan {
+            plan.apply()?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn owner_id(&self) -> OwnerId {
@@ -165,17 +300,28 @@ impl Rel {
     }
 }
 
+fn new_protection(owner: [u8; 16], passphrase: &str) -> Result<PassphraseProtection, ProductError> {
+    if passphrase.is_empty() {
+        return Err(ProductError::invalid("empty REL passphrase"));
+    }
+    Ok(PassphraseProtection::create(owner, passphrase).map_err(OwnerSessionError::from)?)
+}
+
 /// Local read access for the lifetime of a single scoped operation.
 pub struct RelRead<'a> {
     pub(crate) session: &'a RelSession,
 }
 
 impl RelRead<'_> {
+    pub fn owner_id(&self) -> OwnerId {
+        OwnerId::from_bytes(self.session.owner_id())
+    }
+
     pub fn info(&self) -> Result<OwnerInfo, ProductError> {
         Ok(OwnerInfo {
             format: "2.1",
             kind: OwnerKind::Rel,
-            owner_id: OwnerId::from_bytes(self.session.owner_id()),
+            owner_id: self.owner_id(),
             scope: self.session.scope().into(),
             memory_count: count_rel(self.session)?,
             memory_version: self.session.memory_version(),

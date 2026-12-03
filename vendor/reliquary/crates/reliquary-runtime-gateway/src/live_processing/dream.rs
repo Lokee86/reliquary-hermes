@@ -4,10 +4,7 @@ use reliquary_application::{
     DreamOwnerWriter, DreamWorkflowError, SwitchboardEmbeddingEndpoint,
     live_processing::{LiveDreamState, commit_live_dream, live_dream_state, prepare_live_dream},
 };
-use reliquary_owner_session::{
-    ManagementRead,
-    model::{CompatibilityProfileId, MemoryId},
-};
+use reliquary_owner_session::model::{CompatibilityProfileId, MemoryId};
 use std::collections::BTreeSet;
 
 pub(super) type DreamWork = (LiveDreamState, OwnerId, MemoryId);
@@ -16,47 +13,34 @@ impl Instance {
     pub(super) fn live_dream_work(
         &self,
         owner: OwnerId,
-        phy: Option<OwnerId>,
+        targets: &EntityTargets,
         limit: usize,
     ) -> Result<(LiveStageProgress, Vec<DreamWork>), GatewayError> {
-        self.with_reliquary(owner, |rel| {
-            let read = rel.management_read();
-            let collect = |phy: Option<ManagementRead<'_>>| {
-                let mut progress = LiveStageProgress::new(ImportStage::Dream);
-                let mut work = BTreeSet::new();
-                rel.visit_live_outputs(phy.as_ref().map(|view| view.owner_id), |output| {
-                    for (view, memories) in std::iter::once((&read, output.local))
-                        .chain(phy.as_ref().map(|view| (view, output.routed)))
-                    {
-                        let owner = OwnerId::from_bytes(view.owner_id);
-                        for memory in memories {
-                            match live_dream_state(view, memory) {
-                                LiveDreamState::Complete => progress.completed += 1,
-                                LiveDreamState::Unavailable => progress.unsupported += 1,
-                                state => {
-                                    progress.pending_work(format!(
-                                        "{}:{}",
-                                        crate::hex(&owner.as_bytes()),
-                                        crate::hex(&memory.0)
-                                    ));
-                                    work.insert((state, owner, memory));
-                                    if work.len() > limit {
-                                        work.pop_last();
-                                    }
-                                }
+        let mut progress = LiveStageProgress::new(ImportStage::Dream);
+        let mut work = BTreeSet::new();
+        for (target, memories) in targets {
+            self.with_management_read(*target, *target != owner, |read| {
+                for &memory in memories {
+                    match live_dream_state(&read, memory) {
+                        LiveDreamState::Complete => progress.completed += 1,
+                        LiveDreamState::Unavailable => progress.unsupported += 1,
+                        state => {
+                            progress.pending_work(format!(
+                                "{}:{}",
+                                crate::hex(&target.as_bytes()),
+                                crate::hex(&memory.0)
+                            ));
+                            work.insert((state, *target, memory));
+                            if work.len() > limit {
+                                work.pop_last();
                             }
                         }
                     }
-                });
-                progress.finish_status();
-                (progress, work.into_iter().collect())
-            };
-            if let Some(phy) = phy {
-                self.with_management_read(phy, true, |read| collect(Some(read)))
-            } else {
-                Ok(collect(None))
-            }
-        })?
+                }
+            })?;
+        }
+        progress.finish_status();
+        Ok((progress, work.into_iter().collect()))
     }
 
     pub(super) fn live_dream_profile(
@@ -139,9 +123,8 @@ impl Instance {
 
 fn dream_error(error: DreamWorkflowError) -> GatewayError {
     match error {
-        DreamWorkflowError::IncompleteFrontier | DreamWorkflowError::StaleSnapshot => {
-            GatewayError::HostStatusUnknown
-        }
+        DreamWorkflowError::IncompleteFrontier => GatewayError::HostStatusUnknown,
+        DreamWorkflowError::StaleSnapshot => OwnerSessionError::StaleDreamCut.into(),
         DreamWorkflowError::Classifier(_) | DreamWorkflowError::Verifier(_) => {
             GatewayError::RetrievalUnavailable(
                 "configured LIVE Dream provider failed or returned invalid output",

@@ -65,7 +65,7 @@ impl PreparedDreamBatch {
         verifier: Option<&DreamVerifier<V>>,
         policy: DreamVerificationPolicy,
     ) -> Result<DreamOrganizationDraft, DreamWorkflowError> {
-        self.evaluate_proposal(classifier, verifier, policy, false)
+        self.evaluate_proposal(classifier, verifier, policy, false, false)
     }
 
     pub(crate) fn evaluate_import<C: GeneralEndpoint, V: GeneralEndpoint>(
@@ -80,7 +80,16 @@ impl PreparedDreamBatch {
                 result => return result,
             }
         }
-        self.evaluate_proposal(classifier, verifier, policy, true)
+        self.evaluate_proposal(classifier, verifier, policy, true, false)
+    }
+
+    pub(crate) fn evaluate_for_processing<C: GeneralEndpoint, V: GeneralEndpoint>(
+        self,
+        classifier: &DreamClassifier<C>,
+        verifier: &DreamVerifier<V>,
+        policy: DreamVerificationPolicy,
+    ) -> Result<DreamOrganizationDraft, DreamWorkflowError> {
+        self.evaluate_proposal(classifier, Some(verifier), policy, true, true)
     }
 
     fn evaluate_proposal<C: GeneralEndpoint, V: GeneralEndpoint>(
@@ -89,6 +98,7 @@ impl PreparedDreamBatch {
         verifier: Option<&DreamVerifier<V>>,
         policy: DreamVerificationPolicy,
         reject_conflicting_pairs: bool,
+        recover: bool,
     ) -> Result<DreamOrganizationDraft, DreamWorkflowError> {
         let Self {
             base,
@@ -96,7 +106,7 @@ impl PreparedDreamBatch {
             records,
             duplicate_relations,
         } = self;
-        let mut draft = base.evaluate(classifier, verifier, policy)?;
+        let mut draft = base.evaluate_with_recovery(classifier, verifier, policy, recover)?;
         let mut relations: BTreeMap<_, _> = draft
             .relations
             .iter()

@@ -1,7 +1,7 @@
 //! Bounded model-backed ledger and wording pipeline. All outputs remain proposals;
 //! the caller supplies archive evidence and decides whether to accept candidates.
 use crate::*;
-use reliquary_archive::{Episode, ResolvedTurn};
+use reliquary_archive::{Episode, EpisodeOrigin, MAX_IMPORT_TURN_BYTES, ResolvedTurn};
 use reliquary_switchboard::{GeneralEndpoint, GeneralEndpointError};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -36,7 +36,6 @@ const WORDING_PROMPT: &str = concat!(
     "Return exactly one candidate per group; do not infer details from supporting evidence.",
 );
 const OWNERSHIP_PROMPT: &str = "Classify each fixed synthesis group as user or project. Change only its durable owner; do not alter group membership, propositions, authority, provenance, category, type, or lifecycle. User means genuinely user-global state intended to remain useful across unrelated projects, including stable personal facts, preferences, and reusable personal practices. Missing speaker identity does not make a personal proposition project-owned. Project means project-specific facts, decisions, requirements, plans, or state, and is the conservative destination for ambiguous or non-user-owned propositions. Ownership is not confidentiality, access control, visibility, or retrieval relevance. Return exactly one classification for each supplied group key.";
-const MAX_TURN_CHARS: usize = 128 * 1024;
 const MAX_MODEL_JSON_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -330,7 +329,12 @@ fn validate_episode_turns(episode: &Episode, turns: &[ResolvedTurn]) -> Result<(
             .checked_add(turn.content.len())
             .ok_or("turn byte count overflow")?;
     }
-    if bytes > MAX_TURN_CHARS {
+    let byte_limit = if episode.origin == EpisodeOrigin::Import && turns.len() == 1 {
+        MAX_IMPORT_TURN_BYTES
+    } else {
+        MAX_INSOMNIA_EVIDENCE_BYTES
+    };
+    if bytes > byte_limit {
         return Err("Episode text exceeds model input limit".into());
     }
     Ok(())
@@ -642,7 +646,7 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    use reliquary_archive::{EpisodeBoundary, EpisodeId, EpisodeOrigin};
+    use reliquary_archive::{EpisodeBoundary, EpisodeId};
     use std::sync::Mutex;
 
     #[test]
@@ -722,6 +726,32 @@ mod tests {
     }
     fn wording() -> Value {
         json!({"candidates":[{"authority_kind":"direct","category":"preference","memory_type":"communication","temporal_status":"current","ownership":"project","title":"Concise answers","content":"The user prefers concise answers.","source_node_id":"u1","source_quote":"I prefer concise answers.","authority_source":null,"grounding_source":null,"routing_mentions":[]}]})
+    }
+
+    #[test]
+    fn imported_single_turn_uses_the_import_text_limit() {
+        let (mut episode, mut turns) = source();
+        let padding = MAX_IMPORT_TURN_BYTES - turns[0].content.len();
+        turns[0].content.push_str(&"x".repeat(padding));
+        let extractor = InsomniaModelExtractor::new(FakeEndpoint(Mutex::new(vec![
+            wording(),
+            ledger(json!([])),
+        ])));
+        assert!(extractor.start(&episode, &turns).is_err());
+
+        episode.origin = EpisodeOrigin::Import;
+        let stage = extractor.start(&episode, &turns).unwrap();
+        assert_eq!(
+            stage.episode_payload["turns"][0]["content"],
+            turns[0].content
+        );
+        let extraction = extractor
+            .finish_without_evidence(&episode, &turns, stage)
+            .unwrap();
+        assert_eq!(extraction.candidates.len(), 1);
+
+        turns[0].content.push('x');
+        assert!(extractor.start(&episode, &turns).is_err());
     }
 
     struct GroupEndpoint(Mutex<Option<Value>>);

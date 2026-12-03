@@ -28,6 +28,12 @@ use leased_frame_reader::ReadLease;
 mod replay_scan;
 pub use replay_scan::{ClockedFrameScan, ClockedScannedFrame};
 use replay_scan::{REPLAY_PREFIX_BYTES, ReplayDirectory, ReplayEntry};
+mod protected;
+pub use protected::{
+    CHECKPOINT_SEAL_BYTES, CheckpointProtection, PassphraseProtection, ProtectedOwner,
+    ProtectionKey, ProtectionMode,
+};
+use protected::{ProtectedStream, ReadCache, WrappedKey};
 mod publication_envelope;
 pub use publication_envelope::{PublicationEnvelope, decode_publication, replace_publication_body};
 mod version_clock;
@@ -87,6 +93,10 @@ impl ContainerIdentity {
 pub enum ContainerError {
     Io(io::Error),
     InvalidSignature,
+    ProtectionRequired,
+    UnsupportedProtectionVersion(u32),
+    ProtectionMismatch,
+    ProtectionAuthentication,
     UnsupportedFormatSignature,
     UnsupportedVersion(FormatVersion),
     InvalidHeaderLength(u32),
@@ -125,6 +135,12 @@ impl fmt::Display for ContainerError {
         match self {
             Self::Io(e) => write!(f, "container I/O error: {e}"),
             Self::InvalidSignature => f.write_str("invalid REL container signature"),
+            Self::ProtectionRequired => f.write_str("encrypted REL requires an unlock key"),
+            Self::UnsupportedProtectionVersion(version) => {
+                write!(f, "unsupported protected REL version {version}")
+            }
+            Self::ProtectionMismatch => f.write_str("protected owner registration does not match"),
+            Self::ProtectionAuthentication => f.write_str("protected owner authentication failed"),
             Self::UnsupportedFormatSignature => f.write_str("unsupported container signature"),
             Self::UnsupportedVersion(v) => {
                 write!(f, "unsupported REL format {}.{}", v.major, v.minor)
@@ -188,6 +204,67 @@ fn acquire_exclusive(file: &File) -> Result<(), ContainerError> {
     })
 }
 
+#[cfg(not(windows))]
+fn acquire_protected(file: &File, mode: Mode) -> Result<(), ContainerError> {
+    if mode == Mode::Read {
+        acquire_shared(file)
+    } else {
+        acquire_exclusive(file)
+    }
+}
+
+#[cfg(windows)]
+fn acquire_protected(file: &File, mode: Mode) -> Result<(), ContainerError> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFileEx(
+            file: *mut c_void,
+            flags: u32,
+            reserved: u32,
+            length_low: u32,
+            length_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    const TRY_LOCK: u32 = 1;
+    const EXCLUSIVE: u32 = 2;
+    const LOCK_VIOLATION: i32 = 33;
+    let flags = TRY_LOCK | if mode == Mode::Read { 0 } else { EXCLUSIVE };
+    // The protected writer leases one reserved offset beyond the possible
+    // signed file extent. Independent callers can still read routing data.
+    let mut range = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: u32::MAX,
+        offset_high: 0x7fff_ffff,
+        event: std::ptr::null_mut(),
+    };
+    // SAFETY: The synchronous File and completed OVERLAPPED call keep the
+    // handle and range live. On close Windows releases the acquired lease.
+    if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut range) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(LOCK_VIOLATION) {
+        Err(ContainerError::WriterConflict)
+    } else {
+        Err(ContainerError::Io(error))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectRef {
     pub offset: u64,
@@ -227,14 +304,35 @@ impl FrameScan<'_> {
 // separate scans can use the same leased file even when their reads interleave.
 struct PositionedFile {
     file: File,
+    protection: Option<Arc<ProtectedStream>>,
+    cache: ReadCache,
     offset: u64,
 }
 
 impl Read for PositionedFile {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let read = read_at(&self.file, self.offset, output)?;
+        let read = read_owner_at(
+            &self.file,
+            self.protection.as_deref(),
+            self.offset,
+            output,
+            &mut self.cache,
+        )?;
         self.offset += read as u64;
         Ok(read)
+    }
+}
+
+fn read_owner_at(
+    file: &File,
+    protection: Option<&ProtectedStream>,
+    offset: u64,
+    output: &mut [u8],
+    cache: &mut ReadCache,
+) -> io::Result<usize> {
+    match protection {
+        Some(stream) => stream.read_at(file, offset, output, cache),
+        None => read_at(file, offset, output),
     }
 }
 
@@ -333,6 +431,7 @@ impl TailRepairPlan {
 /// hold an exclusive lease for their full lifetime.
 pub struct Container {
     file: File,
+    protection: Option<Arc<ProtectedStream>>,
     path: PathBuf,
     identity: ContainerIdentity,
     owner_id: [u8; 16],
@@ -368,12 +467,31 @@ impl Container {
         file.write_all(&header)?;
         file.sync_all()?;
         file.seek(SeekFrom::Start(HEADER_LEN))?;
-        Ok(Self {
+        Ok(Self::from_lease(
             file,
+            path,
+            identity,
+            owner_id,
+            Mode::Write,
+            None,
+        ))
+    }
+
+    fn from_lease(
+        file: File,
+        path: &Path,
+        identity: ContainerIdentity,
+        owner_id: [u8; 16],
+        mode: Mode,
+        protection: Option<ProtectedStream>,
+    ) -> Self {
+        Self {
+            file,
+            protection: protection.map(Arc::new),
             path: path.to_path_buf(),
             identity,
             owner_id,
-            mode: Mode::Write,
+            mode,
             lease_token: *Uuid::new_v4().as_bytes(),
             write_epoch: 0,
             synced_epoch: 0,
@@ -385,7 +503,182 @@ impl Container {
             standalone_reservations: BTreeSet::new(),
             #[cfg(test)]
             fail_next_append_after: None,
-        })
+        }
+    }
+
+    pub fn create_protected_rel(
+        path: impl AsRef<Path>,
+        scope: ReliquaryScope,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<Self, ContainerError> {
+        Self::create_encrypted_rel(path.as_ref(), scope, owner, key, None)
+    }
+
+    pub fn create_passphrase_rel(
+        path: impl AsRef<Path>,
+        scope: ReliquaryScope,
+        protection: &PassphraseProtection,
+    ) -> Result<Self, ContainerError> {
+        Self::create_encrypted_rel(
+            path.as_ref(),
+            scope,
+            protection.owner(),
+            protection.key(),
+            Some(protection.wrapped()),
+        )
+    }
+
+    /// Create a transformed copy using the source stream's key and unlock mode.
+    pub fn create_protected_like(
+        &self,
+        path: &Path,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<Self, ContainerError> {
+        let stream = self
+            .protection
+            .as_ref()
+            .ok_or(ContainerError::ProtectionMismatch)?;
+        if stream.owner() != owner {
+            return Err(ContainerError::ProtectionMismatch);
+        }
+        Self::create_encrypted_rel(path, self.identity.scope, owner, key, stream.wrapped_key())
+    }
+
+    fn create_encrypted_rel(
+        path: &Path,
+        scope: ReliquaryScope,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+        wrapped_key: Option<WrappedKey>,
+    ) -> Result<Self, ContainerError> {
+        let identity = ContainerIdentity::reliquary(scope);
+        let mut file = Self::create_protected_file(path)?;
+        let stream = ProtectedStream::create(&mut file, owner, key, wrapped_key)?;
+        stream.append_bytes(&mut file, &encode_header(identity, owner.owner_id))?;
+        file.sync_all()?;
+        Ok(Self::from_lease(
+            file,
+            path,
+            identity,
+            owner.owner_id,
+            Mode::Write,
+            Some(stream),
+        ))
+    }
+
+    /// Write a create-only protected copy under the existing source lease.
+    /// Logical offsets and inner bytes are retained, including on rekey.
+    pub fn copy_to_protected(
+        &self,
+        destination: impl AsRef<Path>,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<(), ContainerError> {
+        self.copy_to_encrypted(destination.as_ref(), owner, key, None)
+    }
+
+    pub fn copy_to_passphrase(
+        &self,
+        destination: impl AsRef<Path>,
+        protection: &PassphraseProtection,
+    ) -> Result<(), ContainerError> {
+        self.copy_to_encrypted(
+            destination.as_ref(),
+            protection.owner(),
+            protection.key(),
+            Some(protection.wrapped()),
+        )
+    }
+
+    fn copy_to_encrypted(
+        &self,
+        destination: &Path,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+        wrapped_key: Option<WrappedKey>,
+    ) -> Result<(), ContainerError> {
+        check_kind(self.identity, Some(FileKind::Reliquary))?;
+        if owner.owner_id != self.owner_id {
+            return Err(ContainerError::WrongOwner);
+        }
+        if self.mode == Mode::Repair || self.write_blocked || self.synced_epoch != self.write_epoch
+        {
+            return Err(ContainerError::WriteRecoveryRequired);
+        }
+        let extent = self.extent()?;
+        let mut file = Self::create_protected_file(destination)?;
+        let protection = ProtectedStream::create(&mut file, owner, key, wrapped_key)?;
+        protection.append(&mut file, &mut self.owner_stream_from(0)?, extent)?;
+        self.require_extent(extent)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn create_protected_file(path: &Path) -> Result<File, ContainerError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        acquire_protected(&file, Mode::Write)?;
+        Ok(file)
+    }
+
+    pub fn protected_owner(&self) -> Option<ProtectedOwner> {
+        self.protection.as_ref().map(|stream| stream.owner())
+    }
+
+    pub fn checkpoint_protection(&self) -> Option<&CheckpointProtection> {
+        self.protection
+            .as_deref()
+            .map(ProtectedStream::checkpoint_protection)
+    }
+
+    pub fn open_protected_for_repair(
+        path: impl AsRef<Path>,
+        owner: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<Self, ContainerError> {
+        Self::open_protected_leased(path.as_ref(), Mode::Repair, owner, key)
+    }
+
+    fn open_protected_leased(
+        path: &Path,
+        mode: Mode,
+        expected: ProtectedOwner,
+        key: &ProtectionKey,
+    ) -> Result<Self, ContainerError> {
+        let file = Self::open_file_for_lease(path, mode, true)?;
+        let stream = ProtectedStream::open(&file, expected, key)?;
+        let mut bytes = [0; HEADER_LEN as usize];
+        let mut cache = ReadCache::default();
+        let mut header = &mut bytes[..];
+        let mut offset = 0;
+        while !header.is_empty() {
+            let count = stream
+                .read_at(&file, offset, header, &mut cache)
+                .map_err(header_read_error)?;
+            if count == 0 {
+                return Err(ContainerError::TruncatedHeader);
+            }
+            offset += count as u64;
+            header = &mut header[count..];
+        }
+        let (identity, owner_id) = decode_header(&bytes)?;
+        check_kind(identity, Some(FileKind::Reliquary))?;
+        if owner_id != expected.owner_id {
+            return Err(ContainerError::WrongOwner);
+        }
+        Ok(Self::from_lease(
+            file,
+            path,
+            identity,
+            owner_id,
+            mode,
+            Some(stream),
+        ))
     }
 
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, ContainerError> {
@@ -451,38 +744,32 @@ impl Container {
         kind: Option<FileKind>,
         owner: Option<[u8; 16]>,
     ) -> Result<Self, ContainerError> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(mode != Mode::Read)
-            .open(path)?;
-        if mode == Mode::Read {
-            acquire_shared(&file)?;
-        } else {
-            acquire_exclusive(&file)?;
-        }
+        let mut file = Self::open_file_for_lease(path, mode, false)?;
         let (identity, owner_id) = read_header(&mut file)?;
         check_kind(identity, kind)?;
         if owner.is_some_and(|expected| expected != owner_id) {
             return Err(ContainerError::WrongOwner);
         }
-        Ok(Self {
-            file,
-            path: path.to_path_buf(),
-            identity,
-            owner_id,
-            mode,
-            lease_token: *Uuid::new_v4().as_bytes(),
-            write_epoch: 0,
-            synced_epoch: 0,
-            write_blocked: false,
-            read_lease: OnceLock::new(),
-            replay_directory: ReplayDirectory::default(),
-            next_version: 1,
-            transaction_times: BTreeMap::new(),
-            standalone_reservations: BTreeSet::new(),
-            #[cfg(test)]
-            fail_next_append_after: None,
-        })
+        Ok(Self::from_lease(file, path, identity, owner_id, mode, None))
+    }
+
+    fn open_file_for_lease(
+        path: &Path,
+        mode: Mode,
+        protected: bool,
+    ) -> Result<File, ContainerError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(mode != Mode::Read)
+            .open(path)?;
+        if protected {
+            acquire_protected(&file, mode)?;
+        } else if mode == Mode::Read {
+            acquire_shared(&file)?;
+        } else {
+            acquire_exclusive(&file)?;
+        }
+        Ok(file)
     }
 
     pub fn identity(&self) -> ContainerIdentity {
@@ -524,7 +811,18 @@ impl Container {
     pub fn physical_bytes(&self) -> Result<impl Read + '_, ContainerError> {
         Ok(PositionedFile {
             file: self.file.try_clone()?,
+            protection: None,
+            cache: ReadCache::default(),
             offset: 0,
+        })
+    }
+
+    fn owner_stream_from(&self, offset: u64) -> Result<PositionedFile, ContainerError> {
+        Ok(PositionedFile {
+            file: self.file.try_clone()?,
+            protection: self.protection.clone(),
+            cache: ReadCache::default(),
+            offset,
         })
     }
 
@@ -752,26 +1050,28 @@ impl Container {
             offset: 0,
             length: u64::MAX,
         })?;
-        let offset = self.file.metadata()?.len();
-        self.file.seek(SeekFrom::Start(offset))?;
+        let offset = self.extent()?;
         #[cfg(test)]
         if let Some(prefix_len) = self.fail_next_append_after.take() {
-            self.file
-                .write_all(&len.to_le_bytes())
-                .map_err(ContainerError::Io)?;
-            self.file
-                .write_all(&payload[..prefix_len.min(payload.len())])
-                .map_err(ContainerError::Io)?;
             self.write_blocked = true;
+            Self::write_frame(
+                &mut self.file,
+                self.protection.as_deref(),
+                offset,
+                len,
+                &payload[..prefix_len.min(payload.len())],
+            )?;
             return Err(ContainerError::Io(io::Error::other(
                 "injected partial append failure",
             )));
         }
-        if let Err(error) = self
-            .file
-            .write_all(&len.to_le_bytes())
-            .and_then(|()| self.file.write_all(payload))
-        {
+        if let Err(error) = Self::write_frame(
+            &mut self.file,
+            self.protection.as_deref(),
+            offset,
+            len,
+            payload,
+        ) {
             self.write_blocked = true;
             return Err(ContainerError::Io(error));
         }
@@ -784,6 +1084,24 @@ impl Container {
             offset,
             length: len,
         })
+    }
+
+    fn write_frame(
+        file: &mut File,
+        protection: Option<&ProtectedStream>,
+        offset: u64,
+        length: u64,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let header = length.to_le_bytes();
+        if let Some(stream) = protection {
+            let mut input = (&header[..]).chain(payload);
+            stream.append(file, &mut input, FRAME_HEADER_LEN + payload.len() as u64)
+        } else {
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(&header)?;
+            file.write_all(payload)
+        }
     }
 
     pub fn sync(&mut self) -> Result<(), ContainerError> {
@@ -846,10 +1164,9 @@ impl Container {
             return Err(ContainerError::InvalidFrameReference);
         }
         self.require_extent(extent)?;
-        let file = self.file.try_clone()?;
         Ok(PhysicalCursor {
             _container: self,
-            reader: BufReader::with_capacity(buffer_size, PositionedFile { file, offset }),
+            reader: BufReader::with_capacity(buffer_size, self.owner_stream_from(offset)?),
             next_offset: offset,
             file_len: extent,
             done: false,
@@ -863,7 +1180,7 @@ impl Container {
         if self.mode != Mode::Repair {
             return Err(ContainerError::ReadOnly);
         }
-        let file_len = self.file.metadata()?.len();
+        let file_len = self.extent()?;
         let (end, incomplete) = self.inspect_accepted_end()?;
         if incomplete {
             Ok(Some(TailRepairPlan {
@@ -881,7 +1198,7 @@ impl Container {
             return Err(ContainerError::ReadOnly);
         }
         if plan.lease_token != self.lease_token
-            || self.file.metadata()?.len() != plan.observed_len
+            || self.extent()? != plan.observed_len
             || self.inspect_accepted_end()? != (plan.valid_end, true)
         {
             return Err(ContainerError::UnstableRepairPlan);
@@ -889,7 +1206,11 @@ impl Container {
         if plan.valid_end < HEADER_LEN || plan.valid_end > plan.observed_len {
             return Err(ContainerError::InvalidRepairBoundary);
         }
-        self.file.set_len(plan.valid_end)?;
+        if let Some(stream) = &self.protection {
+            stream.truncate(&mut self.file, plan.valid_end)?;
+        } else {
+            self.file.set_len(plan.valid_end)?;
+        }
         self.file.sync_all()?;
         Ok(())
     }
@@ -899,7 +1220,13 @@ impl Container {
         loop {
             match cursor.next_frame() {
                 Ok(Some(frame)) => drop(frame),
-                Ok(None) => return Ok((cursor.next_offset, false)),
+                Ok(None) => {
+                    let torn = match &self.protection {
+                        Some(stream) => stream.has_torn_suffix()?,
+                        None => false,
+                    };
+                    return Ok((cursor.next_offset, torn));
+                }
                 Err(ContainerError::RepairRequired { valid_end }) => return Ok((valid_end, true)),
                 Err(error) => return Err(error),
             }
@@ -945,7 +1272,8 @@ impl PhysicalCursor<'_> {
                 && entry.object.offset == self.next_offset
             {
                 self.directory = rest;
-                if !replay_scan::needs_payload(select, &entry.prefix, clock.as_deref_mut())? {
+                let n = entry.object.length.min(REPLAY_PREFIX_BYTES as u64) as usize;
+                if !replay_scan::needs_payload(select, &entry.prefix[..n], clock.as_deref_mut())? {
                     self.next_offset += FRAME_HEADER_LEN + entry.object.length;
                     continue;
                 }
@@ -1026,7 +1354,7 @@ impl PhysicalCursor<'_> {
     }
 
     fn check_length(&self) -> Result<(), ContainerError> {
-        if self.reader.get_ref().file.metadata()?.len() != self.file_len {
+        if self._container.extent()? != self.file_len {
             return Err(ContainerError::UnstableSnapshot);
         }
         Ok(())
@@ -1056,13 +1384,24 @@ fn encode_header(identity: ContainerIdentity, owner_id: [u8; 16]) -> [u8; HEADER
 fn read_header(file: &mut File) -> Result<(ContainerIdentity, [u8; 16]), ContainerError> {
     let mut bytes = [0; HEADER_LEN as usize];
     file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut bytes).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            ContainerError::TruncatedHeader
-        } else {
-            ContainerError::Io(e)
-        }
-    })?;
+    file.read_exact(&mut bytes).map_err(header_read_error)?;
+    decode_header(&bytes)
+}
+
+fn header_read_error(error: io::Error) -> ContainerError {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        ContainerError::TruncatedHeader
+    } else {
+        ContainerError::Io(error)
+    }
+}
+
+fn decode_header(
+    bytes: &[u8; HEADER_LEN as usize],
+) -> Result<(ContainerIdentity, [u8; 16]), ContainerError> {
+    if protected::is_signature(&bytes[..8]) {
+        return Err(ContainerError::ProtectionRequired);
+    }
     if bytes[..8] != MAGIC {
         let version = FormatVersion {
             major: u16::from_le_bytes([bytes[8], bytes[9]]),
@@ -1153,6 +1492,141 @@ mod tests {
     }
 
     #[test]
+    fn protected_conversion_keeps_offsets_checkpoint_and_indexed_history() {
+        use sha2::{Digest, Sha256};
+
+        let dir = Dir::new();
+        let source = dir.0.join("plain.rel");
+        let sealed = dir.0.join("protected.rel");
+        let old_bytes = b"original protected fixture text";
+        let owner = ProtectedOwner {
+            profile_id: [3; 16],
+            owner_id: [5; 16],
+            key_id: [9; 16],
+        };
+        let key = ProtectionKey::from_bytes([7; 32]);
+        let mut plain = Container::create(&source, rel(), owner.owner_id).unwrap();
+        let original = plain.append(old_bytes).unwrap();
+        plain.sync().unwrap();
+        plain.copy_to_protected(&sealed, owner, &key).unwrap();
+        drop(plain);
+        assert_eq!(ProtectedOwner::inspect(&sealed).unwrap(), Some(owner));
+        assert_eq!(ProtectedOwner::inspect(&source).unwrap(), None);
+        assert!(matches!(
+            Container::open_read_only(&sealed),
+            Err(ContainerError::ProtectionRequired)
+        ));
+        assert!(matches!(
+            Container::prepare_protected_checkpoint_open(
+                &sealed,
+                false,
+                owner,
+                &ProtectionKey::from_bytes([8; 32]),
+            ),
+            Err(ContainerError::ProtectionAuthentication)
+        ));
+        let ciphertext = fs::read(&sealed).unwrap();
+        assert!(
+            !ciphertext
+                .windows(old_bytes.len())
+                .any(|range| range == old_bytes)
+        );
+
+        let (mut mounted, _) =
+            Container::prepare_protected_checkpoint_open(&sealed, true, owner, &key)
+                .unwrap()
+                .finish(None)
+                .unwrap();
+        assert_eq!(mounted.identity(), rel());
+        let checkpoint = mounted.capture_checkpoint(None).unwrap().0;
+        let written = mounted.append(b"new turn").unwrap();
+        assert_eq!(
+            written.offset,
+            original.offset + FRAME_HEADER_LEN + original.length
+        );
+        mounted.sync().unwrap();
+        drop(mounted);
+        let (reopened, proof) =
+            Container::prepare_protected_checkpoint_open(&sealed, false, owner, &key)
+                .unwrap()
+                .finish(Some(checkpoint))
+                .unwrap();
+        assert!(proof.is_some());
+        let reader = reopened.leased_frame_reader().unwrap();
+        assert_eq!(
+            reader
+                .read_frame(original, Sha256::digest(old_bytes).into())
+                .unwrap(),
+            old_bytes
+        );
+        assert_eq!(
+            reader
+                .read_frame(written, Sha256::digest(b"new turn").into())
+                .unwrap(),
+            b"new turn"
+        );
+    }
+
+    #[test]
+    fn protected_repair_keeps_only_the_complete_authenticated_frames() {
+        let dir = Dir::new();
+        let path = dir.0.join("protected.rel");
+        let owner = ProtectedOwner {
+            profile_id: [3; 16],
+            owner_id: [5; 16],
+            key_id: [9; 16],
+        };
+        let key = ProtectionKey::from_bytes([7; 32]);
+        let mut writer =
+            Container::create_protected_rel(&path, ReliquaryScope::Project, owner, &key).unwrap();
+        assert_eq!(ProtectedOwner::inspect(&path).unwrap(), Some(owner));
+        assert!(matches!(
+            Container::prepare_protected_checkpoint_open(&path, true, owner, &key),
+            Err(ContainerError::WriterConflict)
+        ));
+        writer.append(b"accepted").unwrap();
+        writer.sync().unwrap();
+        let end = writer.extent().unwrap();
+        let physical_end = writer.file.metadata().unwrap().len();
+        writer.append(&vec![4; 1024 * 1024 + 31]).unwrap();
+        let torn = writer.file.metadata().unwrap().len() - 7;
+        writer.file.set_len(torn).unwrap();
+        drop(writer);
+
+        let opening = Container::prepare_protected_checkpoint_open(&path, false, owner, &key)
+            .unwrap()
+            .finish(None);
+        assert!(matches!(
+            opening,
+            Err(ContainerError::RepairRequired { valid_end }) if valid_end == end
+        ));
+        let mut repair = Container::open_protected_for_repair(&path, owner, &key).unwrap();
+        let plan = repair.plan_tail_repair().unwrap().unwrap();
+        assert_eq!(plan.valid_end(), end);
+        repair.repair_incomplete_tail(plan).unwrap();
+        assert_eq!(repair.file.metadata().unwrap().len(), physical_end);
+        drop(repair);
+
+        let (mut writer, _) =
+            Container::prepare_protected_checkpoint_open(&path, true, owner, &key)
+                .unwrap()
+                .finish(None)
+                .unwrap();
+        assert_eq!(writer.read_frames().unwrap()[0].payload, b"accepted");
+        writer.append(b"retry").unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+
+        let mut image = fs::read(&path).unwrap();
+        image[physical_end as usize] ^= 1;
+        fs::write(&path, image).unwrap();
+        assert!(matches!(
+            Container::open_protected_for_repair(&path, owner, &key),
+            Err(ContainerError::ProtectionAuthentication)
+        ));
+    }
+
+    #[test]
     fn selected_replay_keeps_exact_payloads_and_skipped_clock_effects() {
         let d = Dir::new();
         let p = d.0.join("selected.rel");
@@ -1207,6 +1681,7 @@ mod tests {
         let d = Dir::new();
         let p = d.0.join("directory.rel");
         let mut writer = Container::create(&p, rel(), [5; 16]).unwrap();
+        writer.append(b"short unselected frame").unwrap();
         writer.append(&vec![5; 128 * 1024]).unwrap();
         writer.append(&vec![6; 256 * 1024]).unwrap();
         drop(writer);

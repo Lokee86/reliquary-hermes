@@ -88,7 +88,7 @@ fn archive_search_matches_reference_and_reopens() {
     use reliquary_vector_store::{
         ArchiveVectorStore, CompatibilityProfileStore, PackedVectorStore, VectorGenerationStore,
     };
-    use std::{collections::HashSet, io::Read};
+    use std::{collections::HashSet, io::Read, time::Instant};
 
     const K: usize = 10;
     const QUERIES: usize = 20;
@@ -124,6 +124,37 @@ fn archive_search_matches_reference_and_reopens() {
                 )
             })
             .expect("Archive fixture must have an active vector generation");
+        if let Some(output) = std::env::var_os("RELIQUARY_ARCHIVE_PROFILE_OUTPUT") {
+            let profile = profiles
+                .get_active(generation.compatibility_profile_id)
+                .unwrap();
+            let references = profile
+                .references
+                .iter()
+                .map(|probe| &probe.vector)
+                .collect::<Vec<_>>();
+            assert_eq!(references.len(), 4);
+            let normalization = match profile.normalization {
+                reliquary_vector_store::VectorNormalization::None => "none",
+                reliquary_vector_store::VectorNormalization::L2 => "l2",
+            };
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)
+                .unwrap();
+            serde_json::to_writer(
+                file,
+                &serde_json::json!({
+                    "dimensions": profile.dimensions,
+                    "normalization": normalization,
+                    "query_probe_vectors": &references[..2],
+                    "document_probe_vectors": &references[2..],
+                    "query_vector": references[0],
+                }),
+            )
+            .unwrap();
+        }
         let mapping = archives.get(generation.archive_vector_id).unwrap();
         let sources = mapping
             .fragment_ids
@@ -309,6 +340,7 @@ fn archive_search_matches_reference_and_reopens() {
     let mut first_hybrid = Vec::new();
     let profile = generation.compatibility_profile_id;
     let mut expected_copy = original;
+    let mut timings = Vec::new();
     let mut added_bytes = 0;
     for reopened in [false, true] {
         if reopened {
@@ -348,20 +380,25 @@ fn archive_search_matches_reference_and_reopens() {
             assert_eq!(prefix, original);
             expected_copy = hash(&copy);
         }
-        let rel = Rel::open(&copy).unwrap();
-        let gateway = Gateway::new();
-        let owner = gateway.mount_rel(&rel, false).unwrap();
         let other = Rel::create(temp.path("other.rel")).unwrap();
-        let other_owner = gateway.mount_rel(&other, false).unwrap();
         let token = "synthetic-archive-vector-read-admission-token";
-        let (admission, control) = TrustedHostAdmission::new([HostCredentialBinding::new(
-            "archive-reader",
-            token,
-            [OwnerGrant::ViewRel(owner)],
-        )])
-        .install(&gateway)
-        .unwrap();
-        let instance = admission.authenticate(token).unwrap();
+        let mount = || {
+            let rel = Rel::open(&copy).unwrap();
+            let gateway = Gateway::new();
+            let owner = gateway.mount_rel(&rel, false).unwrap();
+            let other_owner = gateway.mount_rel(&other, false).unwrap();
+            let (admission, control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+                "archive-reader",
+                token,
+                [OwnerGrant::ViewRel(owner)],
+            )])
+            .install(&gateway)
+            .unwrap();
+            let instance = admission.authenticate(token).unwrap();
+            (gateway, admission, control, instance, owner, other_owner)
+        };
+        let (_, _, _, instance, owner, _) = mount();
+        let mut exact_ns = Vec::with_capacity(QUERIES);
         assert_eq!(
             instance
                 .publish_archive_lexical_indexes(owner)
@@ -371,9 +408,11 @@ fn archive_search_matches_reference_and_reopens() {
         );
 
         for (i, (query, expected)) in queries.iter().zip(&expected).enumerate() {
+            let start = Instant::now();
             let actual = instance
                 .search_archive_vectors(owner, profile, query, K)
                 .unwrap();
+            exact_ns.push(start.elapsed().as_nanos() as u64);
             assert_eq!(actual.profile_id, profile);
             assert_eq!(actual.generation_id, generation.id.0);
             assert_eq!(
@@ -392,10 +431,15 @@ fn archive_search_matches_reference_and_reopens() {
                 first.push(actual);
             }
         }
+        drop(instance);
+        let (gateway, admission, control, instance, owner, other_owner) = mount();
+        let mut hybrid_ns = Vec::with_capacity(QUERIES);
         for (i, (text, vector)) in query_text.iter().zip(queries).enumerate() {
+            let start = Instant::now();
             let actual = instance
                 .search_archive_hybrid(owner, profile, text, vector, K)
                 .unwrap();
+            hybrid_ns.push(start.elapsed().as_nanos() as u64);
             assert_eq!(actual.profile_id, profile);
             assert_eq!(actual.generation_id, generation.id.0);
             assert_eq!(
@@ -414,9 +458,15 @@ fn archive_search_matches_reference_and_reopens() {
                 let (source, _) = &sources[ordinal];
                 assert_eq!(hit.ordinal, ordinal);
                 assert_eq!(hit.fragment_id, fragments[ordinal].0);
-                assert_eq!(hit.conversation_id, source.conversation_id);
-                assert_eq!(hit.start_node_id, source.start_node_id);
-                assert_eq!(hit.end_node_id, source.end_node_id);
+                assert!(
+                    hit.conversation_id == source.conversation_id,
+                    "Archive conversation differs"
+                );
+                assert!(
+                    hit.start_node_id == source.start_node_id,
+                    "Archive start differs"
+                );
+                assert!(hit.end_node_id == source.end_node_id, "Archive end differs");
                 assert_eq!(hit.lexical_score, lexical);
                 match (hit.semantic_score, semantic) {
                     (Some(actual), Some(expected)) => assert!((actual - expected).abs() <= 1e-15),
@@ -426,7 +476,10 @@ fn archive_search_matches_reference_and_reopens() {
                 assert!((hit.score - score).abs() <= 1e-15);
             }
             if reopened {
-                assert_eq!(actual, first_hybrid[i]);
+                assert!(
+                    actual == first_hybrid[i],
+                    "Archive hybrid result differs after reopen"
+                );
             } else {
                 first_hybrid.push(actual);
             }
@@ -492,10 +545,27 @@ fn archive_search_matches_reference_and_reopens() {
         drop(gateway);
         fs::remove_file(other.path()).unwrap();
         assert_eq!(fs::read_dir(&temp.root).unwrap().count(), 1);
+        for (search, samples) in [("exact", exact_ns), ("hybrid", hybrid_ns)] {
+            timings.push(serde_json::json!({
+                "lane": "archive_search",
+                "search": search,
+                "lexical_index_publication": if reopened { "after" } else { "before" },
+                "first_ns": samples[0],
+                "steady_ns": &samples[1..],
+                "queries": QUERIES,
+                "top_k": K,
+                "vectors": rows.len(),
+                "dimensions": dimensions,
+                "reference_match": true,
+            }));
+        }
     }
 
     assert_eq!(hash(&fixture), original);
     assert_eq!(hash(&copy), expected_copy);
+    for row in timings {
+        println!("RELIQUARY_PERF {row}");
+    }
     println!(
         "Archive top-{K} matched {QUERIES} exact and {} hybrid reference queries before and after index publication and reopen across {} vectors of {dimensions} dimensions. Index publication added {added_bytes} bytes.",
         query_text.len(),

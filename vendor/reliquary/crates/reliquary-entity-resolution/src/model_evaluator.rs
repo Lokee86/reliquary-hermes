@@ -18,13 +18,36 @@ pub use identity_evaluator::{
 pub const ENTITY_RESOLUTION_SYSTEM_PROMPT: &str = "Resolve the exact supplied Memory mention against only the supplied candidates. Candidate similarity is not proof of identity. Return resolve_existing only for the same referent, create_new only for a distinct durable referent, unresolved when uncertain, and reject transient or non-entity mentions. Keep identity_relation and mention_kind explicit.";
 pub const ENTITY_ADMISSION_SYSTEM_PROMPT: &str = "Decide whether this exact Memory mention is a continuing durable Entity. Reject generic, transient, historical, sentence-local, and wrapper-category mentions. Fine-grained implementation artifacts require recurrence evidence from another Memory. For create_new return a narrow kind and source-grounded stable identity summary; otherwise use kind unknown and an empty summary.";
 
+const ENTITY_MENTION_KINDS: &[&str] = &[
+    "application",
+    "code_component",
+    "code_symbol",
+    "code_type",
+    "data_format",
+    "directory",
+    "domain_entity",
+    "enum_value",
+    "file",
+    "input_action",
+    "programming_language",
+    "repository",
+    "runtime_entity",
+    "service",
+    "subsystem",
+    "tool",
+    "tool_service",
+    "ui_component",
+    "other",
+    "unknown",
+];
+
 pub fn entity_resolution_model_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["decision","reason","target_candidate_index","identity_relation","mention_kind"],"properties":{
         "decision":{"type":"string","enum":["resolve_existing","create_new","unresolved","reject"]},
         "reason":{"type":"string","enum":["context_match","context_conflict_new_identity","named_referent","persistent_artifact","descriptive_identity","first_seen_identity","insufficient_evidence","generic_role","abstract_process","transient_value","sentence_local","wrapper_category","ambiguous","recurrence_required"]},
         "target_candidate_index":{"type":"integer"},
         "identity_relation":{"type":"string","enum":["same_identity","related_distinct","uncertain"]},
-        "mention_kind":{"type":"string","minLength":1,"maxLength":128}
+        "mention_kind":{"type":"string","enum":ENTITY_MENTION_KINDS}
     }})
 }
 
@@ -485,29 +508,11 @@ fn parse_reason(v: &str) -> Result<EntityResolutionReason, EntityResolverError> 
     })
 }
 fn parse_kind(v: &str) -> Result<&'static str, EntityResolverError> {
-    Ok(match v {
-        "application" => "application",
-        "code_component" => "code_component",
-        "code_symbol" => "code_symbol",
-        "code_type" => "code_type",
-        "data_format" => "data_format",
-        "directory" => "directory",
-        "domain_entity" => "domain_entity",
-        "enum_value" => "enum_value",
-        "file" => "file",
-        "input_action" => "input_action",
-        "programming_language" => "programming_language",
-        "repository" => "repository",
-        "runtime_entity" => "runtime_entity",
-        "service" => "service",
-        "subsystem" => "subsystem",
-        "tool" => "tool",
-        "tool_service" => "tool_service",
-        "ui_component" => "ui_component",
-        "other" => "other",
-        "unknown" => "unknown",
-        _ => return Err(invalid("unknown Entity kind")),
-    })
+    ENTITY_MENTION_KINDS
+        .iter()
+        .copied()
+        .find(|kind| *kind == v)
+        .ok_or_else(|| invalid("unknown Entity kind"))
 }
 fn required<'a>(v: &'a Value, k: &str) -> Result<&'a str, EntityResolverError> {
     v.get(k)
@@ -662,6 +667,21 @@ mod tests {
                 .decision,
             ResolutionDecision::Unresolved
         );
+    }
+
+    #[test]
+    fn resolution_schema_exposes_only_supported_mention_kinds() {
+        let schema = entity_resolution_model_schema();
+        let kinds = schema["properties"]["mention_kind"]["enum"]
+            .as_array()
+            .unwrap();
+        for kind in kinds {
+            let kind = kind.as_str().unwrap();
+            assert_eq!(parse_kind(kind).unwrap(), kind);
+        }
+        assert!(kinds.contains(&json!("other")));
+        assert!(kinds.contains(&json!("unknown")));
+        assert!(parse_kind("custom_label").is_err());
     }
 
     #[test]

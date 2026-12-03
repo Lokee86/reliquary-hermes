@@ -1,8 +1,9 @@
 //! Owner-scoped Entity-resolution proposal preparation.
 
+use crate::processing_plan::retry_model_decision;
 use reliquary_entity_resolution::{
-    EntityCandidate, EntityModelEvaluator, MentionSpan, ResolutionOutcome, TextField,
-    rank_candidates,
+    EntityCandidate, EntityModelEvaluator, EntityResolverError, MentionSpan, ResolutionDecision,
+    ResolutionOutcome, TextField, rank_candidates,
 };
 use reliquary_owner_session::model::{CompatibilityProfile, CompatibilityProfileId};
 use reliquary_owner_session::model::{
@@ -112,18 +113,6 @@ impl EntityOwnerSession<'_> {
             Self::MountedPhy(s) => s.dream_duplicate_context(seeds),
         }
     }
-    pub(crate) fn memory_ids_page(
-        &self,
-        after: Option<MemoryId>,
-        limit: usize,
-    ) -> Result<(u64, Vec<MemoryId>), OwnerSessionError> {
-        match self {
-            Self::Rel(session) => session.memory_ids_page(after, limit),
-            Self::Phy(session) => session.memory_ids_page(after, limit),
-            Self::MountedPhy(session) => session.memory_ids_page(after, limit),
-        }
-    }
-
     pub(crate) fn memory_vector_row(
         &self,
         profile: CompatibilityProfileId,
@@ -343,27 +332,75 @@ impl PreparedEntityMention {
         self,
         evaluator: &EntityModelEvaluator<E>,
     ) -> Result<EntityResolutionProposal, EntityWorkflowError> {
-        let mut outcome = evaluator
-            .resolve(&self.body, &self.mention, &self.candidates)
-            .map_err(|error| EntityWorkflowError::Evaluator(error.to_string()))?;
-        let admission =
-            if outcome.decision == reliquary_entity_resolution::ResolutionDecision::CreateNew {
-                let admission = evaluator
-                    .admit(&self.body, &self.mention, &[])
-                    .map_err(|error| EntityWorkflowError::Evaluator(error.to_string()))?;
-                outcome.reason = admission.reason;
-                if admission.materialization.is_none() {
-                    outcome.decision = match admission.decision {
-                        reliquary_entity_resolution::AdmissionDecision::Reject => {
-                            reliquary_entity_resolution::ResolutionDecision::Reject
-                        }
-                        _ => reliquary_entity_resolution::ResolutionDecision::Unresolved,
-                    };
-                }
-                admission.materialization
+        self.evaluate_mention(evaluator, false)
+    }
+
+    pub fn evaluate_for_processing<E: GeneralEndpoint>(
+        self,
+        endpoint: E,
+    ) -> Result<EntityResolutionProposal, EntityWorkflowError> {
+        self.evaluate_mention(&EntityModelEvaluator::new(endpoint), true)
+    }
+
+    fn evaluate_mention<E: GeneralEndpoint>(
+        self,
+        evaluator: &EntityModelEvaluator<E>,
+        recover: bool,
+    ) -> Result<EntityResolutionProposal, EntityWorkflowError> {
+        let evaluate = || evaluator.resolve(&self.body, &self.mention, &self.candidates);
+        let result = if recover {
+            retry_entity_reply(evaluate)
+        } else {
+            evaluate()
+        };
+        let unresolved = || ResolutionOutcome {
+            decision: ResolutionDecision::Unresolved,
+            reason: reliquary_owner_session::model::EntityResolutionReason::InsufficientEvidence,
+        };
+        let mut outcome = match result {
+            Ok(outcome) => outcome,
+            Err(
+                EntityResolverError::InvalidOutput(_)
+                | EntityResolverError::Endpoint(
+                    reliquary_switchboard::GeneralEndpointError::InvalidResponse(_),
+                ),
+            ) if recover => unresolved(),
+            Err(error) => return Err(EntityWorkflowError::Evaluator(error.to_string())),
+        };
+        let admission = if outcome.decision == ResolutionDecision::CreateNew {
+            let evaluate = || evaluator.admit(&self.body, &self.mention, &[]);
+            let result = if recover {
+                retry_entity_reply(evaluate)
             } else {
-                None
+                evaluate()
             };
+            match result {
+                Ok(admission) => {
+                    outcome.reason = admission.reason;
+                    if admission.materialization.is_none() {
+                        outcome.decision = match admission.decision {
+                            reliquary_entity_resolution::AdmissionDecision::Reject => {
+                                ResolutionDecision::Reject
+                            }
+                            _ => ResolutionDecision::Unresolved,
+                        };
+                    }
+                    admission.materialization
+                }
+                Err(
+                    EntityResolverError::InvalidOutput(_)
+                    | EntityResolverError::Endpoint(
+                        reliquary_switchboard::GeneralEndpointError::InvalidResponse(_),
+                    ),
+                ) if recover => {
+                    outcome = unresolved();
+                    None
+                }
+                Err(error) => return Err(EntityWorkflowError::Evaluator(error.to_string())),
+            }
+        } else {
+            None
+        };
         Ok(EntityResolutionProposal {
             owner_id: self.owner_id,
             memory_id: self.memory_id,
@@ -376,6 +413,14 @@ impl PreparedEntityMention {
             admission,
         })
     }
+}
+
+fn retry_entity_reply<T>(
+    evaluate: impl FnMut() -> Result<T, EntityResolverError>,
+) -> Result<T, EntityResolverError> {
+    retry_model_decision(evaluate, |result| {
+        matches!(result, Err(EntityResolverError::InvalidOutput(_)))
+    })
 }
 
 /// Resolve one exact Memory span using only that owner's latest body and Entity

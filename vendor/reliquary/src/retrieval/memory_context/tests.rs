@@ -1,7 +1,10 @@
 use super::*;
+#[cfg(feature = "profile-diagnostics")]
+use crate::diagnostics;
+use crate::diagnostics::{OperationReference, with_operation_reference};
 use crate::{
-    CorrectMemoryRequest, EarlierMemoryContextPackage, MemoryAssociationAction,
-    MemoryAssociationRequest, MemoryBodyId, MemoryContextClock,
+    ContextSourceReference, CorrectMemoryRequest, EarlierMemoryContextPackage,
+    MemoryAssociationAction, MemoryAssociationRequest, MemoryBodyId, MemoryContextClock,
     MemoryContextDeliveryOutcome as Delivery, MemoryContextFollowUp, MemoryDeliveryStatus,
     OwnerKind, Phylactery, RelDependencyScope,
 };
@@ -153,6 +156,28 @@ impl GeneralEndpoint for Script {
             ("earlier", 1) => {
                 json!({"claims": [], "gaps": ["One source from the earlier package is unavailable."], "follow_up": []})
             }
+            ("standalone", 0) => action(
+                "search_archive",
+                json!("quasar after 2026-11-22"),
+                Value::Null,
+                json!("source"),
+            ),
+            ("standalone", 1) => {
+                reference("archive", "accepted release rule");
+                heads(json!([]))
+            }
+            ("standalone follow-up", 0) => {
+                reference("archive", "accepted release rule");
+                heads(json!([]))
+            }
+            ("standalone", 2) | ("standalone follow-up", 1) => json!({
+                "claims": [{
+                    "text": "The marker belongs on the outbound packet.",
+                    "references": [reference("archive", "accepted release rule")],
+                }],
+                "gaps": [],
+                "follow_up": [],
+            }),
             ("selected project", 0) => action(
                 "search_memories",
                 json!("approved beacon"),
@@ -629,6 +654,8 @@ fn context_package_gates_followups_and_recovers_one_rel_award() {
         .join(".test-tmp")
         .join(format!("memory-context-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
+    #[cfg(feature = "profile-diagnostics")]
+    let diagnostic_log = diagnostics::install_profile_log(&dir).unwrap();
     let rel_path = dir.join("test.rel");
     let phy_path = dir.join("test.phy");
     let (rel, phy, first, link) = seed(&rel_path, &phy_path);
@@ -664,6 +691,56 @@ fn context_package_gates_followups_and_recovers_one_rel_award() {
         .publish_archive_vectors(owner, &runtime, None)
         .unwrap()
         .unwrap();
+    // The standalone route can read a known source before any Context call,
+    // then reuse checked evidence from a prior package without a delivery receipt.
+    drop((instance, admission, gateway));
+    let before_inspection = fs::read(&rel_path).unwrap();
+    let (gateway, admission, instance) = mount(&rel, &phy);
+    let mut inspection = instance
+        .begin_context_inspection(owner, Some(active.clone()), RelDependencyScope::All)
+        .unwrap();
+    let archive = ContextSourceReference::Archive {
+        owner_id: owner,
+        conversation: "history".into(),
+        start_node: "source-10".into(),
+        end_node: "source-10".into(),
+        generation: None,
+        archive_version: None,
+        start_byte: Some(4),
+        end_byte: Some(25),
+    };
+    let exact = inspection
+        .exact(MemoryContextFollowUp::Archive, &archive)
+        .unwrap();
+    assert_eq!(
+        exact["result"]["data"][0]["content"],
+        "accepted release rule"
+    );
+    let clock = || MemoryContextClock {
+        request_time_ns: NOW,
+        calendar_zone: "UTC",
+    };
+    let initial = inspection
+        .retrieve("standalone", &[], 0, clock(), &runtime, || true)
+        .unwrap();
+    let citation = &initial.claims[0].references[0];
+    let evidence = initial.evidence[citation].clone();
+    let follow_up = inspection
+        .retrieve(
+            "standalone follow-up",
+            &[evidence],
+            0,
+            clock(),
+            &runtime,
+            || true,
+        )
+        .unwrap();
+    assert_eq!(follow_up.claims[0].text, initial.claims[0].text);
+    drop((inspection, instance, admission, gateway));
+    assert_eq!(fs::read(&rel_path).unwrap(), before_inspection);
+    assert_eq!(fs::read(&phy_path).unwrap(), before_phy);
+    let (gateway, admission, instance) = mount(&rel, &phy);
+
     let status = Arc::new(Mutex::new(BTreeMap::new()));
     let connect = |admission: &crate::HostAdmissionAdapter| {
         let status = status.clone();
@@ -680,6 +757,11 @@ fn context_package_gates_followups_and_recovers_one_rel_award() {
     let mut turn = instance
         .begin_memory_context_turn(Some(owner), Some(active.clone()), "conversation", "first")
         .unwrap();
+    let live = turn.live_status_reader();
+    let other_turn = instance
+        .begin_memory_context_turn(Some(owner), Some(active.clone()), "conversation", "second")
+        .unwrap();
+    let other_live = other_turn.live_status_reader();
     let before = fs::metadata(&rel_path).unwrap().len();
     let score = |id| {
         instance
@@ -710,12 +792,41 @@ fn context_package_gates_followups_and_recovers_one_rel_award() {
     let first_delivery = turn.prepare_delivery(&[projection], &router).unwrap();
     let operation = first_delivery.operation;
     assert!(first_delivery.opens_exact_tools);
+    let diagnostic_reference = OperationReference::new();
+    let waiting = live.snapshot().unwrap();
+    assert_eq!(waiting.items[0].state, crate::LiveState::Waiting);
     assert_eq!(
-        turn.resolve_delivery(&operation.stable_id, &router)
-            .unwrap(),
+        waiting.items[0].waiting_on,
+        Some(crate::LiveWaitReason::Delivery)
+    );
+    assert!(other_live.snapshot().unwrap().items.is_empty());
+    assert!(
+        instance
+            .live_status(owner, OwnerKind::Rel)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    drop(other_turn);
+    assert_eq!(
+        other_live.snapshot().unwrap_err().kind(),
+        ProductErrorKind::Stale
+    );
+    assert_eq!(
+        with_operation_reference(diagnostic_reference, || {
+            turn.resolve_delivery(&operation.stable_id, &router)
+                .unwrap()
+        }),
         Delivery::Pending
     );
     assert!(!turn.has_exact_tools());
+    let pending = &live.snapshot().unwrap().items[0];
+    assert_eq!(pending.state, crate::LiveState::Waiting);
+    assert_eq!(pending.operation_ref, Some(diagnostic_reference));
+    assert_eq!(
+        pending.diagnostic.unwrap().code(),
+        crate::diagnostics::DiagnosticCode::DeliveryUnconfirmed
+    );
     assert_eq!(score(first), 99);
     assert_eq!(fs::metadata(&rel_path).unwrap().len(), before);
     status.lock().unwrap().insert(
@@ -723,13 +834,19 @@ fn context_package_gates_followups_and_recovers_one_rel_award() {
         MemoryDeliveryStatus::Confirmed(operation.clone()),
     );
     assert_eq!(
-        turn.resolve_delivery(&operation.stable_id, &router)
-            .unwrap(),
+        with_operation_reference(diagnostic_reference, || {
+            turn.resolve_delivery(&operation.stable_id, &router)
+                .unwrap()
+        }),
         Delivery::Confirmed {
             recorded_memory_use: true
         }
     );
     assert!(turn.has_exact_tools());
+    assert_eq!(
+        live.snapshot().unwrap().items[0].state,
+        crate::LiveState::Complete
+    );
     assert_eq!(score(first), 100);
     assert_eq!(score(link), 99);
     let exact = turn
@@ -837,5 +954,25 @@ fn context_package_gates_followups_and_recovers_one_rel_award() {
     );
     assert!(session.accepted_external_use(&exact.stable_id).is_none());
     drop(session);
+    #[cfg(feature = "profile-diagnostics")]
+    {
+        drop(diagnostic_log);
+        let log = fs::read_to_string(dir.join("diagnostics.jsonl")).unwrap();
+        let reference = diagnostic_reference.to_string();
+        let outcomes: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["operation_ref"] == reference)
+            .collect();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0]["phase"], "delivery");
+        assert_eq!(outcomes[0]["outcome"], "deferred");
+        assert_eq!(outcomes[0]["code"], "delivery_unconfirmed");
+        assert_eq!(outcomes[0]["action"], "reconcile");
+        assert_eq!(outcomes[1]["outcome"], "completed");
+    }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "tests/local_performance.rs"]
+mod local_performance;

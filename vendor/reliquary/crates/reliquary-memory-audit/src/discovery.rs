@@ -273,10 +273,7 @@ fn dispatch(
         )
         .map_err(|error| match error {
             GeneralEndpointError::InvalidResponse(_) => AuditError::UnreadableResponse,
-            GeneralEndpointError::Backpressure { retry_after, .. } => {
-                AuditError::Endpoint { retry_after }
-            }
-            _ => AuditError::Endpoint { retry_after: None },
+            error => AuditError::Endpoint((&error).into()),
         })?;
     serde_json::to_writer(ResponseLimit(batch.limits.max_response_bytes), &response)
         .map_err(|_| AuditError::UnreadableResponse)?;

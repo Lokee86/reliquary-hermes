@@ -1,37 +1,37 @@
 //! Execute Application-declared stages against authenticated mounted owners.
 use crate::{
-    GatewayError, Instance, OwnerId, OwnerSessionError, ProcessingState,
+    GatewayError, Instance, LiveStage, OwnerId, OwnerSessionError, ProcessingState,
+    entity_processing::EntityStages,
     insomnia_worker::{SharedEndpoint, now_ns},
+    instance_processing::ProcessingLive,
 };
 use reliquary_application::{
     DreamClassifier, DreamOwnerWriter, DreamVerificationPolicy, DreamVerifier, DreamWorkflowError,
     SwitchboardEmbeddingEndpoint, VectorWorkflowError,
-    import_entity_work::accepted_import_entity_work,
     live_processing::{commit_live_dream, prepare_live_dream},
     native_import_workflow::{NativeImportDreamCandidates, NativeImportPostprocessingPlan},
     prepare_compatibility_profile,
     processing_plan::{
-        ImportStage, ImportStageOutcome, ImportStageRun, StageState, coordinate_import_stages,
+        ImportProcessingTarget, ImportStage, ImportStageOutcome, ImportStageRun, StageState,
+        coordinate_import_stages,
     },
     verify_compatibility_profile,
 };
 use reliquary_owner_session::{
-    InsomniaWorkState, PhyWriter,
+    PhyWriter,
     model::{CompatibilityProfileId, MemoryId},
 };
 use reliquary_switchboard::{EmbeddingEndpoint, GeneralEndpoint};
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 const VECTOR_BATCH: usize = 32;
 
 pub(crate) struct ImportProcessingRoutes {
     pub dream: Option<Arc<dyn GeneralEndpoint>>,
+    pub entity_extraction: Option<Arc<dyn GeneralEndpoint>>,
     pub entity: Option<Arc<dyn GeneralEndpoint>>,
     pub embedding: Option<Arc<dyn EmbeddingEndpoint>>,
     pub dream_policy: [u8; 32],
@@ -42,99 +42,151 @@ pub(crate) fn run_import_stages(
     owner: OwnerId,
     phy: Option<OwnerId>,
     import_id: &str,
+    target: ImportProcessingTarget,
     routes: ImportProcessingRoutes,
     stop: &AtomicBool,
+    live: &ProcessingLive,
     mut report: impl FnMut(ImportStage, StageState, usize),
 ) -> Result<ProcessingState, GatewayError> {
     let stopped = || stop.load(Ordering::Acquire);
     if stopped() {
         return Ok(ProcessingState::Stopped);
     }
-    let (recovering_seal, copied_phy) = instance.with_writable_reliquary(owner, |session| {
-        let bound =
-            session.validate_copied_import_destination(import_id, phy.map(OwnerId::as_bytes))?;
-        Ok::<_, OwnerSessionError>((session.native_import_settlement(import_id).is_some(), bound))
-    })??;
-    let Some(embedding) = routes.embedding else {
-        report(ImportStage::Vectors, StageState::NotConfigured, 0);
-        return Ok(ProcessingState::Incomplete);
+    let (recovering_seal, copied_phy, publish_archive) =
+        instance.with_writable_reliquary(owner, |session| {
+            let bound = session
+                .validate_copied_import_destination(import_id, phy.map(OwnerId::as_bytes))?;
+            // The service owns publication for a governed copy. Its existing
+            // processing fence applies to the Archive cut and the vector write.
+            let publish_archive = instance.processing_publication.is_some()
+                && session.copied_import_destination(import_id)?.is_some();
+            Ok::<_, OwnerSessionError>((
+                session.native_import_settlement(import_id).is_some(),
+                bound,
+                publish_archive,
+            ))
+        })??;
+    let routed = phy
+        .map(|phy| instance.native_import_routed_memory_ids(owner, import_id, phy))
+        .transpose()?
+        .unwrap_or_default();
+    let mut targets = vec![(owner, instance.native_import_memory_ids(owner, import_id)?)];
+    if let Some(phy) = phy {
+        targets.push((phy, routed.clone()));
+    }
+    let entities = EntityStages {
+        instance,
+        source: owner,
+        open_import: (!recovering_seal).then_some(import_id),
+        stop,
+        live,
     };
     if recovering_seal {
-        return verify_import_seal(instance, owner, phy, import_id, embedding, report);
+        let Some(embedding) = routes.embedding else {
+            report(ImportStage::Vectors, StageState::NotConfigured, 0);
+            return Ok(ProcessingState::Incomplete);
+        };
+        live.rel.running(LiveStage::Publication);
+        verify_import_seal(
+            instance,
+            owner,
+            phy,
+            import_id,
+            ProcessingLive::embedding(&live.rel, embedding),
+            &mut report,
+        )?;
+        if stopped() {
+            return Ok(ProcessingState::Stopped);
+        }
+        let extraction =
+            entities.extract(&targets, routes.entity_extraction.as_ref(), usize::MAX)?;
+        report(
+            ImportStage::EntityExtraction,
+            extraction.state,
+            extraction.completed,
+        );
+        if stopped() {
+            return Ok(ProcessingState::Stopped);
+        }
+        if extraction.state != StageState::Complete {
+            return Ok(if extraction.state == StageState::Deferred {
+                ProcessingState::Deferred
+            } else {
+                ProcessingState::Incomplete
+            });
+        }
+        let resolution = entities
+            .resolve(&targets, routes.entity.as_ref(), usize::MAX)?
+            .0;
+        report(ImportStage::Entity, resolution.state, resolution.completed);
+        return Ok(if stopped() {
+            ProcessingState::Stopped
+        } else if resolution.state == StageState::Complete {
+            ProcessingState::Ready
+        } else {
+            ProcessingState::Incomplete
+        });
     }
     let mut plan = NativeImportPostprocessingPlan::default();
-    let dream = routes.dream.map(SharedEndpoint);
-    let entity = routes.entity.map(SharedEndpoint);
-    let embedding = SwitchboardEmbeddingEndpoint::new(embedding);
-    let mut routed = BTreeSet::<MemoryId>::new();
+    let dream = routes.dream;
     let mut profile = None;
     let result = coordinate_import_stages(
+        target,
         stopped,
         |stage| {
             let result = match stage {
-                ImportStage::Entity => (|| {
-                    let episodes = instance.with_writable_reliquary(owner, |session| {
-                        let mut episodes = Vec::new();
-                        session.scoped_insomnia_status(Some(import_id), now_ns(), |work| {
-                            if work.state == InsomniaWorkState::Complete {
-                                episodes.push(work.id);
-                            }
-                        })?;
-                        Ok::<_, reliquary_owner_session::OwnerSessionError>(episodes)
-                    })??;
-                    let mut count = 0;
-                    for episode in episodes {
-                        if stopped() {
-                            break;
-                        }
-                        let work = instance.with_rel_writer(owner, |writer| {
-                            let checkpoint =
-                                writer.completed_import_extraction(import_id, episode)?;
-                            accepted_import_entity_work(
-                                writer.read_session(),
-                                checkpoint,
-                                phy.map(OwnerId::as_bytes),
-                            )
-                        })??;
-                        routed.extend(work.routed_memories);
-                        for mention in work.mentions {
-                            if stopped() {
-                                break;
-                            }
-                            let local = mention.owner_id == owner.as_bytes();
-                            let endpoint =
-                                entity.as_ref().ok_or(GatewayError::RetrievalUnavailable(
-                                    "Entity processing requires a configured route",
-                                ))?;
-                            let result = if local {
-                                instance.resolve_native_import_entity_mention(
-                                    import_id,
-                                    mention,
-                                    endpoint.clone(),
-                                    now_ns(),
-                                )?
-                            } else {
-                                instance.resolve_and_publish_entity_mention(
-                                    mention,
-                                    endpoint.clone(),
-                                    now_ns(),
-                                )?
-                            };
-                            if local {
-                                plan.entity_mentions.push(result.key);
-                            }
-                            count += 1;
-                        }
-                    }
-                    Ok(count)
-                })(),
+                ImportStage::EntityExtraction => {
+                    let progress = entities.extract(
+                        &targets,
+                        routes.entity_extraction.as_ref(),
+                        usize::MAX,
+                    )?;
+                    return Ok(entity_stage_outcome(
+                        progress.state,
+                        progress.completed,
+                        stopped(),
+                    ));
+                }
+                ImportStage::Entity => {
+                    let (progress, mentions) =
+                        entities.resolve(&targets, routes.entity.as_ref(), usize::MAX)?;
+                    plan.entity_mentions = mentions;
+                    return Ok(entity_stage_outcome(
+                        progress.state,
+                        progress.completed,
+                        stopped(),
+                    ));
+                }
                 ImportStage::Relationship => {
                     // Relationships require a typed source-authorized proposal.
                     return Ok(ImportStageOutcome::NotConfigured);
                 }
+                ImportStage::Vectors if routes.embedding.is_none() => {
+                    return Ok(ImportStageOutcome::NotConfigured);
+                }
+                ImportStage::Dream
+                    if dream.is_none()
+                        && (!targets[0].1.is_empty() || copied_phy && !routed.is_empty()) =>
+                {
+                    return Ok(ImportStageOutcome::NotConfigured);
+                }
                 ImportStage::Vectors => (|| {
-                    let id = instance
-                        .publish_native_import_embedding_profile(owner, import_id, &embedding)?;
+                    let embedding =
+                        routes
+                            .embedding
+                            .as_ref()
+                            .ok_or(GatewayError::RetrievalUnavailable(
+                                "import vector processing requires a configured embedding route",
+                            ))?;
+                    let rel_embedding = SwitchboardEmbeddingEndpoint::new(
+                        ProcessingLive::embedding(&live.rel, embedding.clone()),
+                    );
+                    live.rel.running(LiveStage::Vectors);
+                    let id = instance.publish_native_import_embedding_profile(
+                        owner,
+                        import_id,
+                        &rel_embedding,
+                    )?;
                     let missing =
                         instance.native_import_missing_memory_vectors(owner, import_id, id)?;
                     for ids in missing.chunks(VECTOR_BATCH) {
@@ -142,12 +194,30 @@ pub(crate) fn run_import_stages(
                             break;
                         }
                         instance.publish_native_import_memory_vectors(
-                            owner, import_id, id, ids, &embedding,
+                            owner,
+                            import_id,
+                            id,
+                            ids,
+                            &rel_embedding,
                         )?;
+                        live.rel.committed(LiveStage::Vectors, None);
+                    }
+                    if publish_archive && !stopped() {
+                        instance.publish_archive_vectors_for_scope(
+                            owner,
+                            Some(import_id),
+                            id,
+                            &rel_embedding,
+                        )?;
+                        live.rel.committed(LiveStage::Vectors, None);
                     }
                     profile = Some(id);
                     plan.memory_vector_profiles.push(id);
                     if let Some(phy) = phy.filter(|_| !routed.is_empty() && !stopped()) {
+                        let status = live.owner(false, LiveStage::Vectors);
+                        let phy_embedding = SwitchboardEmbeddingEndpoint::new(
+                            ProcessingLive::embedding(status, embedding.clone()),
+                        );
                         instance.authorize_routed_owners(owner, phy)?;
                         let accepted = instance
                             .with_writable_reliquary(owner, |rel| {
@@ -159,8 +229,7 @@ pub(crate) fn run_import_stages(
                         let phy_profile = instance.with_entity_phy_writer(phy, |writer| {
                             writer.publish_compatibility_profile(accepted)
                         })??;
-                        let ids = routed.iter().copied().collect::<Vec<_>>();
-                        for ids in ids.chunks(VECTOR_BATCH) {
+                        for ids in routed.chunks(VECTOR_BATCH) {
                             if stopped() {
                                 break;
                             }
@@ -168,9 +237,10 @@ pub(crate) fn run_import_stages(
                                 phy,
                                 phy_profile,
                                 ids,
-                                &embedding,
+                                &phy_embedding,
                             )?;
                             instance.publish_owner_memory_vectors(&prepared)?;
+                            status.committed(LiveStage::Vectors, None);
                         }
                     }
                     Ok(missing.len() + routed.len())
@@ -181,7 +251,7 @@ pub(crate) fn run_import_stages(
                             "Dream requires a prepared embedding profile".into(),
                         )
                     })?;
-                    let memories = instance.native_import_memory_ids(owner, import_id)?;
+                    let memories = &targets[0].1;
                     let destination = phy.filter(|_| copied_phy && !routed.is_empty());
                     if memories.is_empty() && destination.is_none() {
                         return Ok(Some(0));
@@ -189,12 +259,18 @@ pub(crate) fn run_import_stages(
                     let endpoint = dream.as_ref().ok_or(GatewayError::RetrievalUnavailable(
                         "Dream processing requires a configured route",
                     ))?;
-                    let classifier = DreamClassifier::new(endpoint.clone());
-                    let verifier = DreamVerifier::new(endpoint.clone());
-                    for &source in &memories {
+                    let rel_endpoint = SharedEndpoint(ProcessingLive::general(
+                        &live.rel,
+                        LiveStage::Dream,
+                        endpoint.clone(),
+                    ));
+                    let classifier = DreamClassifier::new(rel_endpoint.clone());
+                    let verifier = DreamVerifier::new(rel_endpoint);
+                    for &source in memories {
                         if stopped() {
                             break;
                         }
+                        live.rel.running(LiveStage::Dream);
                         let complete = instance.process_native_import_dream(
                             owner,
                             import_id,
@@ -211,9 +287,16 @@ pub(crate) fn run_import_stages(
                         if !complete {
                             return Ok(None);
                         }
+                        live.rel.committed(LiveStage::Dream, None);
                     }
                     let mut count = memories.len();
                     if let Some(destination) = destination {
+                        let status = live.owner(false, LiveStage::Dream);
+                        let phy_endpoint = SharedEndpoint(ProcessingLive::general(
+                            status,
+                            LiveStage::Dream,
+                            endpoint.clone(),
+                        ));
                         for &source in &routed {
                             if stopped() {
                                 break;
@@ -225,20 +308,27 @@ pub(crate) fn run_import_stages(
                                 source,
                                 profile,
                                 routes.dream_policy,
-                                endpoint,
+                                &phy_endpoint,
                                 stop,
                             )? {
                                 return Ok(None);
                             }
                             count += 1;
+                            status.committed(LiveStage::Dream, None);
                         }
                     }
                     Ok(Some(count))
                 })()
                 .and_then(|result| result.ok_or(GatewayError::HostStatusUnknown)),
-                ImportStage::HistoricalFreshness => instance
-                    .finish_native_import_postprocessing(owner, import_id, &plan, now_ns())
-                    .map(|_| 1),
+                ImportStage::HistoricalFreshness => {
+                    live.rel.running(LiveStage::Publication);
+                    instance
+                        .finish_native_import_postprocessing(owner, import_id, &plan, now_ns())
+                        .map(|_| {
+                            live.rel.committed(LiveStage::Publication, None);
+                            1
+                        })
+                }
             };
             match result {
                 Ok(count) => Ok(ImportStageOutcome::Complete(count)),
@@ -251,9 +341,22 @@ pub(crate) fn run_import_stages(
     Ok(match result {
         ImportStageRun::Ready => ProcessingState::Ready,
         ImportStageRun::Incomplete => ProcessingState::Incomplete,
+        ImportStageRun::Deferred => ProcessingState::Deferred,
         ImportStageRun::Held => ProcessingState::Held,
         ImportStageRun::Stopped => ProcessingState::Stopped,
     })
+}
+
+fn entity_stage_outcome(state: StageState, completed: usize, stopped: bool) -> ImportStageOutcome {
+    if stopped || state == StageState::Complete {
+        ImportStageOutcome::Complete(completed)
+    } else if state == StageState::NotConfigured {
+        ImportStageOutcome::NotConfigured
+    } else if state == StageState::Deferred {
+        ImportStageOutcome::Deferred(completed)
+    } else {
+        ImportStageOutcome::Held
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -305,7 +408,7 @@ fn with_copied_phy_writer<T>(
         rel.validate_native_import_postprocessing(import_id)?;
         rel.read_session()
             .validate_copied_import_destination(import_id, Some(phy.as_bytes()))?;
-        instance.with_entity_phy_writer(phy, |writer| {
+        instance.with_entity_phy_writer_in_fence(phy, |writer| {
             let _publication = instance
                 .credential_publication
                 .read()
@@ -318,9 +421,8 @@ fn with_copied_phy_writer<T>(
 
 fn copied_dream_error(error: DreamWorkflowError) -> GatewayError {
     match error {
-        DreamWorkflowError::IncompleteFrontier | DreamWorkflowError::StaleSnapshot => {
-            GatewayError::HostStatusUnknown
-        }
+        DreamWorkflowError::IncompleteFrontier => GatewayError::HostStatusUnknown,
+        DreamWorkflowError::StaleSnapshot => OwnerSessionError::StaleDreamCut.into(),
         other => OwnerSessionError::Record(other.to_string()).into(),
     }
 }
@@ -410,7 +512,6 @@ pub(crate) fn verify_import_seal(
     };
     instance.finish_native_import_postprocessing(owner, import_id, &plan, now_ns())?;
     for stage in [
-        ImportStage::Entity,
         ImportStage::Vectors,
         ImportStage::Dream,
         ImportStage::HistoricalFreshness,

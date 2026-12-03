@@ -128,6 +128,26 @@ fn fixture_reply(request: &Value, changed_profile: bool) -> Value {
         })
     };
     let output = match schema {
+        "insomnia_memory_entity_mentions" => {
+            let input: Value = serde_json::from_str(
+                request["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            let rows = input["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["memory_key"].as_str().unwrap().to_owned(),
+                        json!({"entity_mentions":[]}),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            json!({"memories":rows})
+        }
         "insomnia_authority_disposition_ledger" => json!({
             "turns":{"accepted":[clause("fact","project",PROJECT),clause("preference","communication",PRIVATE)]},
             "evidence_requests":[]

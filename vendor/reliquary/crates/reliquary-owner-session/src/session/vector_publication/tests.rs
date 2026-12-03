@@ -371,6 +371,10 @@ fn archive_lexical_snapshot_follows_activation_and_pinned_readers_keep_their_cut
         .prepare()
         .unwrap();
     assert!(persist_lexical_source(&mut writer, profile) > 0);
+    let bytes = fs::metadata(&source).unwrap().len();
+    assert_eq!(activate_lexical_source(&mut writer, profile), first);
+    assert_eq!(persist_lexical_source(&mut writer, profile), 0);
+    assert_eq!(fs::metadata(&source).unwrap().len(), bytes);
     let pinned = writer
         .read_session()
         .archive_hybrid_view(profile)

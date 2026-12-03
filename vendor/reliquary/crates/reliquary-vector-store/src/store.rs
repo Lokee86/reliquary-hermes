@@ -86,11 +86,18 @@ impl PackedVectorBacking {
         start: usize,
         end: usize,
         matrix_len: usize,
+        page: &mut Option<(usize, Vec<u8>)>,
     ) -> Result<Vec<u8>, PackedVectorError> {
         let mut row = Vec::with_capacity(end - start);
         for page_index in start / MATRIX_PAGE_BYTES..=(end - 1) / MATRIX_PAGE_BYTES {
             let page_start = page_index * MATRIX_PAGE_BYTES;
-            let bytes = self.read_page(reader, object, page_index, matrix_len)?;
+            if page.as_ref().is_none_or(|(index, _)| *index != page_index) {
+                *page = Some((
+                    page_index,
+                    self.read_page(reader, object, page_index, matrix_len)?,
+                ));
+            }
+            let (_, bytes) = page.as_ref().expect("verified matrix page");
             let page_end = page_start + bytes.len();
             row.extend_from_slice(
                 &bytes[start.max(page_start) - page_start..end.min(page_end) - page_start],
@@ -155,6 +162,24 @@ impl PackedVectorStore {
         id: PackedVectorId,
         row: u64,
     ) -> Result<Vec<f32>, PackedVectorError> {
+        self.f32_row_reader(id)(row)
+    }
+
+    /// Read rows from one immutable matrix, reusing the last verified page.
+    pub fn f32_row_reader(
+        &self,
+        id: PackedVectorId,
+    ) -> impl FnMut(u64) -> Result<Vec<f32>, PackedVectorError> {
+        let mut page = None;
+        move |row| self.read_f32_row_cached(id, row, &mut page)
+    }
+
+    fn read_f32_row_cached(
+        &self,
+        id: PackedVectorId,
+        row: u64,
+        page: &mut Option<(usize, Vec<u8>)>,
+    ) -> Result<Vec<f32>, PackedVectorError> {
         let entry = self.entry(id)?;
         if entry.info.schema.scalar != lodestone_packed::ScalarType::F32 {
             return Err(PackedVectorError::CorruptRecord(
@@ -194,7 +219,7 @@ impl PackedVectorStore {
             .ok_or(PackedVectorError::CorruptRecord("packed-vector row index"))?;
         let (reader, object, backing) = self.backing(entry)?;
         let bytes = backing
-            .read_row(reader, object, start, end, matrix_len)
+            .read_row(reader, object, start, end, matrix_len, page)
             .inspect_err(|_| reader.fence_writes())?;
         Ok(floats(&bytes))
     }

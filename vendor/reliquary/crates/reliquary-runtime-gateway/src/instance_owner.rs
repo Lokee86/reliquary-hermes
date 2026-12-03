@@ -165,7 +165,32 @@ impl Instance {
         })??)
     }
 
+    /// Write a verified maintenance candidate from the existing authenticated REL lease.
+    pub fn stage_terminal_memory_prune(
+        &self,
+        owner: OwnerId,
+        candidate: &Path,
+        selected: &[reliquary_owner_session::model::MemoryId],
+        protection: Option<(
+            reliquary_owner_session::ProtectedOwner,
+            &reliquary_owner_session::ProtectionKey,
+        )>,
+    ) -> Result<reliquary_owner_session::PrunedOwnerCopyReport, GatewayError> {
+        self.with_rel_writer(owner, |writer| {
+            writer.stage_terminal_memory_prune(candidate, selected, protection)
+        })?
+        .map_err(|error| GatewayError::OwnerSession(OwnerSessionError::Record(error)))
+    }
+
     pub(super) fn with_rel_writer<T>(
+        &self,
+        owner: OwnerId,
+        operation: impl FnOnce(&mut RelWriter) -> T,
+    ) -> Result<T, GatewayError> {
+        self.with_processing_publication(|| self.with_rel_writer_unfenced(owner, operation))?
+    }
+
+    fn with_rel_writer_unfenced<T>(
         &self,
         owner: OwnerId,
         operation: impl FnOnce(&mut RelWriter) -> T,
@@ -200,6 +225,28 @@ impl Instance {
         let result = operation(&mut writer);
         writer.refresh_checkpoint_if_due();
         Ok(result)
+    }
+
+    /// Bind subsequent worker effects to a scoped service publication fence.
+    pub fn bind_processing_publication(&mut self, fence: ProcessingPublicationFence) {
+        self.processing_publication = Some(fence);
+    }
+
+    pub(super) fn with_processing_publication<T>(
+        &self,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, GatewayError> {
+        let Some(fence) = &self.processing_publication else {
+            return Ok(operation());
+        };
+        let mut operation = Some(operation);
+        let mut result = None;
+        fence(&mut || {
+            if let Some(operation) = operation.take() {
+                result = Some(operation());
+            }
+        })?;
+        result.ok_or(GatewayError::CredentialRevoked)
     }
 
     pub fn claim_next_insomnia_input(

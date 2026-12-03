@@ -41,6 +41,27 @@ pub use reliquary_owner_session::{
     SemanticGraphCut, SemanticGraphMemory, SemanticGraphMemoryPage, SemanticGraphRelationPage,
 };
 impl Instance {
+    /// Save a user-origin Memory at the selected owner's cut. The first accepted
+    /// request binds its timestamp, even when the caller retries with a new clock.
+    pub fn save_timed_memory_at_cut(
+        &self,
+        owner: OwnerId,
+        kind: OwnerKind,
+        expected: InspectionCut,
+        request: CreateMemoryRequest,
+    ) -> Result<CreateMemoryReceipt, ProductError> {
+        self.require(match kind {
+            OwnerKind::Rel => crate::OwnerGrant::ManageRel(owner),
+            OwnerKind::Phylactery => crate::OwnerGrant::OperatePhylactery(owner),
+        })?;
+        Ok(self.inner.management_save_timed_memory_at_cut(
+            owner.into(),
+            kind == OwnerKind::Phylactery,
+            expected,
+            request,
+        )?)
+    }
+
     /// Read the current graph and inspection cut without visiting a Memory.
     pub fn semantic_graph_inspection_cut(
         &self,

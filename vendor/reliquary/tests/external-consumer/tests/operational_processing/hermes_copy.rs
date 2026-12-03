@@ -104,6 +104,7 @@ fn fixture_response(request: &Value, _: bool) -> Value {
                 output["ownership"].as_object_mut().unwrap().remove("g001");
             }
             "insomnia_memory_wording" => output["candidates"].as_array_mut().unwrap().truncate(1),
+            "insomnia_memory_entity_mentions" => {}
             _ => panic!("unexpected fixture schema"),
         }
         output
@@ -159,6 +160,12 @@ fn hermes_copy_extension_preserves_exact_replay_and_terminal_scope() {
     let rel = Rel::create(&path).unwrap();
     let (owner, instance, foreign) = mount(&rel);
     let first = instance.stage_native_import(owner, initial()).unwrap();
+    let staged = instance.live_status(owner, OwnerKind::Rel).unwrap();
+    assert!(staged.items.iter().any(|item| {
+        item.workflow == reliquary_memory::LiveWorkflow::Import
+            && item.state == reliquary_memory::LiveState::Complete
+            && item.last_progress_at_ms.is_some()
+    }));
     let length = || fs::metadata(&path).unwrap().len();
     let unchanged = length();
     assert_eq!(
@@ -185,6 +192,13 @@ fn hermes_copy_extension_preserves_exact_replay_and_terminal_scope() {
     let report = process(&first.import_id);
     assert_eq!(report.state, ProcessingState::Ready, "{report:?}");
     assert_eq!(report.insomnia.rel_memories, 1);
+    let progress = instance.live_status(owner, OwnerKind::Rel).unwrap();
+    assert!(progress.items.iter().any(|item| {
+        item.workflow == reliquary_memory::LiveWorkflow::Processing
+            && item.state == reliquary_memory::LiveState::Complete
+            && item.stage == Some(reliquary_memory::LiveStage::Publication)
+            && item.last_progress_at_ms.is_some()
+    }));
 
     let unchanged = length();
     let mut edited = copied(&scope, "known-branch", "accepted");

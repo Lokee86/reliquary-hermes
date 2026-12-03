@@ -88,7 +88,7 @@ fn identity_separation_proofs_survive_exact_and_suffix_checkpoints() {
         old_proof.retained_records + 1
     );
     assert_ne!(confirmed_proof.digest, old_proof.digest);
-    assert_eq!(Entry::open(&slot).unwrap().manifest.separation_cut, 1);
+    assert_eq!(Entry::open(&slot, None).unwrap().manifest.separation_cut, 1);
     drop((lease, cold));
 
     let (lease, exact, _) = admit(&source, &slot, false).unwrap();

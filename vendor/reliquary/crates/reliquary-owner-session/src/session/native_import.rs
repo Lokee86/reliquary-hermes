@@ -20,8 +20,8 @@ pub(super) use postprocessing::{
 };
 #[path = "native_import_work.rs"]
 mod work;
-pub use work::InsomniaEpisodeStatus;
 pub(super) use work::{ActiveImportSource, ImportSourceMap};
+pub use work::{ImportControlProgress, ImportRetryTarget, InsomniaEpisodeStatus};
 #[path = "native_import_writer.rs"]
 mod writer;
 

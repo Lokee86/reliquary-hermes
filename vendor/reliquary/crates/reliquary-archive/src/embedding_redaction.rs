@@ -1,6 +1,6 @@
 //! Local redaction for Archive embedding documents and queries.
 
-use regex::{Match, Regex, RegexSet};
+use regex::{Match, Regex};
 use std::{borrow::Cow, net::IpAddr, ops::Range, sync::LazyLock};
 
 const ASSIGNED_VALUE: &str = r#"
@@ -233,11 +233,6 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     ]
 });
 
-static CANDIDATE_RULES: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(RULES.iter().map(|rule| rule.pattern.as_str()))
-        .expect("valid Archive redaction pattern set")
-});
-
 /// Prepare an Archive query or document body for embedding inference.
 pub fn redact_embedding_text(text: &str) -> Cow<'_, str> {
     redact_embedding_range(text, 0..text.len())
@@ -246,8 +241,9 @@ pub fn redact_embedding_text(text: &str) -> Cow<'_, str> {
 /// Detect sensitive spans in the original turn before clipping to a passage.
 pub(crate) fn redact_embedding_range(text: &str, range: Range<usize>) -> Cow<'_, str> {
     let mut matches = Vec::new();
-    for index in CANDIDATE_RULES.matches(text).iter() {
-        let rule = &RULES[index];
+    // Individual matchers can use their literal prefilters. The combined
+    // matcher scanned the entire turn first, even for short passage ranges.
+    for rule in RULES.iter() {
         for captures in rule.pattern.captures_iter(text) {
             let captured = captures.name("value");
             let matched = captured.unwrap_or_else(|| captures.get(0).expect("full match"));

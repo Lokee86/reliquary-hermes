@@ -12,9 +12,10 @@ pub use discovery::{
     BatchResult, GraphLink, ListFailure, ListResult, LookupError, LookupPassage, LookupRequest,
     run_batch, run_batch_for_features, run_batch_with_lookup,
 };
+use reliquary_switchboard::RuntimeEndpointFailure;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fmt, time::Duration};
+use std::fmt;
 
 pub const CONTRACT_VERSION: u32 = 3;
 pub const MAX_MEMORIES: usize = 125;
@@ -240,8 +241,18 @@ pub enum AuditError {
     InvalidInput,
     InputLimit,
     ContractChanged,
-    Endpoint { retry_after: Option<Duration> },
+    Endpoint(RuntimeEndpointFailure),
     UnreadableResponse,
+}
+
+impl AuditError {
+    pub fn inference_failure(self) -> Option<RuntimeEndpointFailure> {
+        match self {
+            Self::Endpoint(failure) => Some(failure),
+            Self::UnreadableResponse => Some(RuntimeEndpointFailure::InvalidResponse),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for AuditError {
@@ -250,7 +261,7 @@ impl fmt::Display for AuditError {
             Self::InvalidInput => "invalid authorized audit input",
             Self::InputLimit => "audit input exceeds the route limit",
             Self::ContractChanged => "audit contract differs from the planned batch",
-            Self::Endpoint { .. } => "audit endpoint unavailable",
+            Self::Endpoint(_) => "audit endpoint unavailable",
             Self::UnreadableResponse => "unreadable audit response",
         })
     }
