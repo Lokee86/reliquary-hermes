@@ -2,9 +2,9 @@
 
 ## Purpose
 
-This source-only snapshot pins Reliquary Core at `0e554a5879c65ed90529bb162b073882e7e760bb`.
+This source-only snapshot pins Reliquary Core at `1c638ed81fa255092cbac890157a6a917a16b604`.
 The Hermes host uses the public `reliquary-memory` API for leased owner mounts.
-Core restores verified REL checkpoints, replays recent writes, and reads older history on demand.
+Core restores verified REL checkpoints, replays recent writes, and reads older history on demand. This revision reads the fixed-pool Dream journal in REL and PHY files.
 This revision includes same-REL Perception, hosted native decision binding, and typed Observation recall through shared hybrid retrieval, durable source deletion and rewind, Ego package and controls, and paged initial auditing. The active PHY supports native verified claims, retained history and joint ordinary recall with REL owners. Automatic copied-source staging seals the original PHY, preserves trusted per-turn attribution through routed Insomnia publication, and settles the personal Memories for ordinary recall.
 
 The explicit Memory tool uses this revision to bind a request to the copied Archive turn and read its saved receipt.
@@ -15,7 +15,7 @@ Core v0.2.5 adds direct passphrase protection and permits plain or encrypted REL
 
 ## Overview
 
-The snapshot contains 923 files from the pinned Core revision. It includes the Cargo workspace and lock,
+The snapshot contains 939 files from the pinned Core revision. It includes the Cargo workspace and lock,
 Rust sources and tests, the referenced G4 fixture, the MPL 2.0 license, and the pinned Quinn source and licenses.
 
 Cargo resolves `lodestone-core` and `lodestone-packed` at the public Git pin

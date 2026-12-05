@@ -178,7 +178,11 @@ fn temporal(
     crate::dream_temporal::analyze(record, body)
 }
 
-fn already_related(owner: &EntityOwnerSession<'_>, source: MemoryId, other: MemoryId) -> bool {
+pub(crate) fn already_related(
+    owner: &EntityOwnerSession<'_>,
+    source: MemoryId,
+    other: MemoryId,
+) -> bool {
     [
         RelationKind::Topical,
         RelationKind::Factual,

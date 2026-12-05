@@ -39,6 +39,12 @@ impl GeneralEndpoint for Script {
     ) -> Result<Value, GeneralEndpointError> {
         let input: Value = serde_json::from_str(payload).unwrap();
         if schema == "decision_response" {
+            if input["state"]["operation"] == "refine_query_rewrite" {
+                return Ok(json!({"version": 1, "query": "quasar focused"}));
+            }
+            if input["state"]["operation"] == "refine_query" {
+                return Ok(json!({"version": 1, "approved": []}));
+            }
             let candidates = input["state"]["candidates"].as_array().unwrap();
             return Ok(
                 json!({"version": 1, "approved": candidates.iter().map(|row| row["memory"].clone()).collect::<Vec<_>>()}),
@@ -66,27 +72,33 @@ impl GeneralEndpoint for Script {
         let primary = || reference("memory", &self.rel);
         let heads = |refs: Value| {
             json!({
-                "action": "declare", "query": null, "reference": null, "time_basis": null, "memories": refs
+                "action": "declare", "lookups": [], "memories": refs, "gaps": [],
+                "check_current": false
             })
         };
-        let action = |name: &str, query: Value, reference: Value, basis: Value| {
+        let lookup = |name: &str, value: Value, basis: Value| json!({"tool": name, "value": value, "time_basis": basis});
+        let step = |lookups: Vec<Value>| {
             json!({
-                "action": name, "query": query, "reference": reference, "time_basis": basis, "memories": []
+                "action": "look_up", "lookups": lookups, "memories": [], "gaps": [],
+                "check_current": false
             })
         };
         let value = match (question, round) {
-            ("main", 0) => action("search_memories", json!("quasar"), Value::Null, Value::Null),
+            ("main", 0) => step(vec![lookup(
+                "search_memories",
+                json!("quasar"),
+                Value::Null,
+            )]),
             ("main", 1) => {
                 assert_eq!(
                     evidence().filter(|item| item["kind"] == "memory").count(),
                     2
                 );
-                action(
+                step(vec![lookup(
                     "search_memories",
                     json!("  QUASAR "),
                     Value::Null,
-                    Value::Null,
-                )
+                )])
             }
             ("main", 2) => {
                 assert_eq!(last_status(), "no_new_evidence");
@@ -94,21 +106,39 @@ impl GeneralEndpoint for Script {
             }
             ("main", 3) => {
                 assert_eq!(last_status(), "invalid_declaration");
-                action("traverse", Value::Null, primary(), Value::Null)
+                step(vec![
+                    lookup(
+                        "refine_memories",
+                        json!("focus on the old note"),
+                        Value::Null,
+                    ),
+                    lookup("traverse", primary(), Value::Null),
+                    lookup("graph_neighbors", primary(), Value::Null),
+                ])
             }
             ("main", 4) => {
+                assert_eq!(
+                    history[history.len() - 3]["lookup"]["action"],
+                    "refine_memories"
+                );
+                assert_eq!(history[history.len() - 3]["status"], "no_new_evidence");
+                assert_eq!(history[history.len() - 2]["lookup"]["action"], "traverse");
+                assert_eq!(history[history.len() - 2]["status"], "ok");
+                assert_eq!(
+                    history.last().unwrap()["lookup"]["action"],
+                    "graph_neighbors"
+                );
                 assert!(
                     history.last().unwrap()["details"]["edges"]
                         .as_array()
                         .is_some_and(|edges| edges.len() == 1)
                 );
                 assert!(evidence().any(|item| item["data"]["title"] == "Side note"));
-                action(
+                step(vec![lookup(
                     "search_archive",
                     json!("quasar after 2026-11-22"),
-                    Value::Null,
                     json!("source"),
-                )
+                )])
             }
             ("main", 5) => {
                 let mut names = evidence()
@@ -151,17 +181,28 @@ impl GeneralEndpoint for Script {
                 assert!(evidence().any(|item| item["data"]["title"] == "Quasar flag"));
                 assert!(!evidence().any(|item| item["data"]["title"] == "Side note"));
                 assert_eq!(history[0]["details"]["unavailable_earlier_evidence"], 1);
+                let packages = input["earlier_packages"].as_array().unwrap();
+                assert_eq!(packages.len(), 1);
+                let claims = packages[0]["claims"].as_array().unwrap();
+                assert_eq!(claims.len(), 1);
+                assert_eq!(claims[0]["position"], 1);
+                assert_eq!(
+                    claims[0]["text"],
+                    "The marker belongs on the outbound packet."
+                );
+                for reference in claims[0]["references"].as_array().unwrap() {
+                    assert!(evidence().any(|item| &item["reference"] == reference));
+                }
                 heads(json!([]))
             }
             ("earlier", 1) => {
                 json!({"claims": [], "gaps": ["One source from the earlier package is unavailable."], "follow_up": []})
             }
-            ("standalone", 0) => action(
+            ("standalone", 0) => step(vec![lookup(
                 "search_archive",
                 json!("quasar after 2026-11-22"),
-                Value::Null,
                 json!("source"),
-            ),
+            )]),
             ("standalone", 1) => {
                 reference("archive", "accepted release rule");
                 heads(json!([]))
@@ -178,12 +219,11 @@ impl GeneralEndpoint for Script {
                 "gaps": [],
                 "follow_up": [],
             }),
-            ("selected project", 0) => action(
+            ("selected project", 0) => step(vec![lookup(
                 "search_memories",
                 json!("approved beacon"),
                 Value::Null,
-                Value::Null,
-            ),
+            )]),
             ("selected project", 1) => {
                 assert!(!evidence().any(|item| item["data"].to_string().contains("Other project")));
                 heads(json!([primary()]))

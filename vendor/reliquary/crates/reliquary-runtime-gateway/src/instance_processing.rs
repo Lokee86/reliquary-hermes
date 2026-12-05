@@ -255,7 +255,7 @@ impl ProcessingLive {
     }
 }
 
-fn processing_diagnostic(
+pub(super) fn processing_diagnostic(
     error: &GatewayError,
     provider: Option<DiagnosticDetail>,
 ) -> DiagnosticDetail {
@@ -281,7 +281,7 @@ impl Drop for ProcessingJob {
     }
 }
 
-const PROCESSING_LEASE: u8 = 0;
+pub(super) const PROCESSING_LEASE: u8 = 0;
 
 impl Gateway {
     pub fn start_processing(
@@ -339,19 +339,10 @@ impl Gateway {
             .chain(options.destination)
             .map(|owner| (owner, PROCESSING_LEASE))
             .collect::<Vec<_>>();
-        {
-            let mut leases = self
-                .owner_worker_leases
-                .lock()
-                .map_err(|_| GatewayError::RegistryPoisoned)?;
-            if keys.iter().any(|key| leases.contains(key)) {
-                return Err(GatewayError::HostAdapter(
-                    "owner processing is already active".into(),
-                ));
-            }
-            leases.extend(keys.iter().copied());
-        }
-        let lease = ProcessingLease(Arc::clone(&self.owner_worker_leases), keys);
+        let lease =
+            ProcessingLease::try_acquire(&self.owner_worker_leases, keys)?.ok_or_else(|| {
+                GatewayError::HostAdapter("owner processing is already active".into())
+            })?;
         if let Some(id) = options.import_id.as_deref() {
             instance.with_rel_writer(owner, |writer| {
                 writer.bind_native_import_processing(
@@ -598,10 +589,24 @@ impl Gateway {
     }
 }
 
-struct ProcessingLease(
+pub(super) struct ProcessingLease(
     Arc<Mutex<std::collections::BTreeSet<(OwnerId, u8)>>>,
     Vec<(OwnerId, u8)>,
 );
+
+impl ProcessingLease {
+    pub(super) fn try_acquire(
+        leases: &Arc<Mutex<std::collections::BTreeSet<(OwnerId, u8)>>>,
+        keys: Vec<(OwnerId, u8)>,
+    ) -> Result<Option<Self>, GatewayError> {
+        let mut held = leases.lock().map_err(|_| GatewayError::RegistryPoisoned)?;
+        if keys.iter().any(|key| held.contains(key)) {
+            return Ok(None);
+        }
+        held.extend(keys.iter().copied());
+        Ok(Some(Self(leases.clone(), keys)))
+    }
+}
 
 impl Drop for ProcessingLease {
     fn drop(&mut self) {

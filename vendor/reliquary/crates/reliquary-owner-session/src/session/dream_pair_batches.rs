@@ -42,6 +42,20 @@ impl DreamPairs {
         {
             return Err(invalid());
         }
+        if let Some(pending) = self
+            .maintenance
+            .pending
+            .as_mut()
+            .filter(|pending| pending.pass.publication == batch.publication_id)
+        {
+            if batch.observed.first().map(|row| MemoryId(row.id)) != Some(pending.pass.source)
+                || batch.updated_at_ns
+                    < self.maintenance.clocks[&pending.pass.source].completed_at_ns
+            {
+                return Err(invalid());
+            }
+            pending.published_at_ns = Some(batch.updated_at_ns);
+        }
         let version = batch.graph_version + batch.graph_records.len() as u64;
         for p in &batch.pairs {
             self.pairs

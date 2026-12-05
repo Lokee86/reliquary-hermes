@@ -6,6 +6,10 @@ Record reproducible checks for the standalone provider, native host, and dashboa
 
 ## Overview
 
+### Fixed-pool Dream pin
+
+The vendored Core revision `1c638ed81fa255092cbac890157a6a917a16b604` supports the durable Dream journal in both owner types. The focused compatibility check attaches the native host to a disposable REL and PHY with an unfinished capture and an accepted graph publication. It then closes and reopens the host on the same pair. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)
+
 ### Core v0.2.5 pin
 
 The v0.3.8 source snapshot matches 923 files at the tagged Core revision. The detached host lock resolves against that snapshot. The native workflow builds and checks the host for Windows and verifies the Linux and macOS packages. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)

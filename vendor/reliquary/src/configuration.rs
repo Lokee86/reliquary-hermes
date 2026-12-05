@@ -256,6 +256,16 @@ impl ReliquaryConfig {
         ))
     }
 
+    /// Bind an evaluation runtime without local completion time or size caps.
+    pub fn configured_runtime_without_completion_limits(
+        &self,
+    ) -> Result<crate::ConfiguredRuntime, ConfiguredRuntimeError> {
+        Ok(crate::ConfiguredRuntime::new(
+            self.file.bind_without_completion_limits()?,
+            self.retrieval,
+        ))
+    }
+
     pub fn save(&mut self) -> Result<(), ConfiguredRuntimeError> {
         self.file.save()
     }

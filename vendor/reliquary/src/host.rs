@@ -76,6 +76,7 @@ pub struct Gateway {
     pub(crate) inner: runtime::Gateway,
     pub(crate) identity: Arc<runtime::IdentityLifecycle>,
     pub(crate) perception: Arc<runtime::PerceptionLifecycle>,
+    pub(crate) dream_maintenance: Arc<runtime::DreamMaintenanceLifecycle>,
     mounted: Arc<Mutex<BTreeMap<OwnerId, MountedOwnerRecord>>>,
 }
 
@@ -89,10 +90,12 @@ impl Gateway {
     pub fn new() -> Self {
         let inner = runtime::Gateway::new();
         let perception = Arc::new(inner.perception_lifecycle());
+        let dream_maintenance = Arc::new(inner.dream_maintenance_lifecycle());
         Self {
             inner,
             identity: Arc::default(),
             perception,
+            dream_maintenance,
             mounted: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -122,11 +125,18 @@ impl Gateway {
         Ok(self.identity.set_route(endpoint, route)?)
     }
 
-    /// Bind the managed Perception routes for authorized REL and active PHY work.
+    /// Bind the managed Perception and Dream routes for authorized REL and active PHY work.
     pub fn set_perception_runtime(
         &self,
         runtime: Option<&crate::ConfiguredRuntime>,
     ) -> Result<(), ProductError> {
+        let dream = runtime.and_then(|runtime| {
+            Some(runtime::DreamMaintenanceRoutes {
+                dream: runtime.dream_endpoint()?,
+                embedding: runtime.embedding_endpoint()?,
+            })
+        });
+        self.dream_maintenance.set_routes(dream)?;
         let Some(runtime) = runtime else {
             return Ok(self.perception.set_routes(None)?);
         };
@@ -178,9 +188,10 @@ impl Gateway {
         &self,
         guard: Arc<dyn Fn(OwnerId) -> bool + Send + Sync>,
     ) -> Result<(), ProductError> {
-        Ok(self
-            .perception
-            .set_owner_guard(Arc::new(move |owner| guard(owner.into())))?)
+        let guard: Arc<dyn Fn(runtime::OwnerId) -> bool + Send + Sync> =
+            Arc::new(move |owner| guard(owner.into()));
+        self.dream_maintenance.set_owner_guard(guard.clone())?;
+        Ok(self.perception.set_owner_guard(guard)?)
     }
 
     pub(crate) fn admit_perception(

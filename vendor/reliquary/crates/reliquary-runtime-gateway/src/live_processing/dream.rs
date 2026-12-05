@@ -2,7 +2,10 @@
 use super::*;
 use reliquary_application::{
     DreamOwnerWriter, DreamWorkflowError, SwitchboardEmbeddingEndpoint,
-    live_processing::{LiveDreamState, commit_live_dream, live_dream_state, prepare_live_dream},
+    live_processing::{
+        LiveDreamState, commit_live_dream, enroll_settled_memory, live_dream_state,
+        prepare_live_dream,
+    },
 };
 use reliquary_owner_session::model::{CompatibilityProfileId, MemoryId};
 use std::collections::BTreeSet;
@@ -20,8 +23,18 @@ impl Instance {
         let mut work = BTreeSet::new();
         for (target, memories) in targets {
             self.with_management_read(*target, *target != owner, |read| {
+                let closing = read.fixed_dream_capture().filter(|capture| {
+                    matches!(&capture.scope, reliquary_owner_session::FixedDreamScope::Live { origin, import: None, .. }
+                        if *origin == owner.as_bytes())
+                        && capture.sources.iter().all(|row| live_dream_state(&read, row.cut.id) == LiveDreamState::Complete)
+                }).and_then(|capture| capture.sources.first()).map(|row| row.cut.id);
                 for &memory in memories {
-                    match live_dream_state(&read, memory) {
+                    let state = if limit != 0 && closing == Some(memory) {
+                        LiveDreamState::Started
+                    } else {
+                        live_dream_state(&read, memory)
+                    };
+                    match state {
                         LiveDreamState::Complete => progress.completed += 1,
                         LiveDreamState::Unavailable => progress.unsupported += 1,
                         state => {
@@ -68,7 +81,7 @@ impl Instance {
         Ok(profile)
     }
 
-    pub(super) fn process_live_dream(
+    pub(crate) fn process_live_dream(
         &self,
         source: OwnerId,
         owner: OwnerId,
@@ -76,10 +89,15 @@ impl Instance {
         profile: CompatibilityProfileId,
         route_policy: [u8; 32],
         endpoint: SharedEndpoint,
-        stop: &AtomicBool,
+        stopped: impl Fn() -> bool,
     ) -> Result<bool, GatewayError> {
         let prepare = |writer: &mut DreamOwnerWriter<'_>| {
-            prepare_live_dream(writer, memory, profile, endpoint.model(), route_policy)
+            let prepared =
+                prepare_live_dream(writer, memory, profile, endpoint.model(), route_policy)?;
+            if prepared.is_none() {
+                enroll_settled_memory(writer, memory, now_ns())?;
+            }
+            Ok::<_, DreamWorkflowError>(prepared)
         };
         self.validate_live_processing(source)?;
         let prepared = if owner == source {
@@ -97,11 +115,11 @@ impl Instance {
             return Ok(true);
         };
         self.validate_live_processing(source)?;
-        if stop.load(Ordering::Acquire) {
+        if stopped() {
             return Ok(false);
         }
         let evaluated = prepared.evaluate(endpoint).map_err(dream_error)?;
-        if stop.load(Ordering::Acquire) {
+        if stopped() {
             return Ok(false);
         }
         let commit =
@@ -121,7 +139,7 @@ impl Instance {
     }
 }
 
-fn dream_error(error: DreamWorkflowError) -> GatewayError {
+pub(crate) fn dream_error(error: DreamWorkflowError) -> GatewayError {
     match error {
         DreamWorkflowError::IncompleteFrontier => GatewayError::HostStatusUnknown,
         DreamWorkflowError::StaleSnapshot => OwnerSessionError::StaleDreamCut.into(),

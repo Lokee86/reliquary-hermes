@@ -483,6 +483,7 @@ pub(super) fn validate_graph_prefix(
                 b"RELDRF02",
                 b"RELDRB01",
                 b"RELDRC01",
+                b"RELDRX01",
             ]
             .iter()
             .any(|magic| frame.payload.starts_with(magic.as_slice()))

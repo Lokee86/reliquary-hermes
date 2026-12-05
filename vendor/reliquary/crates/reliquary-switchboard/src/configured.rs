@@ -13,6 +13,7 @@ const NATIVE_PERCEPTION_DECISION: &str = "native-perception-decision";
 
 #[path = "configured_identity.rs"]
 mod identity;
+mod jev_retrieval;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum ConfiguredRuntimeError {
@@ -505,15 +506,17 @@ impl ConfiguredRoutes {
     pub(super) fn bind(
         config: RuntimeConfig,
         credentials: &CredentialsConfig,
+        completion_limited: bool,
     ) -> Result<Self, ConfiguredRuntimeError> {
         let processing_route_identity = identity::processing_routes(&config, credentials);
         let bind_general = |name, route: Option<&GeneralRoute>| {
             route
                 .map(|route| {
-                    ConfiguredGeneralEndpoint::from_route_with_reasoning_effort(
+                    ConfiguredGeneralEndpoint::from_route_with_completion_limits(
                         &route.endpoint,
                         credentials,
                         route.reasoning_effort,
+                        completion_limited,
                     )
                     .map(|endpoint| Arc::new(endpoint) as Arc<dyn GeneralEndpoint>)
                 })
@@ -537,16 +540,24 @@ impl ConfiguredRoutes {
             .embedding
             .as_ref()
             .map(|route| {
-                ConfiguredEmbeddingEndpoint::from_route(route, credentials)
-                    .map(|endpoint| Arc::new(endpoint) as Arc<dyn EmbeddingEndpoint>)
+                ConfiguredEmbeddingEndpoint::from_route_with_completion_limits(
+                    route,
+                    credentials,
+                    completion_limited,
+                )
+                .map(|endpoint| Arc::new(endpoint) as Arc<dyn EmbeddingEndpoint>)
             })
             .transpose()
             .map_err(|_| ConfiguredRuntimeError::Setup { route: EMBEDDING })?;
         let bind_direct = |name, route: Option<&DecisionModelEndpoint>| {
             route
                 .map(|route| {
-                    ConfiguredDecisionEndpoint::from_route(route, credentials)
-                        .map(|endpoint| Arc::new(endpoint) as Arc<dyn DecisionEndpoint>)
+                    ConfiguredDecisionEndpoint::from_route_with_completion_limits(
+                        route,
+                        credentials,
+                        completion_limited,
+                    )
+                    .map(|endpoint| Arc::new(endpoint) as Arc<dyn DecisionEndpoint>)
                 })
                 .transpose()
                 .map_err(|_| ConfiguredRuntimeError::Setup { route: name })
@@ -578,11 +589,26 @@ impl ConfiguredRoutes {
             ENTITY_DECISION,
             bind_direct(ENTITY_DECISION, routes.entity_resolution_decision.as_ref())?,
         )?;
-        let retrieval = select(
+        let mut retrieval = select(
             DecisionConsumer::MemoryRetrieval,
             RETRIEVAL,
             bind_direct(RETRIEVAL, routes.memory_retrieval_decision.as_ref())?,
         )?;
+        let native_retrieval = match retrieval.source {
+            Some(RETRIEVAL) => routes.memory_retrieval_decision.as_ref(),
+            Some(SHARED) => routes.general_decision.as_ref(),
+            _ => None,
+        };
+        if native_retrieval.is_some_and(jev_retrieval::uses_jev)
+            && let Some(decision) = retrieval.endpoint.take()
+        {
+            retrieval.endpoint = Some(Arc::new(jev_retrieval::JevRetrieval {
+                decision,
+                rewrite: general.clone().map(|general| {
+                    Arc::new(GeneralDecisionEndpoint::new(general)) as Arc<dyn DecisionEndpoint>
+                }),
+            }));
+        }
         let observation = select(DecisionConsumer::ObservationContribution, SHARED, None)?;
         Ok(Self {
             general,

@@ -59,6 +59,25 @@ pub(crate) fn prepare_dream_batch(
 }
 
 impl PreparedDreamBatch {
+    pub(crate) fn reduce_saved(
+        self,
+        classifications: Vec<reliquary_dream::DreamPairClassification>,
+        verifications: Vec<reliquary_dream::DreamPairVerification>,
+        decisions: Vec<reliquary_dream::PairDecision>,
+        skipped: Vec<MemoryId>,
+    ) -> Result<DreamOrganizationDraft, DreamWorkflowError> {
+        let draft = self
+            .base
+            .saved_draft(classifications, verifications, decisions, skipped);
+        complete_proposal(
+            draft,
+            self.source,
+            self.records,
+            self.duplicate_relations,
+            true,
+        )
+    }
+
     pub(crate) fn evaluate<C: GeneralEndpoint, V: GeneralEndpoint>(
         self,
         classifier: &DreamClassifier<C>,
@@ -106,71 +125,87 @@ impl PreparedDreamBatch {
             records,
             duplicate_relations,
         } = self;
-        let mut draft = base.evaluate_with_recovery(classifier, verifier, policy, recover)?;
-        let mut relations: BTreeMap<_, _> = draft
-            .relations
-            .iter()
-            .copied()
-            .map(|r| ((r.source, r.target, r.kind), r))
-            .collect();
-        for r in duplicate_relations {
-            relations.insert((r.source, r.target, r.kind), r);
-        }
-        let mut facts = BTreeMap::new();
-        for r in records {
-            if !draft.observed_memories.iter().any(|o| o.memory_id == r.id) {
-                draft.observed_memories.push(DreamMemoryObservation {
-                    memory_id: r.id,
-                    revision: r.revision,
-                    body_id: r.body_id,
-                });
-            }
-            facts.insert(
-                r.id,
-                MemoryFact {
-                    id: r.id,
-                    lifecycle_state: r.lifecycle_state,
-                    archived: r.archived,
-                    superseded_by: r.superseded_by,
-                    source_time_ns: r.source_time_ns,
-                    authority_kind: r.authority_kind,
-                    category: r.category,
-                    memory_type: r.memory_type,
-                },
-            );
-        }
-        draft.facts = facts.into_values().collect();
-        draft.relations = relations.into_values().collect();
-        let mut blocked = Vec::new();
-        draft.accepted_decisions.retain(|d| {
-            let kind = match d.relation {
-                reliquary_dream::PairRelation::None => return true,
-                reliquary_dream::PairRelation::Topical => RelationKind::Topical,
-                reliquary_dream::PairRelation::Factual => RelationKind::Factual,
-                reliquary_dream::PairRelation::Causal => RelationKind::Causal,
-                reliquary_dream::PairRelation::Recurrent => RelationKind::Recurrent,
-                reliquary_dream::PairRelation::DuplicateOf => RelationKind::DuplicateOf,
-                reliquary_dream::PairRelation::Supersedes => RelationKind::Supersedes,
-            };
-            let denied = draft.relations.iter().any(|r| {
-                r.origin == reliquary_owner_session::model::RelationOrigin::User
-                    && !r.active
-                    && r.kind == kind
-                    && ((r.source == reliquary_owner_session::model::NodeRef::Memory(d.a.0)
-                        && r.target == reliquary_owner_session::model::NodeRef::Memory(d.b.0))
-                        || (r.source == reliquary_owner_session::model::NodeRef::Memory(d.b.0)
-                            && r.target == reliquary_owner_session::model::NodeRef::Memory(d.a.0)))
-            });
-            if denied {
-                blocked.push(if d.a == source { d.b } else { d.a });
-            }
-            !denied
-        });
-        draft.skipped.extend(blocked);
-        draft.plan = plan_batch(source, &mut draft, reject_conflicting_pairs)?;
-        draft.batch_ready = true;
-        Ok(draft)
+        let draft = base.evaluate_with_recovery(classifier, verifier, policy, recover)?;
+        complete_proposal(
+            draft,
+            source,
+            records,
+            duplicate_relations,
+            reject_conflicting_pairs,
+        )
     }
+}
+
+fn complete_proposal(
+    mut draft: DreamOrganizationDraft,
+    source: MemoryId,
+    records: Vec<reliquary_owner_session::model::MemoryRecord>,
+    duplicate_relations: Vec<reliquary_owner_session::model::Relation>,
+    reject_conflicting_pairs: bool,
+) -> Result<DreamOrganizationDraft, DreamWorkflowError> {
+    let mut relations: BTreeMap<_, _> = draft
+        .relations
+        .iter()
+        .copied()
+        .map(|r| ((r.source, r.target, r.kind), r))
+        .collect();
+    for r in duplicate_relations {
+        relations.insert((r.source, r.target, r.kind), r);
+    }
+    let mut facts = BTreeMap::new();
+    for r in records {
+        if !draft.observed_memories.iter().any(|o| o.memory_id == r.id) {
+            draft.observed_memories.push(DreamMemoryObservation {
+                memory_id: r.id,
+                revision: r.revision,
+                body_id: r.body_id,
+            });
+        }
+        facts.insert(
+            r.id,
+            MemoryFact {
+                id: r.id,
+                lifecycle_state: r.lifecycle_state,
+                archived: r.archived,
+                superseded_by: r.superseded_by,
+                source_time_ns: r.source_time_ns,
+                authority_kind: r.authority_kind,
+                category: r.category,
+                memory_type: r.memory_type,
+            },
+        );
+    }
+    draft.facts = facts.into_values().collect();
+    draft.relations = relations.into_values().collect();
+    let mut blocked = Vec::new();
+    draft.accepted_decisions.retain(|d| {
+        let kind = match d.relation {
+            reliquary_dream::PairRelation::None => return true,
+            reliquary_dream::PairRelation::Topical => RelationKind::Topical,
+            reliquary_dream::PairRelation::Factual => RelationKind::Factual,
+            reliquary_dream::PairRelation::Causal => RelationKind::Causal,
+            reliquary_dream::PairRelation::Recurrent => RelationKind::Recurrent,
+            reliquary_dream::PairRelation::DuplicateOf => RelationKind::DuplicateOf,
+            reliquary_dream::PairRelation::Supersedes => RelationKind::Supersedes,
+        };
+        let denied = draft.relations.iter().any(|r| {
+            r.origin == reliquary_owner_session::model::RelationOrigin::User
+                && !r.active
+                && r.kind == kind
+                && ((r.source == reliquary_owner_session::model::NodeRef::Memory(d.a.0)
+                    && r.target == reliquary_owner_session::model::NodeRef::Memory(d.b.0))
+                    || (r.source == reliquary_owner_session::model::NodeRef::Memory(d.b.0)
+                        && r.target == reliquary_owner_session::model::NodeRef::Memory(d.a.0)))
+        });
+        if denied {
+            blocked.push(if d.a == source { d.b } else { d.a });
+        }
+        !denied
+    });
+    draft.skipped.extend(blocked);
+    draft.plan = plan_batch(source, &mut draft, reject_conflicting_pairs)?;
+    draft.batch_ready = true;
+    Ok(draft)
 }
 
 fn plan_batch(

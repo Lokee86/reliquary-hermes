@@ -223,6 +223,7 @@ fn archive_vectors_publish_through_a_staged_import_without_processing() {
         ) -> Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             assert!(bound >= texts.len() * 8);
+            assert!(texts.len() <= 4);
             for text in texts {
                 if text.starts_with("user: ") {
                     assert_eq!(mode, SwitchboardEmbeddingMode::Document);
@@ -301,6 +302,12 @@ fn archive_vectors_publish_through_a_staged_import_without_processing() {
         let operator = adapter.authenticate(&"o".repeat(48)).unwrap();
         let viewer = adapter.authenticate(&"v".repeat(48)).unwrap();
         let staged = operator.stage_native_import(owner, plan).unwrap();
+        assert!(
+            viewer
+                .current_archive_vector_generations(owner)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             viewer
                 .publish_native_import_archive_vectors(owner, &staged.import_id, endpoint.clone())
@@ -343,6 +350,16 @@ fn archive_vectors_publish_through_a_staged_import_without_processing() {
     .install(&gateway)
     .unwrap();
     let operator = adapter.authenticate(&"o".repeat(48)).unwrap();
+    let generations = operator.current_archive_vector_generations(owner).unwrap();
+    let [generation] = generations.as_slice() else {
+        panic!("expected the complete Archive generation after reopen");
+    };
+    assert_eq!(generation.generation_id, publication.generation_id);
+    assert_eq!(generation.compatibility_profile_id, publication.profile_id);
+    assert_eq!(
+        generation.source_archive_version,
+        publication.source_archive_version
+    );
     let hits = operator
         .search_archive_hybrid(owner, publication.profile_id, "quasar", &[0.8, 0.6], 32)
         .unwrap();

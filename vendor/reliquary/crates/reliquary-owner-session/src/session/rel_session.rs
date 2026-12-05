@@ -753,6 +753,19 @@ impl RelSession {
             .collect()
     }
 
+    pub fn current_archive_vector_generations(&self) -> Vec<VectorGeneration> {
+        let cut = self.archive_version();
+        self.generations
+            .current_generations()
+            .filter(|generation| {
+                generation.source_archive_version == cut
+                    && self
+                        .active_compatibility_profile(generation.compatibility_profile_id)
+                        .is_some()
+            })
+            .collect()
+    }
+
     pub fn archive_vector_infos(&self) -> Vec<ArchiveVectorInfo> {
         self.archive_vectors.infos()
     }

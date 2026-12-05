@@ -44,6 +44,31 @@ fn prepare(
             return Err(OwnerSessionError::StaleDreamCut);
         }
     }
+    if let Some(pending) = common
+        .dream_pairs
+        .pending_maintenance()
+        .filter(|pending| pending.pass.publication == cut.publication_id)
+    {
+        if cut.observed[0].id != pending.pass.source
+            || cut.pairs.is_empty()
+            || cut.pairs.len() > 12
+            || cut.pairs.iter().any(|pair| {
+                pair.source != pending.pass.source
+                    || [pair.source, pair.candidate].into_iter().any(|id| {
+                        !common
+                            .memories
+                            .revision_record(id, None)
+                            .is_ok_and(super::dream_maintenance::active_for_dream)
+                            || common
+                                .dreams
+                                .first_pass(id)
+                                .is_some_and(|(_, settled)| !settled)
+                    })
+            })
+        {
+            return Err(OwnerSessionError::StaleDreamCut);
+        }
+    }
     for pair in &cut.pairs {
         if common.dream_pairs.contains(pair.source, pair.candidate) {
             return Err(OwnerSessionError::StaleDreamCut);
@@ -216,7 +241,7 @@ impl RelWriter {
         self.commit_dream_batch_after_fence(cut)
     }
 
-    fn commit_dream_batch_after_fence(
+    pub(super) fn commit_dream_batch_after_fence(
         &mut self,
         cut: DreamBatchCut,
     ) -> Result<bool, OwnerSessionError> {

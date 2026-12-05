@@ -21,6 +21,13 @@ fn validate(
     Ok(())
 }
 impl RelWriter {
+    pub fn pending_native_import_dream_source(&self, import: &str) -> Option<MemoryId> {
+        self.session
+            .common
+            .dreams
+            .pending_frontier_source(&super::native_import::native_import_dream_prefix(import))
+    }
+
     pub fn begin_initial_dream_frontier(
         &mut self,
         pass: String,
@@ -70,10 +77,17 @@ impl RelWriter {
         self.verify_native_import_dream_cohort(import_id)?;
         if turn != self.session.archive.rel_turn_count()
             || pass != Self::native_import_dream_identity(import_id, source.id).0
-            || self.session.common.dreams.has_other_pending_frontier(
+            || (self.session.common.dreams.has_other_pending_frontier(
                 &super::native_import::native_import_dream_prefix(import_id),
                 &pass,
-            )
+            ) && !(candidates.is_empty()
+                && self
+                    .session
+                    .common
+                    .dream_pairs
+                    .fixed
+                    .as_ref()
+                    .is_some_and(|capture| capture.native_frontier(import_id, source.id, &pass))))
         {
             return Err(OwnerSessionError::StaleDreamCut);
         }

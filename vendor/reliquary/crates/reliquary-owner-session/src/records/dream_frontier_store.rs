@@ -108,6 +108,17 @@ impl DreamEvidenceStore {
             .any(|id| id != pass && id.starts_with(prefix) && self.frontiers.contains_key(id))
     }
 
+    pub(crate) fn pending_frontier_source(&self, prefix: &str) -> Option<crate::MemoryId> {
+        self.journal
+            .pending_pass_ids()
+            .filter(|id| id.starts_with(prefix))
+            .find_map(|id| {
+                self.frontiers
+                    .get(id)
+                    .map(|frontier| frontier.source.cut().id)
+            })
+    }
+
     pub(crate) fn append_frontier(
         &mut self,
         container: &mut Container,

@@ -1208,8 +1208,17 @@ pub(crate) mod dream_batch_model;
 pub use dream_batch_model::{DreamBatchCut, DreamLifecyclePublication, DreamPairPublication};
 
 mod dream_batch;
+mod dream_maintenance;
+pub use dream_pairs::maintenance::{
+    DreamMaintenanceClock, DreamMaintenanceMemory, DreamMaintenancePass, PendingDreamMaintenance,
+};
 
 mod dream_frontier;
+mod fixed_dream;
+pub use dream_pairs::fixed::{
+    FIXED_DREAM_SOURCES, FIXED_DREAM_UPDATES, FixedDreamCapture, FixedDreamInput, FixedDreamPair,
+    FixedDreamPhase, FixedDreamResult, FixedDreamScope, FixedDreamSource, FixedDreamUpdate,
+};
 
 mod dream_read_index;
 pub use dream_read_index::DreamCandidatePool;

@@ -13,7 +13,33 @@ pub struct ArchiveVectorPublication {
     pub vector_version: u64,
 }
 
+impl ArchiveVectorPublication {
+    fn from_generation(value: reliquary_owner_session::VectorGeneration) -> Self {
+        Self {
+            generation_id: value.id.0,
+            compatibility_profile_id: value.compatibility_profile_id,
+            source_archive_version: value.source_archive_version,
+            vector_version: value.vector_version,
+        }
+    }
+}
+
 impl Instance {
+    /// Inspect active vector generations that cover the REL's current Archive cut.
+    pub fn current_archive_vector_generations(
+        &self,
+        owner: OwnerId,
+    ) -> Result<Vec<ArchiveVectorPublication>, ProductError> {
+        self.require_rel_read(owner)?;
+        Ok(self
+            .inner
+            .current_archive_vector_generations(owner.into())
+            .map_err(retrieval_error)?
+            .into_iter()
+            .map(ArchiveVectorPublication::from_generation)
+            .collect())
+    }
+
     /// Embed the accepted Archive with a configured route and activate the complete generation.
     /// Use a writable mounted REL after any open native import epoch has completed.
     pub fn publish_archive_vectors(
@@ -34,11 +60,6 @@ impl Instance {
             .inner
             .publish_archive_vectors(owner.into(), profile, &endpoint)
             .map_err(retrieval_error)?;
-        Ok(generation.map(|value| ArchiveVectorPublication {
-            generation_id: value.id.0,
-            compatibility_profile_id: value.compatibility_profile_id,
-            source_archive_version: value.source_archive_version,
-            vector_version: value.vector_version,
-        }))
+        Ok(generation.map(ArchiveVectorPublication::from_generation))
     }
 }

@@ -255,6 +255,146 @@ impl GeneralEndpoint for DreamEndpoint {
     }
 }
 
+struct CountingDream(AtomicUsize);
+impl GeneralEndpoint for CountingDream {
+    fn model(&self) -> &str {
+        DreamEndpoint.model()
+    }
+
+    fn complete_json(
+        &self,
+        system: &str,
+        payload: &str,
+        schema: &str,
+        contract: &Value,
+    ) -> Result<Value, GeneralEndpointError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        DreamEndpoint.complete_json(system, payload, schema, contract)
+    }
+}
+
+#[test]
+fn quiet_phy_runs_due_dream_maintenance_once() {
+    use reliquary_application::{DreamOwnerWriter, live_processing::enroll_dream_maintenance};
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(".test-tmp")
+        .join(format!("dream-maintenance-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("owner.phy");
+    drop(PhyWriter::create_path(&path, [179; 16]).unwrap());
+    let mut container = Container::open_writer(&path).unwrap();
+    let mut memories = MemoryStore::open(&container).unwrap();
+    let ids: Vec<_> = (0..3)
+        .map(|i| {
+            let archived = i == 2;
+            memories
+                .publish(
+                    &mut container,
+                    None,
+                    0,
+                    MemoryDraft {
+                        title: format!("Rollout evidence {i}"),
+                        content: "The rollout has additional supporting evidence.".into(),
+                        category: "fact".into(),
+                        memory_type: "semantic".into(),
+                        authority_kind: "user".into(),
+                        temporal_status: "current".into(),
+                        scope: "user".into(),
+                        lifecycle_state: if archived { "archived" } else { "knowledge" }.into(),
+                        archived,
+                        parent_id: None,
+                        superseded_by: None,
+                        source_node_id: None,
+                        content_source_conversation_id: None,
+                        content_source_node_id: None,
+                        grounding_source_conversation_id: None,
+                        grounding_source_node_id: None,
+                        source_episode_id: None,
+                        source_ref: None,
+                        source_time_ns: None,
+                        temporal_inference: None,
+                        mutation_id: format!("rollout-{i}"),
+                        created_at_ns: 1,
+                        updated_at_ns: 1,
+                    },
+                )
+                .unwrap()
+                .revision
+                .record
+                .id
+        })
+        .collect();
+    container.sync().unwrap();
+    drop(container);
+
+    let gateway = Gateway::new();
+    let owner = gateway.mount_writable_phylactery_current(&path).unwrap();
+    let instance = Arc::new(gateway.instance("alice", [], [owner]).unwrap());
+    let old = crate::insomnia_worker::now_ns() - 31 * 24 * 60 * 60 * 1_000_000_000;
+    instance
+        .with_entity_phy_writer(owner, |writer| {
+            let (rows, _) = writer
+                .management_read()
+                .unwrap()
+                .dream_maintenance_page(None);
+            assert_eq!(rows.len(), 2);
+            enroll_dream_maintenance(&mut DreamOwnerWriter::Phy(writer), &rows, old).unwrap();
+        })
+        .unwrap();
+
+    let maintenance = gateway.dream_maintenance_lifecycle();
+    let endpoint = Arc::new(CountingDream(AtomicUsize::new(0)));
+    maintenance.admit(&instance, vec![(owner, true)]).unwrap();
+    maintenance
+        .set_routes(Some(crate::DreamMaintenanceRoutes {
+            dream: endpoint.clone(),
+            embedding: Arc::new(Embedding {
+                calls: AtomicUsize::new(0),
+            }),
+        }))
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = instance
+            .with_management_read(owner, true, |read| {
+                ids[..2].iter().all(|&id| {
+                    read.dream_maintenance_memory(id)
+                        .unwrap()
+                        .clock
+                        .unwrap()
+                        .completed_at_ns
+                        > old
+                })
+            })
+            .unwrap();
+        if done {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "quiet PHY maintenance did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(endpoint.0.load(Ordering::SeqCst), 1);
+    assert!(
+        instance
+            .with_entity_phy_writer(owner, |writer| {
+                writer.dream_pair_evaluated(ids[0], ids[1])
+                    && !writer.dream_pair_evaluated(ids[0], ids[2])
+                    && !writer.dream_pair_evaluated(ids[1], ids[2])
+            })
+            .unwrap()
+    );
+    drop(maintenance);
+    drop(instance);
+    drop(gateway);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&root).unwrap();
+}
+
 #[test]
 fn dream_worker_publication_is_idempotent_after_gateway_reopen() {
     use reliquary_owner_session::DreamMemoryCut;

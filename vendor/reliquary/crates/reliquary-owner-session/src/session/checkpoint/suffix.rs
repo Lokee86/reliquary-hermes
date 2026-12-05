@@ -46,6 +46,7 @@ pub(super) fn replay(
     }
     let mut frames = container.scan_frames_from(checkpoint.covered_end)?;
     let mut memory_changed = false;
+    let mut dream_batch = false;
     let mut suffix_bodies = BTreeSet::new();
     while let Some(frame) = frames.next_frame()? {
         let payload = frame.payload;
@@ -74,6 +75,16 @@ pub(super) fn replay(
         if body.starts_with(SEPARATION_PREFIX) || body.starts_with(observations::PREFIX) {
             continue;
         }
+        if body.starts_with(super::super::dream_pairs::maintenance::PREFIX) {
+            continue;
+        }
+        if body.starts_with(super::super::dream_pairs::fixed::PREFIX) {
+            continue;
+        }
+        if body.starts_with(b"RELDRB01") {
+            dream_batch = true;
+            continue;
+        }
         if let Some(id) = body_id_in_frame(body)?
             && !session.common.memories.contains_body_payload(id)
         {
@@ -90,6 +101,9 @@ pub(super) fn replay(
         }
     }
 
+    if dream_batch && memory_changed {
+        return Ok(false);
+    }
     replay_typed_suffix(
         session,
         container,
@@ -216,7 +230,52 @@ fn replay_typed_suffix(
         if let Some(id) = body_id_in_frame(body)? {
             suffix_bodies.remove(&id);
         }
+        if body.starts_with(super::super::dream_pairs::fixed::PREFIX) {
+            super::dream_suffix::replay_fixed(session, body, None)?;
+            continue;
+        }
         let common = &mut session.common;
+        if body.starts_with(super::super::dream_pairs::maintenance::PREFIX) {
+            let memories = &common.memories;
+            common.dream_pairs.replay_maintenance(body, |id| {
+                memories
+                    .first_memory_version(id)
+                    .is_some_and(|birth| birth <= memory_head)
+            })?;
+            continue;
+        }
+        if let Some(batch) = crate::records::dream_batch::DreamBatchRecord::decode(body)
+            .map_err(OwnerSessionError::Record)?
+        {
+            if let Some(capture) = common.dream_pairs.fixed.as_ref().filter(|capture| {
+                capture.has_publication(MemoryId(batch.observed[0].id), batch.publication_id)
+            }) {
+                let request = batch.request().map_err(OwnerSessionError::Record)?;
+                super::super::fixed_dream::validate_publication(common, capture.id, &request)?;
+            } else if !common
+                .dream_pairs
+                .pending_maintenance()
+                .is_some_and(|pending| pending.pass.publication == batch.publication_id)
+            {
+                return Ok(false);
+            }
+            let eligibility = super::super::source_eligibility::SourceEligibility::new(
+                &session.archive,
+                session.owner_id,
+                session.archive.archive_version(),
+            );
+            if batch.observed.iter().any(|o| {
+                !common
+                    .memories
+                    .record_at_cut(MemoryId(o.id), memory_head)
+                    .is_some_and(|r| eligibility.allows(r))
+            }) {
+                return Ok(false);
+            }
+            super::dream_suffix::replay_checked_batch(session.owner_id, common, batch)?;
+            memory_head = common.memories.memory_version();
+            continue;
+        }
         if let Some(record) =
             UserMemoryRecord::decode(frame.payload).map_err(OwnerSessionError::Record)?
         {

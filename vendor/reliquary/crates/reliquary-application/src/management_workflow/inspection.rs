@@ -85,6 +85,9 @@ pub enum InspectionQuery {
     Neighbors {
         anchor: GraphNode,
     },
+    GraphNeighbors {
+        anchor: GraphNode,
+    },
     Edge {
         source: GraphNode,
         target: GraphNode,

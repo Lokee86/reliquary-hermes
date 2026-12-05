@@ -1,7 +1,7 @@
 //! Exact Context inspection for callers that do not own model delivery.
 
 use super::{
-    ActivePhyRecall, Binding, ConfiguredRuntime, ContextClaim, Instance, LiveStage,
+    ActivePhyRecall, Binding, ConfiguredRuntime, ContextClaim, EarlierContext, Instance, LiveStage,
     MemoryContextClock, MemoryContextFollowUp, MemoryContextTurn, OperationReference, OwnerId,
     ProductError, ProductErrorKind, RelDependencyScope, new_reference, stale, validate_text,
     with_operation_reference,
@@ -168,8 +168,11 @@ impl ContextInspection {
                     runtime,
                     clock,
                     endpoint,
-                    previous,
-                    missing,
+                    EarlierContext {
+                        bindings: previous,
+                        unavailable: missing,
+                        ..EarlierContext::default()
+                    },
                     continue_work,
                 )?;
                 let evidence = locators(result.bindings)?;

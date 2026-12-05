@@ -376,7 +376,7 @@ impl Instance {
         })
     }
 
-    fn withdrawn_phy_memories<'a>(
+    pub(crate) fn withdrawn_phy_memories<'a>(
         &self,
         memories: impl IntoIterator<Item = &'a MemoryRecord>,
     ) -> Result<BTreeSet<MemoryId>, GatewayError> {

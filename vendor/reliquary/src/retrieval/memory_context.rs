@@ -13,7 +13,8 @@ use crate::{
     RelDependencyScope,
 };
 use reliquary_application::memory_context::{
-    ContextAnswer, ContextInvestigationError, ContextLookupResult, investigate_memory_context,
+    ContextAnswer, ContextInvestigationError, ContextLookupResult, EarlierContextClaim,
+    EarlierContextPackage, investigate_memory_context,
 };
 pub use reliquary_application::memory_context::{ContextClaim, ContextEvidenceKind};
 use reliquary_runtime_gateway::{ContextDeliveryStatus, TurnStatus};
@@ -98,6 +99,58 @@ struct ContextResult {
     package: bool,
     bindings: BTreeMap<String, Binding>,
     used_memories: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct EarlierContext {
+    bindings: Vec<(String, Binding)>,
+    packages: Vec<EarlierContextPackage>,
+    unavailable: usize,
+}
+
+impl EarlierContext {
+    fn add_package(&mut self, result: ContextResult) -> Result<(), ProductError> {
+        #[derive(Deserialize)]
+        struct PackageClaims {
+            claims: Vec<ContextClaim>,
+        }
+
+        let content: PackageClaims =
+            serde_json::from_str(&result.projection.content).map_err(|_| invalid_handoff())?;
+        self.packages.push(EarlierContextPackage {
+            package_id: result.projection.result_id,
+            claims: content
+                .claims
+                .into_iter()
+                .enumerate()
+                .map(|(index, claim)| EarlierContextClaim {
+                    position: index + 1,
+                    claim,
+                })
+                .collect(),
+        });
+        self.bindings.extend(result.bindings);
+        Ok(())
+    }
+
+    fn retain_reopened_claims(&mut self, reopened: &BTreeMap<String, String>) {
+        self.packages.retain_mut(|package| {
+            package.claims.retain_mut(|earlier| {
+                let references = earlier
+                    .claim
+                    .references
+                    .iter()
+                    .map(|reference| reopened.get(reference).cloned())
+                    .collect::<Option<Vec<_>>>();
+                let Some(references) = references.filter(|items| !items.is_empty()) else {
+                    return false;
+                };
+                earlier.claim.references = references;
+                true
+            });
+            !package.claims.is_empty()
+        });
+    }
 }
 
 struct InvestigatedContext {
@@ -323,19 +376,18 @@ impl MemoryContextTurn {
         self.instance.validate_retrieval(self.chat.session())?;
         self.validate_dependencies()?;
         let endpoint = Self::investigation_endpoint(runtime)?;
-        let mut previous = Vec::new();
-        let mut missing = 0;
+        let mut previous = EarlierContext::default();
         for locator in earlier {
             let retained = match self.context_status(&locator.delivery_id, router, false) {
                 Ok(retained) => retained,
                 Err(error) if error.kind() == ProductErrorKind::Revoked => return Err(error),
                 Err(_) => {
-                    missing += 1;
+                    previous.unavailable += 1;
                     continue;
                 }
             };
             let ContextDeliveryStatus::Confirmed(retained) = retained else {
-                missing += 1;
+                previous.unavailable += 1;
                 continue;
             };
             let retained: Vec<ContextResult> =
@@ -345,24 +397,17 @@ impl MemoryContextTurn {
                 .into_iter()
                 .find(|item| item.package && item.projection.result_id == locator.package_id)
             {
-                previous.extend(result.bindings);
+                previous.add_package(result)?;
             } else {
-                missing += 1;
+                previous.unavailable += 1;
             }
         }
         let InvestigatedContext {
             answer,
             bindings,
             used_memories,
-        } = self.investigate_sources(
-            question,
-            runtime,
-            clock,
-            endpoint,
-            previous,
-            missing,
-            continue_work,
-        )?;
+        } =
+            self.investigate_sources(question, runtime, clock, endpoint, previous, continue_work)?;
         let id = new_reference();
         let evidence = bindings
             .iter()
@@ -395,15 +440,13 @@ impl MemoryContextTurn {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn investigate_sources(
         &mut self,
         question: &str,
         runtime: &ConfiguredRuntime,
         clock: MemoryContextClock<'_>,
         endpoint: Arc<dyn reliquary_switchboard::GeneralEndpoint>,
-        previous: Vec<(String, Binding)>,
-        mut missing: usize,
+        mut previous: EarlierContext,
         continue_work: impl Fn() -> bool,
     ) -> Result<InvestigatedContext, ProductError> {
         let endpoint = self.status.context_endpoint(endpoint);
@@ -416,21 +459,28 @@ impl MemoryContextTurn {
             clock,
         );
         let mut earlier_evidence = ContextLookupResult::default();
-        for (reference, binding) in previous {
-            match investigation.reopen(reference, binding) {
-                Ok(item) => earlier_evidence.evidence.push(item),
+        let mut reopened = BTreeMap::new();
+        for (reference, binding) in std::mem::take(&mut previous.bindings) {
+            match investigation.reopen(reference.clone(), binding) {
+                Ok(item) => {
+                    reopened.insert(reference, item.reference.clone());
+                    earlier_evidence.evidence.push(item);
+                }
                 Err(error) if error.kind() == ProductErrorKind::Revoked => return Err(error),
-                Err(_) => missing += 1,
+                Err(_) => previous.unavailable += 1,
             }
         }
-        if missing != 0 {
-            earlier_evidence.details = Some(json!({ "unavailable_earlier_evidence": missing }));
+        previous.retain_reopened_claims(&reopened);
+        if previous.unavailable != 0 {
+            earlier_evidence.details =
+                Some(json!({ "unavailable_earlier_evidence": previous.unavailable }));
         }
         let mut authorization_failure = None;
         let answer = investigate_memory_context(
             &endpoint,
             question,
             earlier_evidence,
+            &previous.packages,
             |request| {
                 investigation
                     .lookup(request)
@@ -791,4 +841,58 @@ fn locked() -> ProductError {
 
 fn invalid_handoff() -> ProductError {
     ProductError::invalid("Context delivery does not match the prepared result")
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::*;
+
+    #[test]
+    fn earlier_package_claims_keep_positions_and_use_reopened_source_references() {
+        let package = |id: &str, claims: Value| ContextResult {
+            projection: projection(id.into(), json!({"package_id": id, "claims": claims})),
+            package: true,
+            bindings: BTreeMap::new(),
+            used_memories: BTreeSet::new(),
+        };
+        let mut prior = EarlierContext::default();
+        prior
+            .add_package(package(
+                "first-package",
+                json!([
+                    {"text": "Mixed sources", "references": ["first-alias", "stale"]},
+                    {"text": "Current rule", "references": ["first-alias"]},
+                    {"text": "Unsupported", "references": []}
+                ]),
+            ))
+            .unwrap();
+        prior
+            .add_package(package(
+                "second-package",
+                json!([{"text": "Review the rule", "references": ["second-alias"]}]),
+            ))
+            .unwrap();
+
+        prior.retain_reopened_claims(&BTreeMap::from([
+            ("first-alias".into(), "current-ref".into()),
+            ("second-alias".into(), "current-ref".into()),
+        ]));
+
+        assert_eq!(
+            serde_json::to_value(&prior.packages).unwrap(),
+            json!([
+                {
+                    "package_id": "first-package",
+                    "claims": [{"position": 2, "text": "Current rule", "references": ["current-ref"]}]
+                },
+                {
+                    "package_id": "second-package",
+                    "claims": [{"position": 1, "text": "Review the rule", "references": ["current-ref"]}]
+                }
+            ])
+        );
+
+        prior.retain_reopened_claims(&BTreeMap::new());
+        assert!(prior.packages.is_empty());
+    }
 }

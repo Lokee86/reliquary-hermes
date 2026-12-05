@@ -1,13 +1,19 @@
 use super::*;
 use crate::{
-    commit_prepared_native_import_with_routed_receipts, commit_prepared_native_ingest,
+    DreamOwnerWriter, commit_prepared_native_import_with_routed_receipts,
+    commit_prepared_native_ingest,
+    dream_fixed_pool::{
+        FixedDreamRun, settle_fixed_dream,
+        tests::{Script, evaluate_step, profile, publish_step},
+    },
     prepare_native_ingest_from_claim,
 };
 use reliquary_insomnia::{InsomniaCandidate, InsomniaExtraction, InsomniaOwnership};
 use reliquary_owner_session::{
-    CompletionCheck, GraphAdmission, RelSession,
+    CompletionCheck, FixedDreamScope, GraphAdmission, MemoryVectorRow, RelSession,
     model::{ImportedBranch, ImportedConversation, ImportedMessage, InsomniaEpisodeId},
 };
+use reliquary_switchboard::GeneralEndpoint;
 use std::{
     fs,
     sync::atomic::{AtomicU64, Ordering},
@@ -249,34 +255,60 @@ fn prepared_real_import_publication_keeps_epoch_fence_and_reopens() {
     assert_eq!(ids.len(), 2);
     let turn = writer.read_session().rel_turn_count();
     assert_eq!(turn, 25);
-    for &id in &ids {
-        let record = writer.read_session().current_memory(id).unwrap().record;
+    let profile = writer
+        .publish_native_import_profile(&staged.import_id, profile())
+        .unwrap();
+    let rows: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            let record = writer.read_session().current_memory(id).unwrap().record;
+            MemoryVectorRow {
+                memory_id: record.id,
+                revision: record.revision,
+                body_id: record.body_id,
+                vector: vec![1.0, 0.0],
+            }
+        })
+        .collect();
+    writer
+        .publish_native_import_memory_vectors(&staged.import_id, profile, &rows)
+        .unwrap();
+    let script = Script::default();
+    let run = FixedDreamRun {
+        scope: FixedDreamScope::Import(staged.import_id.clone()),
+        profile,
+        model: script.model(),
+        route_policy: [0; 32],
+    };
+    evaluate_step(&mut DreamOwnerWriter::Rel(&mut writer), &run, &ids, &script);
+    assert_eq!(script.calls(), [1, 0]);
+    drop(writer);
+    writer = RelWriter::open_path_current(&path).unwrap();
+    evaluate_step(&mut DreamOwnerWriter::Rel(&mut writer), &run, &ids, &script);
+    assert_eq!(script.calls(), [1, 1]);
+    for row in &rows {
         let cut = reliquary_owner_session::DreamMemoryCut {
-            id: record.id,
-            revision: record.revision,
-            body_id: record.body_id,
+            id: row.memory_id,
+            revision: row.revision,
+            body_id: row.body_id,
         };
-        let pass = RelWriter::native_import_dream_identity(&staged.import_id, id).0;
+        let pass = RelWriter::native_import_dream_identity(&staged.import_id, row.memory_id).0;
         let admission = writer
             .begin_native_import_dream_frontier(&staged.import_id, pass.clone(), cut, vec![], turn)
             .unwrap();
         // The second sibling has a higher version in the same birth frame.
         // Its historical population must still exclude both siblings.
         assert!(admission.preexisting_ids.is_empty());
-        assert!(
-            writer
-                .commit_native_import_initial_dream_pass(
-                    &staged.import_id,
-                    &pass,
-                    cut,
-                    writer.read_session().graph_version(),
-                    turn,
-                    Default::default(),
-                    true,
-                )
-                .unwrap()
-        );
     }
+    let capture = publish_step(&mut DreamOwnerWriter::Rel(&mut writer), &run, &ids);
+    drop(writer);
+    writer = RelWriter::open_path_current(&path).unwrap();
+    assert_eq!(
+        publish_step(&mut DreamOwnerWriter::Rel(&mut writer), &run, &ids),
+        capture
+    );
+    settle_fixed_dream(&mut DreamOwnerWriter::Rel(&mut writer), capture, 31).unwrap();
+    assert_eq!(script.calls(), [1, 1]);
     let input = writer
         .native_import_freshness_input(&staged.import_id)
         .unwrap();

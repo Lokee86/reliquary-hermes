@@ -382,6 +382,36 @@ impl ChatRetrieval {
         self.observe(|chat| chat.traverse(search_id, result_id, seed_ids, runtime))
     }
 
+    /// A Context investigation revalidates the exact seed it has disclosed.
+    pub(super) fn traverse_disclosed_memory(
+        &mut self,
+        seed: &RetrievalMemoryReference,
+        runtime: &ConfiguredRuntime,
+    ) -> Result<ChatMemoryResult, ProductError> {
+        self.observe(|chat| {
+            let cut = chat.cut()?;
+            let search_id = chat
+                .pending
+                .as_ref()
+                .or(chat.returned.as_ref())
+                .ok_or_else(|| ProductError::invalid("run a Memory search before traversing"))?
+                .search_id
+                .clone();
+            let outcome = if chat.session.phy_owner().is_some() {
+                chat.instance.traverse_scoped_graph(
+                    &chat.session,
+                    std::slice::from_ref(seed),
+                    runtime,
+                )?
+            } else {
+                let id = parse_memory_id(&seed.memory_id)?;
+                chat.instance
+                    .traverse_graph(&chat.session, &[id], runtime)?
+            };
+            chat.prepare(search_id, cut, outcome.preview)
+        })
+    }
+
     fn traverse(
         &mut self,
         search_id: &str,

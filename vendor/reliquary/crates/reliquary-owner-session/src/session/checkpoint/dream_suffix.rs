@@ -115,8 +115,60 @@ pub(super) fn replay(
                 .map_err(OwnerSessionError::Record)?
                 .ok_or(OwnerSessionError::StaleDreamCut)?,
         ),
+        Some(b"RELDRX01") => replay_fixed(session, payload, Some(import_id)),
         _ => Err(OwnerSessionError::StaleDreamCut),
     }
+}
+
+pub(super) fn replay_fixed(
+    session: &mut RelSession,
+    payload: &[u8],
+    import: Option<&str>,
+) -> Result<(), OwnerSessionError> {
+    use super::super::dream_pairs::fixed::{Change, Record};
+    let record = Record::decode(payload)?;
+    let common = &mut session.common;
+    let capture = match &record.change {
+        Change::Begin(capture)
+            if capture.graph == common.graph.graph_version()
+                && capture.memory == common.memories.memory_version() =>
+        {
+            capture
+        }
+        Change::Begin(_) => return Err(OwnerSessionError::StaleDreamCut),
+        _ => common
+            .dream_pairs
+            .fixed
+            .as_ref()
+            .ok_or(OwnerSessionError::StaleDreamCut)?,
+    };
+    match (&capture.scope, import) {
+        (FixedDreamScope::Import(id), Some(import)) if id == import => (),
+        (
+            FixedDreamScope::Live {
+                origin,
+                import: None,
+                ..
+            },
+            None,
+        ) if origin == &session.owner_id => (),
+        (FixedDreamScope::Maintenance { .. }, None) => (),
+        _ => return Err(OwnerSessionError::StaleDreamCut),
+    }
+    common.dream_pairs.replay_fixed(payload, |cut| {
+        if matches!(record.change, Change::Begin(_)) {
+            common
+                .memories
+                .revision_record(cut.id, None)
+                .is_ok_and(|r| r.revision == cut.revision && r.body_id == cut.body_id)
+        } else {
+            super::super::fixed_dream::has_revision(
+                &common.memories,
+                cut,
+                common.memories.memory_version(),
+            )
+        }
+    })
 }
 
 fn replay_frontier(
@@ -159,10 +211,13 @@ fn replay_frontier(
     };
     if begin.turn != session.rel_turn_count()
         || frontier.pass_id != RelWriter::native_import_dream_identity(import_id, source).0
-        || common.dreams.has_other_pending_frontier(
+        || (common.dreams.has_other_pending_frontier(
             &native_import::native_import_dream_prefix(import_id),
             &frontier.pass_id,
-        )
+        ) && !(frontier.candidates.is_empty()
+            && common.dream_pairs.fixed.as_ref().is_some_and(|capture| {
+                capture.native_frontier(import_id, source, &frontier.pass_id)
+            })))
         || frontier.candidates.iter().any(|candidate| {
             let id = MemoryId(candidate.id);
             common.dream_pairs.contains(source, id)
@@ -203,6 +258,24 @@ fn replay_batch(
 ) -> Result<(), OwnerSessionError> {
     let observed = record.observed[0].cut();
     import_birth(session, import_id, observed.id)?;
+    if let Some(capture) = session
+        .common
+        .dream_pairs
+        .fixed
+        .as_ref()
+        .filter(|capture| capture.has_publication(observed.id, record.publication_id))
+    {
+        let request = record.request().map_err(OwnerSessionError::Record)?;
+        super::super::fixed_dream::validate_publication(&session.common, capture.id, &request)?;
+        if request
+            .observed
+            .iter()
+            .any(|cut| !session.memory_revision_source_eligible(cut.id, cut.revision))
+        {
+            return Err(OwnerSessionError::StaleDreamCut);
+        }
+        return replay_checked_batch(session.owner_id, &mut session.common, record);
+    }
     let (pass, publication) = RelWriter::native_import_dream_identity(import_id, observed.id);
     let common = &mut session.common;
     let frontier = common
@@ -226,15 +299,22 @@ fn replay_batch(
     {
         return Err(OwnerSessionError::StaleDreamCut);
     }
+    replay_checked_batch(session.owner_id, common, record)
+}
+
+pub(super) fn replay_checked_batch(
+    owner: [u8; 16],
+    common: &mut super::super::CommonState,
+    record: DreamBatchRecord,
+) -> Result<(), OwnerSessionError> {
     replay_prefix::validate_batch_cut(
-        session.owner_id,
+        owner,
         &common.memories,
         common.memories.memory_version(),
         common.graph.graph_version(),
         &record,
     )?;
-    let admission =
-        GraphAdmission::for_changes(session.owner_id, record.observed.iter().map(|o| o.id), []);
+    let admission = GraphAdmission::for_changes(owner, record.observed.iter().map(|o| o.id), []);
     record.replay_graph(&mut common.graph, &admission)?;
     let mut touched = Vec::with_capacity(record.lifecycles.len());
     for lifecycle in &record.lifecycles {

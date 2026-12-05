@@ -315,6 +315,20 @@ impl ConfigFile {
     }
 
     pub fn bind(&self) -> Result<ConfiguredRoutes, ConfiguredRuntimeError> {
+        self.bind_with_completion_limits(true)
+    }
+
+    /// Bind the completion routes without a local deadline or response size cap.
+    pub fn bind_without_completion_limits(
+        &self,
+    ) -> Result<ConfiguredRoutes, ConfiguredRuntimeError> {
+        self.bind_with_completion_limits(false)
+    }
+
+    fn bind_with_completion_limits(
+        &self,
+        completion_limited: bool,
+    ) -> Result<ConfiguredRoutes, ConfiguredRuntimeError> {
         for slot in ModelSlot::ALL {
             let Some(route) = self.model(slot)? else {
                 continue;
@@ -332,7 +346,11 @@ impl ConfigFile {
                 });
             }
         }
-        ConfiguredRoutes::bind(routes::decode(&self.document)?, &self.credentials)
+        ConfiguredRoutes::bind(
+            routes::decode(&self.document)?,
+            &self.credentials,
+            completion_limited,
+        )
     }
 
     pub fn save(&mut self) -> Result<(), ConfiguredRuntimeError> {

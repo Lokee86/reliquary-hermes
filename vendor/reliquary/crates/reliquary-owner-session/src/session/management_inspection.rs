@@ -1,3 +1,4 @@
+use super::super::dream_maintenance::active_for_dream;
 use super::super::*;
 use reliquary_memory_core::{MemoryBody, MemoryRecord};
 use std::borrow::Cow;
@@ -20,6 +21,19 @@ impl RelSession {
             file_identity: self.container_file_identity,
             rel: Some(self),
         }
+    }
+}
+
+impl ManagementRead<'_> {
+    pub fn fixed_dream_capture(&self) -> Option<&FixedDreamCapture> {
+        self.common.dream_pairs.fixed.as_ref()
+    }
+
+    pub fn dream_source_withdrawn(&self, source: MemoryId) -> bool {
+        !self.memory_is_readable(source)
+            || self.memory_record(source, None).is_ok_and(|record| {
+                super::fixed_dream::externally_archived(self.common, source, record)
+            })
     }
 }
 
@@ -86,6 +100,76 @@ impl<'a> ManagementRead<'a> {
     /// Exact first-cycle identity and settlement, including manually started passes.
     pub fn first_dream_pass(&self, source: MemoryId) -> Option<(&str, bool)> {
         self.common.dreams.first_pass(source)
+    }
+
+    pub fn dream_maintenance_memory(&self, id: MemoryId) -> Option<DreamMaintenanceMemory> {
+        let record = self.common.memories.revision_record(id, None).ok()?;
+        if !active_for_dream(record)
+            || !self.common.memories.current_body_available(id)
+            || self
+                .rel
+                .is_some_and(|rel| !rel.source_eligibility().allows(record))
+            || self
+                .first_dream_pass(id)
+                .is_some_and(|(_, settled)| !settled)
+        {
+            return None;
+        }
+        let source_time_ns = self
+            .rel
+            .and_then(|rel| dream_source_time(rel, record))
+            .or(record.source_time_ns);
+        Some(DreamMaintenanceMemory {
+            id,
+            source_time_ns,
+            clock: self.common.dream_pairs.maintenance_clock(id),
+        })
+    }
+
+    pub fn dream_maintenance_page(
+        &self,
+        after: Option<MemoryId>,
+    ) -> (Vec<DreamMaintenanceMemory>, Option<MemoryId>) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut cursor = None;
+        let rows = self
+            .common
+            .dream_read_index
+            .active
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .take(dream_pairs::maintenance::PAGE)
+            .filter_map(|&id| {
+                cursor = Some(id);
+                self.dream_maintenance_memory(id)
+            })
+            .collect();
+        (rows, cursor)
+    }
+
+    pub fn pending_dream_maintenance(&self) -> Option<PendingDreamMaintenance> {
+        self.common.dream_pairs.pending_maintenance()
+    }
+
+    pub fn dream_reference_postings(&self, reference: &str) -> Vec<MemoryId> {
+        self.common
+            .dream_read_index
+            .terms
+            .get(&reference.to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+            .take(5)
+            .copied()
+            .collect()
+    }
+
+    pub fn small_dream_maintenance_cohort(&self) -> Option<impl Iterator<Item = MemoryId> + '_> {
+        let active = &self.common.dream_read_index.active;
+        (active.len() <= dream_pairs::maintenance::PAGE).then(|| {
+            active
+                .iter()
+                .copied()
+                .filter(|id| self.dream_maintenance_memory(*id).is_some())
+        })
     }
 
     pub fn mention(&self, key: MemoryEntityMentionKey) -> Option<&MemoryEntityResolution> {
@@ -308,4 +392,19 @@ impl<'a> ManagementRead<'a> {
     ) -> Option<&reliquary_graph::CommunityRenameReceipt> {
         self.common.communities.rename_receipt(key)
     }
+}
+
+fn dream_source_time(rel: &RelSession, record: &MemoryRecord) -> Option<i64> {
+    let archive = &rel.archive;
+    let episode = record
+        .source_episode_id
+        .and_then(|id| archive.episode(reliquary_archive::EpisodeId(id)));
+    record
+        .content_source_conversation_id
+        .as_deref()
+        .zip(record.content_source_node_id.as_deref())
+        .and_then(|(conversation, node)| archive.node(conversation, node))
+        .or_else(|| archive.node(&episode?.conversation_id, record.source_node_id.as_deref()?))
+        .map(|node| node.timestamp_ns)
+        .or_else(|| episode.map(|episode| episode.source_through_ns))
 }

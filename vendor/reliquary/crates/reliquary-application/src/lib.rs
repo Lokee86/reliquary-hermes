@@ -25,6 +25,7 @@ pub use reliquary_context_engine::{
 };
 mod dream_candidates;
 mod dream_empty_publication;
+pub mod dream_fixed_pool;
 mod dream_publication;
 mod dream_supersession_publication;
 mod dream_temporal;

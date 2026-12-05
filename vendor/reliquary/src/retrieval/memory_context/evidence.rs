@@ -202,7 +202,7 @@ impl<'a> ExactEvidence<'a> {
         Ok(value)
     }
 
-    fn neighbors(&self, seed: &Binding) -> Result<Neighbors, ProductError> {
+    fn neighbors(&self, seed: &Binding, inspect: bool) -> Result<Neighbors, ProductError> {
         let Binding::Memory { exact, generation } = seed else {
             return Err(ProductError::invalid(
                 "traversal requires an exact Memory reference",
@@ -213,18 +213,20 @@ impl<'a> ExactEvidence<'a> {
         let id = memory_id(&exact.memory_id)?;
         let anchor = GraphNode::Memory(id.0);
         let (session, kind) = self.session_for(owner)?;
-        let graph = self.instance.inspect_owner(
-            owner,
-            kind,
-            &InspectionQuery::Neighbors { anchor },
-            None,
-            LOOKUP_LIMIT,
-        )?;
+        let query = if inspect {
+            InspectionQuery::GraphNeighbors { anchor }
+        } else {
+            InspectionQuery::Neighbors { anchor }
+        };
+        let graph = self
+            .instance
+            .inspect_owner(owner, kind, &query, None, LOOKUP_LIMIT)?;
         if &graph.cut.generation != generation {
             return Err(stale());
         }
         let mut neighbors = BTreeMap::new();
         let mut edges = Vec::new();
+        let mut historical = Vec::new();
         for item in graph.items {
             let InspectionItem::Edge(edge) = item else {
                 continue;
@@ -238,10 +240,40 @@ impl<'a> ExactEvidence<'a> {
                 edge.source
             };
             if let GraphNode::Memory(id) = peer {
-                let Ok((binding, body)) = self.memory(owner, MemoryId(id)) else {
-                    continue;
-                };
-                neighbors.insert(binding, body);
+                match self.memory(owner, MemoryId(id)) {
+                    Ok((binding, mut body)) => {
+                        if inspect && let Binding::Memory { exact, .. } = &binding {
+                            body["memory_id"] = json!(exact.memory_id);
+                        }
+                        neighbors.insert(binding, body);
+                    }
+                    Err(_) if inspect => {
+                        let page = self.instance.inspect_owner(
+                            owner,
+                            kind,
+                            &InspectionQuery::Memory {
+                                id: MemoryId(id),
+                                revision: None,
+                            },
+                            None,
+                            1,
+                        )?;
+                        if page.cut != graph.cut {
+                            return Err(stale());
+                        }
+                        let [InspectionItem::Memory(memory)] = page.items.as_slice() else {
+                            continue;
+                        };
+                        if !memory.archived || !memory.payload_available {
+                            continue;
+                        }
+                        historical.push(json!({
+                            "memory_id": memory.id, "revision": memory.revision,
+                            "title": memory.title, "content": memory.content, "archived": true,
+                        }));
+                    }
+                    Err(_) => continue,
+                }
             }
             edges.push(edge);
         }
@@ -249,8 +281,13 @@ impl<'a> ExactEvidence<'a> {
             return Err(stale());
         }
         self.instance.validate_retrieval(session)?;
+        let mut details =
+            json!({"edges": edges, "has_more": graph.next.is_some() || graph.truncated});
+        if inspect {
+            details["historical_memories"] = json!(historical);
+        }
         Ok(Neighbors {
-            edges: json!({"edges": edges, "has_more": graph.next.is_some() || graph.truncated}),
+            edges: details,
             memories: neighbors,
         })
     }
@@ -279,7 +316,7 @@ impl<'a> ExactEvidence<'a> {
                 })
             }
             MemoryContextFollowUp::Traverse => {
-                let neighbors = self.neighbors(&binding)?;
+                let neighbors = self.neighbors(&binding, false)?;
                 let mut rows = Vec::new();
                 for (binding, data) in neighbors.memories {
                     let key = new_reference();
@@ -363,9 +400,10 @@ impl<'a> ContextInvestigation<'a> {
             ContextLookup::SearchArchive { query, time_basis } => self.archive(&query, time_basis),
             ContextLookup::Read { reference } => self.read(&reference, false),
             ContextLookup::ReadEcho { reference } => self.read(&reference, true),
-            ContextLookup::Traverse { reference } => {
+            ContextLookup::Traverse { reference } => self.traverse(&reference),
+            ContextLookup::GraphNeighbors { reference } => {
                 let binding = self.bindings.get(&reference).ok_or_else(locked)?;
-                let start = self.exact().neighbors(binding)?;
+                let start = self.exact().neighbors(binding, true)?;
                 let evidence = start
                     .memories
                     .into_iter()
@@ -379,6 +417,32 @@ impl<'a> ContextInvestigation<'a> {
         }?;
         validate_dependencies(self.instance, self.scope, self.knowledge)?;
         Ok(result)
+    }
+
+    fn traverse(&mut self, reference: &str) -> Result<ContextLookupResult, ProductError> {
+        let binding = self.bindings.get(reference).ok_or_else(locked)?;
+        let Binding::Memory { exact, .. } = binding else {
+            return Err(ProductError::invalid(
+                "traversal requires an exact Memory reference",
+            ));
+        };
+        self.exact().read(binding, false)?;
+        let owner = exact.owner_id.parse()?;
+        let chat = if self.chat.session().rel_owner() == Some(owner)
+            || self.chat.session().phy_owner() == Some(owner)
+        {
+            &mut *self.chat
+        } else {
+            self.knowledge.get_mut(&owner).ok_or_else(locked)?
+        };
+        let result = chat.traverse_disclosed_memory(exact, self.runtime)?;
+        let rel = chat.session().rel_owner();
+        let Some(preview) = Self::accept_preview(chat, result)? else {
+            return Ok(ContextLookupResult::default());
+        };
+        self.exact().read(binding, false)?;
+        let evidence = self.memory_evidence(rel, preview)?;
+        Ok(self.combine(vec![evidence]))
     }
 
     fn read(&self, reference: &str, echo: bool) -> Result<ContextLookupResult, ProductError> {
@@ -546,11 +610,14 @@ impl<'a> ContextInvestigation<'a> {
                                 if !self.reverse.contains_key(&binding)
                                     && self.exact().read(&binding, false).is_ok()
                                 {
-                                    rows.push(self.offer(
-                                        binding,
-                                        json!({"source_for_memory": row.memory_id}),
-                                        None,
-                                    ));
+                                    rows.push(ContextEvidence {
+                                        kind: ContextEvidenceKind::ArchiveReference,
+                                        ..self.offer(
+                                            binding,
+                                            json!({"source_for_memory": row.memory_id}),
+                                            None,
+                                        )
+                                    });
                                 }
                             }
                         }

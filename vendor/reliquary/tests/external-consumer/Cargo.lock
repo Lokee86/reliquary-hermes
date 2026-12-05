@@ -3305,6 +3305,7 @@ dependencies = [
  "reliquary-memory-core",
  "reliquary-switchboard",
  "reliquary-vectors",
+ "serde",
  "serde_json",
 ]
 

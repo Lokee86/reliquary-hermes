@@ -1,16 +1,17 @@
 use crate::{DreamPairClassification, DreamRelationKind};
 use reliquary_memory_core::MemoryId;
+use serde::{Deserialize, Serialize};
 
 pub const DREAM_VERIFIER_CONTRACT_VERSION: &str = "v1";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DreamVerificationSignal {
     Yes,
     No,
     Uncertain,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DreamVerificationVerdict {
     Accept,
     Reject,
@@ -65,7 +66,7 @@ impl DreamVerificationPolicy {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DreamPairVerification {
     pub verifier_model: String,
     pub a: MemoryId,

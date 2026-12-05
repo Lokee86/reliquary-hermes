@@ -340,6 +340,37 @@ fn configured_general_http_sends_structured_request_with_api_key() {
 }
 
 #[test]
+fn configured_general_without_completion_limits_accepts_large_answers() {
+    let answer = json!({"answer": "a".repeat(1024 * 1024 + 1)});
+    let response = json!({"choices": [{"message": {"content": answer.to_string()}}]});
+    let (url, server) = mock_server(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        &response.to_string(),
+    );
+    let route = GeneralModelEndpoint {
+        provider: ModelProvider::OpenAiReady,
+        model: "mock-model".into(),
+        url,
+        credential_id: CredentialId::new("general").unwrap(),
+    };
+    let endpoint = ConfiguredGeneralEndpoint::from_route_with_completion_limits(
+        &route,
+        &credential_store("general", "secret-value"),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint
+            .complete_json("system", "payload", "answer", &json!({"type": "object"}))
+            .unwrap(),
+        answer
+    );
+    server.join().unwrap();
+}
+
+#[test]
 fn configured_general_chat_continues_local_tokenizer_job_with_bound_call_id() {
     let tool_call = json!({"choices":[{"message":{
         "role":"assistant","content":null,"tool_calls":[

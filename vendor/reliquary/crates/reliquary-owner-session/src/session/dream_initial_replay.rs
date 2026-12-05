@@ -30,7 +30,7 @@ fn dream_initial_frame(prefix: &[u8]) -> bool {
     payload.starts_with(b"RELMCOR")
         || payload.starts_with(b"RELMRET")
         || [
-            b"RELDRB", b"RELDRC", b"RELDRF", b"RELDRG", b"RELDRS", b"RELGPB", b"RELASC",
+            b"RELDRB", b"RELDRC", b"RELDRF", b"RELDRG", b"RELDRS", b"RELDRX", b"RELGPB", b"RELASC",
         ]
         .iter()
         .any(|marker| payload.starts_with(*marker))
@@ -88,6 +88,7 @@ pub(super) fn validate(
     let mut settled_passes = BTreeSet::new();
     let mut imports = check_native_policy.then(|| ImportEpochStore::prefix(container.owner_id()));
     let mut evaluated = BTreeSet::new();
+    let mut fixed = None;
     let mut pair_refs = Vec::new();
     let mut memory_head = 0;
     let mut direct_links: BTreeMap<MemoryId, BTreeMap<MemoryId, u64>> = BTreeMap::new();
@@ -143,6 +144,35 @@ pub(super) fn validate(
         }
         let envelope = reliquary_container::decode_publication(frame_payload)?;
         let payload = envelope.as_ref().map_or(frame_payload, |e| e.body);
+        if payload.starts_with(super::dream_pairs::fixed::PREFIX) {
+            let record = super::dream_pairs::fixed::Record::decode(payload)?;
+            if let super::dream_pairs::fixed::Change::Begin(capture) = &record.change {
+                if capture.graph != graph
+                    || capture.memory != memory_head
+                    || matches!(&capture.scope, FixedDreamScope::Import(id) if
+                        imports.as_ref().and_then(ImportEpochStore::open_epoch)
+                            .is_none_or(|epoch| epoch.import_id != *id))
+                {
+                    return Err(OwnerSessionError::StaleDreamCut);
+                }
+            }
+            record.check(
+                container.owner_id(),
+                fixed.as_ref(),
+                |cut| {
+                    if matches!(record.change, super::dream_pairs::fixed::Change::Begin(_)) {
+                        memories
+                            .record_at_cut(cut.id, memory_head)
+                            .is_some_and(|r| r.body_id == cut.body_id && r.revision == cut.revision)
+                    } else {
+                        super::fixed_dream::has_revision(memories, cut, memory_head)
+                    }
+                },
+                |a, b| evaluated.contains(&ordered(a, b)),
+            )?;
+            record.apply(&mut fixed);
+            continue;
+        }
         let frontier = if let Some((_, pass_id)) = accepted {
             let (candidates, has_begin) = dreams
                 .frontier_replay_facts(pass_id)
@@ -181,7 +211,11 @@ pub(super) fn validate(
                         .range(prefix.clone()..)
                         .take_while(|pass| pass.starts_with(&prefix))
                         .any(|pass| pass != &pass_id);
-                    if has_other_pending
+                    let fixed_begin = candidates.is_empty()
+                        && fixed.as_ref().is_some_and(|capture| {
+                            capture.native_frontier(&epoch.import_id, source, &pass_id)
+                        });
+                    if (has_other_pending && !fixed_begin)
                         || candidates.iter().any(|candidate| {
                             let id = MemoryId(candidate.id);
                             evaluated.contains(&ordered(source, id))
@@ -370,6 +404,13 @@ pub(super) fn validate(
                 candidates
                     .iter()
                     .any(|c| !evaluated.contains(&ordered(record.source, MemoryId(c.id))))
+            }) {
+                return Err(OwnerSessionError::StaleDreamCut);
+            }
+            if fixed.as_ref().is_some_and(|capture| {
+                !capture.covers_initial(record.source, &record.pass_id, |a, b| {
+                    evaluated.contains(&ordered(a, b))
+                })
             }) {
                 return Err(OwnerSessionError::StaleDreamCut);
             }

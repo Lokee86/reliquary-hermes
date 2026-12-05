@@ -25,7 +25,7 @@ impl GeneralEndpoint for PausedContext {
         _prompt: &str,
         _payload: &str,
         schema: &str,
-        _definition: &Value,
+        definition: &Value,
     ) -> Result<Value, GeneralEndpointError> {
         if schema == "memory_context_response" {
             return Ok(serde_json::json!({
@@ -38,9 +38,21 @@ impl GeneralEndpoint for PausedContext {
             entered.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(20)).unwrap();
         }
+        if !definition["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::from("declare"))
+        {
+            return Ok(serde_json::json!({
+                "action": "look_up",
+                "lookups": [{"tool": "search_archive", "value": "the review", "time_basis": null}],
+                "memories": [],
+                "gaps": [],
+                "check_current": false,
+            }));
+        }
         Ok(serde_json::json!({
-            "action": "declare", "query": null, "reference": null,
-            "time_basis": null, "memories": [],
+            "action": "declare", "lookups": [], "memories": [], "gaps": [], "check_current": false,
         }))
     }
 }
@@ -63,7 +75,7 @@ impl EmbeddingEndpoint for PausedContext {
         _mode: SwitchboardEmbeddingMode,
         _inputs: &[String],
     ) -> Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
-        unreachable!("the scripted Context does not search")
+        unreachable!("the scripted Context uses the lexical Archive")
     }
 }
 

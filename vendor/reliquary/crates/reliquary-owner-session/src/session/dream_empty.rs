@@ -226,6 +226,11 @@ pub(super) fn preflight_source(
     }) {
         return Err(OwnerSessionError::StaleDreamCut);
     }
+    if common.dream_pairs.fixed.as_ref().is_some_and(|capture| {
+        !capture.covers_initial(source.id, pass, |a, b| common.dream_pairs.contains(a, b))
+    }) {
+        return Err(OwnerSessionError::StaleDreamCut);
+    }
     validate_source(common, pass, source)
 }
 

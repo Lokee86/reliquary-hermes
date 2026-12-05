@@ -17,6 +17,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 pub const MAX_DREAM_CANDIDATES: usize = 16;
+pub(crate) const DREAM_GRAPH_KINDS: [RelationKind; 6] = [
+    RelationKind::Topical,
+    RelationKind::Factual,
+    RelationKind::Causal,
+    RelationKind::Recurrent,
+    RelationKind::DuplicateOf,
+    RelationKind::Supersedes,
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DreamMemoryObservation {
@@ -174,6 +182,36 @@ pub(crate) struct PreparedDreamOrganization {
     skipped: Vec<MemoryId>,
 }
 
+impl PreparedDreamOrganization {
+    pub(crate) fn into_contexts(self) -> Vec<DreamMemory> {
+        self.memories
+    }
+
+    pub(crate) fn saved_draft(
+        self,
+        classifications: Vec<DreamPairClassification>,
+        verifications: Vec<DreamPairVerification>,
+        accepted_decisions: Vec<PairDecision>,
+        mut skipped: Vec<MemoryId>,
+    ) -> DreamOrganizationDraft {
+        skipped.extend(self.skipped);
+        DreamOrganizationDraft {
+            owner_id: self.owner_id,
+            graph_version: self.graph_version,
+            observed_memories: self.observations,
+            classifications,
+            verifications,
+            plan: EvaluationPlan::default(),
+            accepted_decisions,
+            pending: Vec::new(),
+            skipped,
+            batch_ready: false,
+            facts: self.facts,
+            relations: self.existing_relations.into_values().collect(),
+        }
+    }
+}
+
 pub(crate) fn prepare_dream_organization(
     owner: &EntityOwnerSession<'_>,
     authorized_owner_id: [u8; 16],
@@ -242,17 +280,9 @@ pub(crate) fn prepare_dream_organization(
     }
 
     let mut existing_relations = BTreeMap::new();
-    let graph_kinds = [
-        RelationKind::Topical,
-        RelationKind::Factual,
-        RelationKind::Causal,
-        RelationKind::Recurrent,
-        RelationKind::DuplicateOf,
-        RelationKind::Supersedes,
-    ];
     let mut graph_context: HashMap<MemoryId, Vec<Value>> = HashMap::new();
     for candidate in candidate_ids {
-        for kind in graph_kinds {
+        for kind in DREAM_GRAPH_KINDS {
             for (source, target) in [(source_id, *candidate), (*candidate, source_id)] {
                 if let Some(relation) =
                     owner.graph_relation(NodeRef::Memory(source.0), NodeRef::Memory(target.0), kind)
@@ -483,7 +513,7 @@ pub fn recheck_dream_draft(
     Ok(())
 }
 
-fn pair_decision(classification: &DreamPairClassification) -> PairDecision {
+pub(crate) fn pair_decision(classification: &DreamPairClassification) -> PairDecision {
     PairDecision {
         a: classification.a,
         b: classification.b,

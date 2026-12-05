@@ -21,6 +21,7 @@ mod chronos_model;
 mod chronos_normalize;
 mod chronos_number;
 mod chronos_parser;
+mod chronos_processing_epoch;
 mod chronos_recurrence;
 mod chronos_recurrence_interval;
 mod chronos_relative;
@@ -31,6 +32,9 @@ mod chronos_vocabulary;
 
 pub use chronos_detection_model::{TemporalDetection, TemporalIndication, TemporalIndicationKind};
 pub use chronos_model::*;
+pub use chronos_processing_epoch::{
+    ProcessingCadence, cadence_elapsed, epoch_has_advanced, processing_epoch,
+};
 
 mod chronos_analysis;
 mod chronos_assessment;
@@ -66,3 +70,6 @@ mod detection_tests;
 
 #[cfg(test)]
 mod chronos_inference_tests;
+
+#[cfg(test)]
+mod chronos_processing_epoch_tests;

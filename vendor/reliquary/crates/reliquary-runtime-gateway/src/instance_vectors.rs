@@ -65,6 +65,14 @@ impl Instance {
         self.with_reliquary(owner, RelSession::archive_embedding_profiles)
     }
 
+    /// Report active Archive generations at the current accepted source cut.
+    pub fn current_archive_vector_generations(
+        &self,
+        owner: OwnerId,
+    ) -> Result<Vec<reliquary_owner_session::VectorGeneration>, GatewayError> {
+        self.with_reliquary(owner, RelSession::current_archive_vector_generations)
+    }
+
     pub fn search_archive_hybrid(
         &self,
         owner: OwnerId,

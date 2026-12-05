@@ -529,6 +529,10 @@ fn configured_archive_publication_activates_searchable_generation() {
         .unwrap()
         .unwrap();
     assert_eq!(
+        reader.current_archive_vector_generations(owner).unwrap(),
+        [generation]
+    );
+    assert_eq!(
         reader
             .search_archive_vectors(owner, generation.compatibility_profile_id, &[1.0, 0.0], 10)
             .unwrap()
@@ -550,6 +554,12 @@ fn configured_archive_publication_activates_searchable_generation() {
     }
     let rel = Rel::open(&path).unwrap();
     let (owner, operator, reader) = mount(&rel);
+    assert!(
+        reader
+            .current_archive_vector_generations(owner)
+            .unwrap()
+            .is_empty()
+    );
     let filtered = reader
         .search_archive_hybrid_temporal(
             owner,
@@ -572,6 +582,10 @@ fn configured_archive_publication_activates_searchable_generation() {
         .unwrap()
         .unwrap();
     assert_ne!(refreshed.generation_id, generation.generation_id);
+    assert_eq!(
+        reader.current_archive_vector_generations(owner).unwrap(),
+        [refreshed]
+    );
     assert_eq!(
         reader
             .search_archive_vectors(owner, refreshed.compatibility_profile_id, &[1.0, 0.0], 10)

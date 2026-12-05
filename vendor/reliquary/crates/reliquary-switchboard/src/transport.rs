@@ -13,12 +13,21 @@ pub struct ConfiguredEmbeddingEndpoint {
     dimensions: u32,
     normalization: EmbeddingNormalization,
     api_key: SecretString,
+    completion_limited: bool,
 }
 
 impl ConfiguredEmbeddingEndpoint {
     pub fn from_route(
         route: &EmbeddingModelEndpoint,
         credentials: &CredentialsConfig,
+    ) -> Result<Self, EmbeddingEndpointError> {
+        Self::from_route_with_completion_limits(route, credentials, true)
+    }
+
+    pub(super) fn from_route_with_completion_limits(
+        route: &EmbeddingModelEndpoint,
+        credentials: &CredentialsConfig,
+        completion_limited: bool,
     ) -> Result<Self, EmbeddingEndpointError> {
         if route.provider != ModelProvider::OpenAiReady {
             return Err(EmbeddingEndpointError::InvalidConfiguration(
@@ -38,7 +47,7 @@ impl ConfiguredEmbeddingEndpoint {
                 "embedding credential is missing or has the wrong provider type",
             ))?;
         let client = reqwest::blocking::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(completion_limited.then_some(REQUEST_TIMEOUT))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -50,6 +59,7 @@ impl ConfiguredEmbeddingEndpoint {
             dimensions: route.dimensions,
             normalization: route.normalization,
             api_key: secret.clone(),
+            completion_limited,
         })
     }
 
@@ -65,7 +75,7 @@ impl ConfiguredEmbeddingEndpoint {
         mode: EmbeddingMode,
         inputs: &[String],
         limit: usize,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<(Vec<Vec<f32>>, usize), EmbeddingEndpointError> {
         if inputs.is_empty() || inputs.len() > MAX_EMBEDDING_REQUEST_INPUTS || limit == 0 {
             return Err(EmbeddingEndpointError::InvalidConfiguration(
@@ -74,8 +84,11 @@ impl ConfiguredEmbeddingEndpoint {
         }
         let auth = SecretString::new(format!("Bearer {}", self.api_key.0))
             .expect("API key was validated as non-empty");
-        let response = self.client.post(self.url.clone())
-            .timeout(timeout)
+        let mut request = self.client.post(self.url.clone());
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request
             .header(reqwest::header::AUTHORIZATION, auth.0.as_str())
             .json(&json!({"model": self.model, "input": inputs, "dimensions": self.dimensions,
                 "encoding_format": "float", "input_type": match mode { EmbeddingMode::Query => "search_query", EmbeddingMode::Document => "search_document" }}))
@@ -111,11 +124,17 @@ impl ConfiguredEmbeddingEndpoint {
         inputs: &[String],
         mut response_bytes_remaining: Option<usize>,
     ) -> Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = self
+            .completion_limited
+            .then(|| std::time::Instant::now() + Duration::from_secs(60));
         let mut result = Vec::with_capacity(inputs.len());
         for batch in inputs.chunks(MAX_EMBEDDING_REQUEST_INPUTS) {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
+            let timeout = deadline.map(|deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(REQUEST_TIMEOUT)
+            });
+            if timeout.is_some_and(|remaining| remaining.is_zero()) {
                 return Err(EmbeddingEndpointError::Failure("embedding timeout".into()));
             }
             let limit = response_bytes_remaining.unwrap_or(MAX_RESPONSE_BYTES);
@@ -124,8 +143,7 @@ impl ConfiguredEmbeddingEndpoint {
                     "bounded response exceeded",
                 ));
             }
-            let (vectors, response_bytes) =
-                self.request(mode, batch, limit, remaining.min(REQUEST_TIMEOUT))?;
+            let (vectors, response_bytes) = self.request(mode, batch, limit, timeout)?;
             if let Some(budget) = &mut response_bytes_remaining {
                 *budget -= response_bytes;
             }
@@ -382,6 +400,7 @@ pub struct ConfiguredGeneralEndpoint {
     provider: ModelProvider,
     account_id: Option<String>,
     reasoning_effort: Option<&'static str>,
+    completion_limited: bool,
 }
 
 impl ConfiguredGeneralEndpoint {
@@ -396,6 +415,15 @@ impl ConfiguredGeneralEndpoint {
         route: &GeneralModelEndpoint,
         credentials: &CredentialsConfig,
         reasoning_effort: Option<&'static str>,
+    ) -> Result<Self, GeneralEndpointError> {
+        Self::from_route_with_completion_limits(route, credentials, reasoning_effort, true)
+    }
+
+    pub(super) fn from_route_with_completion_limits(
+        route: &GeneralModelEndpoint,
+        credentials: &CredentialsConfig,
+        reasoning_effort: Option<&'static str>,
+        completion_limited: bool,
     ) -> Result<Self, GeneralEndpointError> {
         if route.model.trim().is_empty() {
             return Err(GeneralEndpointError::InvalidConfiguration(
@@ -412,7 +440,7 @@ impl ConfiguredGeneralEndpoint {
         let api_key = secret.clone();
         let account_id = account_id.map(str::to_owned);
         let client = reqwest::blocking::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(completion_limited.then_some(REQUEST_TIMEOUT))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -425,6 +453,7 @@ impl ConfiguredGeneralEndpoint {
             provider: route.provider,
             account_id,
             reasoning_effort,
+            completion_limited,
         })
     }
 }
@@ -544,7 +573,16 @@ impl ConfiguredGeneralEndpoint {
         if !status.is_success() {
             return Err(GeneralEndpointError::HttpStatus(status.as_u16()));
         }
-        response_bytes(response).map_err(GeneralEndpointError::Failure)
+        if self.completion_limited {
+            response_bytes(response).map_err(GeneralEndpointError::Failure)
+        } else {
+            let mut response = response;
+            let mut bytes = Vec::new();
+            response.read_to_end(&mut bytes).map_err(|_| {
+                GeneralEndpointError::Failure("provider response read failed".into())
+            })?;
+            Ok(bytes)
+        }
     }
 }
 
@@ -733,6 +771,14 @@ impl ConfiguredDecisionEndpoint {
         route: &DecisionModelEndpoint,
         credentials: &CredentialsConfig,
     ) -> Result<Self, DecisionEndpointError> {
+        Self::from_route_with_completion_limits(route, credentials, true)
+    }
+
+    pub(super) fn from_route_with_completion_limits(
+        route: &DecisionModelEndpoint,
+        credentials: &CredentialsConfig,
+        completion_limited: bool,
+    ) -> Result<Self, DecisionEndpointError> {
         if route.model.trim().is_empty() {
             return Err(DecisionEndpointError::InvalidConfiguration(
                 "decision model is empty",
@@ -745,7 +791,7 @@ impl ConfiguredDecisionEndpoint {
             .ok_or(DecisionEndpointError::InvalidConfiguration(
                 "decision route requires an API-key credential",
             ))?;
-        Self::with_transport(url, route.model.clone(), secret.clone())
+        Self::with_transport(url, route.model.clone(), secret.clone(), completion_limited)
     }
 
     /// Build the bounded native decision client with an in-memory host credential.
@@ -760,16 +806,17 @@ impl ConfiguredDecisionEndpoint {
             .map_err(|_| DecisionEndpointError::InvalidConfiguration("invalid API key"))?;
         let api_key = SecretString::new(api_key)
             .map_err(|_| DecisionEndpointError::InvalidConfiguration("invalid API key"))?;
-        Self::with_transport(url, model.to_owned(), api_key)
+        Self::with_transport(url, model.to_owned(), api_key, true)
     }
 
     fn with_transport(
         url: reqwest::Url,
         model: String,
         api_key: SecretString,
+        completion_limited: bool,
     ) -> Result<Self, DecisionEndpointError> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(completion_limited.then_some(REQUEST_TIMEOUT))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()

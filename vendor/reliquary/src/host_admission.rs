@@ -176,6 +176,18 @@ impl HostAdmissionAdapter {
             .identity
             .admit(&instance.inner, recording.clone())?;
         self.gateway.admit_perception(&instance.inner, recording)?;
+        let dream_owners = instance
+            .grants
+            .iter()
+            .filter_map(|grant| match grant {
+                OwnerGrant::OperateRel(owner) => Some(((*owner).into(), false)),
+                OwnerGrant::OperatePhylactery(owner) => Some(((*owner).into(), true)),
+                _ => None,
+            })
+            .collect();
+        self.gateway
+            .dream_maintenance
+            .admit(&instance.inner, dream_owners)?;
         Ok(instance)
     }
 

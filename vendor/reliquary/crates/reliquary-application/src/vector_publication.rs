@@ -187,9 +187,7 @@ pub fn evaluate_archive_vectors(
     input: &reliquary_owner_session::ArchiveVectorInput,
     endpoint: &impl EmbeddingEndpoint,
 ) -> Result<Vec<reliquary_owner_session::ArchiveVectorRow>, VectorWorkflowError> {
-    use reliquary_owner_session::{
-        ArchiveVectorRow, MAX_ARCHIVE_VECTOR_BATCH_ROWS, MAX_ARCHIVE_VECTOR_RESPONSE_BYTES,
-    };
+    use reliquary_owner_session::{ArchiveVectorRow, MAX_ARCHIVE_VECTOR_RESPONSE_BYTES};
     if input.sources().is_empty() {
         return Ok(Vec::new());
     }
@@ -201,7 +199,10 @@ pub fn evaluate_archive_vectors(
         return Err(VectorWorkflowError::IncompatibleEndpoint);
     }
     let mut rows = Vec::with_capacity(input.sources().len());
-    for batch in input.sources().chunks(MAX_ARCHIVE_VECTOR_BATCH_ROWS) {
+    // Archive passages can be much larger than Memory texts. Keep each
+    // provider call small while publishing the complete generation together.
+    const ARCHIVE_EMBEDDING_BATCH_ROWS: usize = 4;
+    for batch in input.sources().chunks(ARCHIVE_EMBEDDING_BATCH_ROWS) {
         let texts = batch
             .iter()
             .map(|source| source.text.clone())

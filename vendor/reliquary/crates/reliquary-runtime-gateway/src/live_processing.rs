@@ -1,13 +1,17 @@
 //! Run Application-declared LIVE stages on the normal processing lease.
-mod dream;
+pub(crate) mod dream;
+pub(super) mod maintenance;
 use crate::{
     GatewayError, Instance, OwnerId, OwnerSessionError, ProcessingState,
     entity_processing::{EntityStages, EntityTargets},
+    fixed_dream::DreamAccess,
     insomnia_worker::{SharedEndpoint, now_ns},
     processing_stages::ImportProcessingRoutes,
 };
+use maintenance::{DreamMaintenanceRoutes, MaintenanceCursor, MaintenanceStep};
 use reliquary_application::{
     SwitchboardEmbeddingEndpoint,
+    dream_fixed_pool::FixedDreamRun,
     live_processing::{LiveDreamState, LiveProcessingSelection, LiveStageProgress},
     processing_plan::{ImportStage, StageState},
 };
@@ -20,7 +24,7 @@ impl Instance {
         Ok(self.with_rel_writer(owner, |writer| writer.validate_live_processing())??)
     }
 
-    fn with_live_source<T>(
+    pub(crate) fn with_live_source<T>(
         &self,
         source: OwnerId,
         operation: impl FnOnce() -> Result<T, GatewayError>,
@@ -103,6 +107,7 @@ pub(crate) fn run_live_stages(
     mut report: impl FnMut(LiveStageProgress),
 ) -> Result<ProcessingState, GatewayError> {
     let stopped = || stop.load(Ordering::Acquire);
+    let mut maintenance_completed = 0;
     let targets = instance.live_entity_targets(owner, phy)?;
     let entities = EntityStages {
         instance,
@@ -204,7 +209,35 @@ pub(crate) fn run_live_stages(
                             progress.state = StageState::NotConfigured;
                             return Ok(());
                         };
-                        for &(_, target, memory) in &dream_work {
+                        for target in std::iter::once(owner).chain(phy) {
+                            let memories: Vec<_> = dream_work
+                                .iter()
+                                .filter_map(|&(_, id, memory)| (id == target).then_some(memory))
+                                .collect();
+                            if memories.is_empty() {
+                                continue;
+                            }
+                            let continuing_maintenance = instance.with_management_read(target, target != owner, |read| {
+                                read.fixed_dream_capture().is_some_and(|capture| {
+                                    matches!(capture.scope, reliquary_owner_session::FixedDreamScope::Maintenance { .. })
+                                })
+                            })?;
+                            if continuing_maintenance && let Some(embedding) = &routes.embedding {
+                                let maintenance = DreamMaintenanceRoutes {
+                                    dream: endpoint.clone(),
+                                    embedding: embedding.clone(),
+                                };
+                                instance.dream_maintenance_step(
+                                    target,
+                                    target != owner,
+                                    &mut MaintenanceCursor::default(),
+                                    &maintenance,
+                                    live.owner(target == owner, crate::LiveStage::Dream),
+                                    now_ns,
+                                    stopped,
+                                    || Ok(()),
+                                )?;
+                            }
                             if stopped() {
                                 break;
                             }
@@ -216,27 +249,97 @@ pub(crate) fn run_live_stages(
                                     endpoint.clone(),
                                 ),
                             );
-                            if instance.process_live_dream(
-                                owner,
-                                target,
-                                memory,
+                            let run = FixedDreamRun {
+                                scope: FixedDreamRun::live_scope(
+                                    owner.as_bytes(),
+                                    None,
+                                    endpoint.model(),
+                                    routes.dream_policy,
+                                ),
                                 profile,
-                                routes.dream_policy,
-                                endpoint.clone(),
-                                stop,
-                            )? {
-                                progress.pending -= 1;
-                                progress.completed += 1;
+                                model: endpoint.model(),
+                                route_policy: routes.dream_policy,
+                            };
+                            for page in
+                                memories.chunks(reliquary_owner_session::FIXED_DREAM_SOURCES)
+                            {
+                                if stopped()
+                                    || !instance.run_fixed_dream(
+                                        DreamAccess::Live {
+                                            origin: owner,
+                                            owner: target,
+                                        },
+                                        &run,
+                                        page,
+                                        &endpoint,
+                                        stopped,
+                                        || Ok(()),
+                                        now_ns,
+                                    )?
+                                {
+                                    break;
+                                }
+                                progress.pending -= page.len();
+                                progress.completed += page.len();
                                 status.committed(crate::LiveStage::Dream, None);
-                                let id = format!(
-                                    "{}:{}",
-                                    crate::hex(&target.as_bytes()),
-                                    crate::hex(&memory.0)
-                                );
-                                progress.work_ids.retain(|work| work != &id);
+                                for memory in page {
+                                    let id = format!(
+                                        "{}:{}",
+                                        crate::hex(&target.as_bytes()),
+                                        crate::hex(&memory.0),
+                                    );
+                                    progress.work_ids.retain(|work| work != &id);
+                                }
                             }
                         }
                         progress.finish_status();
+                    }
+                    if progress.pending == 0
+                        && !stopped()
+                        && matches!(
+                            selection,
+                            LiveProcessingSelection::All | LiveProcessingSelection::Dream
+                        )
+                        && let (Some(dream), Some(embedding)) = (&routes.dream, &routes.embedding)
+                    {
+                        let maintenance_routes = DreamMaintenanceRoutes {
+                            dream: dream.clone(),
+                            embedding: embedding.clone(),
+                        };
+                        let room = limit.saturating_sub(dream_work.len());
+                        for (target, is_phy) in
+                            std::iter::once((owner, false)).chain(phy.map(|id| (id, true)))
+                        {
+                            let mut cursor = MaintenanceCursor::default();
+                            if !is_phy || dream_work.iter().any(|(_, id, _)| *id == target) {
+                                cursor.profile = profile;
+                            }
+                            while maintenance_completed < room && !stopped() {
+                                let step = instance.dream_maintenance_step(
+                                    target,
+                                    is_phy,
+                                    &mut cursor,
+                                    &maintenance_routes,
+                                    live.owner(!is_phy, crate::LiveStage::Dream),
+                                    now_ns,
+                                    stopped,
+                                    || Ok(()),
+                                );
+                                if stopped() {
+                                    break;
+                                }
+                                match step? {
+                                    MaintenanceStep::Idle => break,
+                                    MaintenanceStep::Scanned => (),
+                                    MaintenanceStep::Completed => {
+                                        maintenance_completed += 1;
+                                        progress.completed += 1;
+                                        live.owner(!is_phy, crate::LiveStage::Dream)
+                                            .committed(crate::LiveStage::Dream, None);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 ImportStage::Relationship => {
@@ -283,6 +386,7 @@ pub(crate) fn run_live_stages(
     if selection == LiveProcessingSelection::All
         && dream_status.completed == 0
         && dream_work.is_empty()
+        && maintenance_completed == 0
     {
         Ok(ProcessingState::Idle)
     } else {

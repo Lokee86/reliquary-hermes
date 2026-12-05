@@ -1,6 +1,9 @@
 //! Authenticated native source import.
 
-use crate::{EmbeddingEndpoint, Instance, OwnerGrant, OwnerId, ProductError};
+use crate::{
+    ConfiguredRuntime, EmbeddingEndpoint, Instance, OwnerGrant, OwnerId, ProductError,
+    ProductErrorKind,
+};
 use reliquary_application::native_import_source as source;
 use reliquary_vectors::SwitchboardEmbeddingEndpoint;
 use std::{path::Path, sync::Arc};
@@ -310,6 +313,22 @@ impl Instance {
             import_id,
             &SwitchboardEmbeddingEndpoint::new(endpoint),
         )?)
+    }
+
+    /// Publish an open import's Archive vectors with the configured embedding route.
+    pub fn publish_configured_native_import_archive_vectors(
+        &self,
+        owner: OwnerId,
+        import_id: &str,
+        runtime: &ConfiguredRuntime,
+    ) -> Result<NativeImportArchiveVectorPublication, ProductError> {
+        let endpoint = runtime.embedding_endpoint().ok_or_else(|| {
+            ProductError::new(
+                ProductErrorKind::Unavailable,
+                "requested Archive embedding route is unavailable",
+            )
+        })?;
+        self.publish_native_import_archive_vectors(owner, import_id, endpoint)
     }
 
     /// Read durable staging state through the currently mounted REL projection.

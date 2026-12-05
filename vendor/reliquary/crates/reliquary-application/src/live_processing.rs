@@ -1,6 +1,13 @@
 //! LIVE stage order and exact post-extraction work selection.
-mod dream;
+pub(crate) mod dream;
+pub(crate) mod dream_maintenance;
 pub use dream::{PreparedLiveDream, commit_live_dream, prepare_live_dream};
+pub use dream_maintenance::{
+    EvaluatedDreamMaintenance, PreparedDreamMaintenance, begin_fixed_maintenance,
+    commit_dream_maintenance, dream_maintenance_due, dream_maintenance_next_due,
+    enroll_dream_maintenance, enroll_settled_memory, finish_empty_dream_maintenance,
+    prepare_dream_maintenance, recover_dream_maintenance,
+};
 
 use crate::processing_plan::{ImportStage, StageState};
 use reliquary_owner_session::{ManagementRead, model::MemoryId};
@@ -87,7 +94,8 @@ pub enum LiveDreamState {
 pub fn live_dream_state(read: &ManagementRead<'_>, source: MemoryId) -> LiveDreamState {
     match read.first_dream_pass(source) {
         Some((_, true)) => LiveDreamState::Complete,
-        Some((_, false)) => LiveDreamState::Started,
+        Some((_, false)) if !read.dream_source_withdrawn(source) => LiveDreamState::Started,
+        Some((_, false)) => LiveDreamState::Unavailable,
         None => match read.memory_record(source, None) {
             Ok(record) if !record.archived && read.memory_is_readable(source) => {
                 LiveDreamState::Pending

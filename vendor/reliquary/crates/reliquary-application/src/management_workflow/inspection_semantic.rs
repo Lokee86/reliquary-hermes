@@ -89,20 +89,32 @@ pub(super) fn inspect(
     page: &mut PageBuilder,
 ) -> Result<(), ManagementError> {
     match *query {
-        InspectionQuery::Neighbors { anchor } => {
+        InspectionQuery::Neighbors { anchor } | InspectionQuery::GraphNeighbors { anchor } => {
             require_node(read, anchor)?;
             let anchor = NodeRef::from(anchor);
             let edges = read.incident_relations(anchor).filter(|edge| {
                 node_available(read, edge.source) && node_available(read, edge.target)
             });
-            page.extend(edges.skip(page.offset), |edge| {
+            let project = |edge: &Relation| {
                 let direction = if edge.source == anchor {
                     GraphDirection::Outgoing
                 } else {
                     GraphDirection::Incoming
                 };
                 Ok(InspectionItem::Edge(graph_edge(edge, Some(direction))))
-            })
+            };
+            if matches!(query, InspectionQuery::GraphNeighbors { .. }) {
+                let mut edges = edges.collect::<Vec<_>>();
+                edges.sort_by_key(|edge| {
+                    (
+                        edge.kind != RelationKind::Supersedes,
+                        std::cmp::Reverse(edge.graph_version),
+                    )
+                });
+                page.extend(edges.into_iter().skip(page.offset), project)
+            } else {
+                page.extend(edges.skip(page.offset), project)
+            }
         }
         InspectionQuery::Edge {
             source,
