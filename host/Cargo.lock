@@ -3306,6 +3306,7 @@ dependencies = [
  "reliquary-switchboard",
  "reliquary-vectors",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
