@@ -12,37 +12,51 @@ pub(super) fn seal(
     source: &Path,
     destination: &Path,
     profile: ProfileId,
+    purpose: &[u8],
     key: &[u8; 32],
 ) -> Result<(), ProductError> {
     let mut source = open_regular(source)?;
     let mut destination = new_file(destination)?;
     let cipher = policy_cipher(key);
-    let mut buffer = Zeroizing::new(vec![0; CHUNK]);
+    let mut buffer = Zeroizing::new(vec![0; CHUNK + 1]);
     let mut index: u64 = 0;
+    let mut pending = 0usize;
     loop {
-        let mut length = 0;
-        while length < CHUNK {
+        let mut length = pending;
+        while length < CHUNK + 1 {
             let count = source.read(&mut buffer[length..]).map_err(io_error)?;
             if count == 0 {
                 break;
             }
             length += count;
         }
-        if length == 0 {
-            break;
-        }
+        let is_final = length <= CHUNK;
+        let chunk_len = if is_final { length } else { CHUNK };
+        let next_byte = (!is_final).then(|| buffer[CHUNK]);
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| verification())?;
-        let body = &mut buffer[..length];
+        let body = &mut buffer[..chunk_len];
         let tag = cipher
-            .encrypt_in_place_detached(XNonce::from_slice(&nonce), &binding(profile, index), body)
+            .encrypt_in_place_detached(
+                XNonce::from_slice(&nonce),
+                &binding(profile, purpose, index, is_final),
+                body,
+            )
             .map_err(|_| verification())?;
         destination
-            .write_all(&(length as u32).to_le_bytes())
+            .write_all(&(chunk_len as u32).to_le_bytes())
+            .map_err(io_error)?;
+        destination
+            .write_all(&[u8::from(is_final)])
             .map_err(io_error)?;
         destination.write_all(&nonce).map_err(io_error)?;
         destination.write_all(body).map_err(io_error)?;
         destination.write_all(&tag).map_err(io_error)?;
+        if is_final {
+            break;
+        }
+        buffer[0] = next_byte.expect("non-final read populated lookahead byte");
+        pending = 1;
         index = index.checked_add(1).ok_or_else(verification)?;
     }
     destination.sync_all().map_err(io_error)
@@ -52,6 +66,7 @@ pub(super) fn open(
     source: &Path,
     destination: &Path,
     profile: ProfileId,
+    purpose: &[u8],
     key: &[u8; 32],
 ) -> Result<(), ProductError> {
     let mut source = open_regular(source)?;
@@ -59,14 +74,20 @@ pub(super) fn open(
     let cipher = policy_cipher(key);
     let mut buffer = Zeroizing::new(vec![0; CHUNK]);
     let mut index: u64 = 0;
+    let mut saw_final = false;
     loop {
-        let mut length = [0u8; 4];
-        if source.read(&mut length[..1]).map_err(io_error)? == 0 {
+        let mut header = [0u8; 5];
+        if source.read(&mut header[..1]).map_err(io_error)? == 0 {
             break;
         }
-        source.read_exact(&mut length[1..]).map_err(io_error)?;
-        let length = u32::from_le_bytes(length) as usize;
-        if !(1..=CHUNK).contains(&length) {
+        source.read_exact(&mut header[1..]).map_err(io_error)?;
+        let length = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let is_final = match header[4] {
+            0 => false,
+            1 => true,
+            _ => return Err(verification()),
+        };
+        if length > CHUNK || (!is_final && length == 0) {
             return Err(verification());
         }
         let mut nonce = [0; NONCE_LEN];
@@ -78,28 +99,42 @@ pub(super) fn open(
         cipher
             .decrypt_in_place_detached(
                 XNonce::from_slice(&nonce),
-                &binding(profile, index),
+                &binding(profile, purpose, index, is_final),
                 body,
                 Tag::from_slice(&tag),
             )
             .map_err(|_| verification())?;
         destination.write_all(body).map_err(io_error)?;
+        if is_final {
+            let mut trailing = [0u8; 1];
+            if source.read(&mut trailing).map_err(io_error)? != 0 {
+                return Err(verification());
+            }
+            saw_final = true;
+            break;
+        }
         index = index.checked_add(1).ok_or_else(verification)?;
+    }
+    if !saw_final {
+        return Err(verification());
     }
     destination.sync_all().map_err(io_error)
 }
 
 fn policy_cipher(master: &[u8; 32]) -> XChaCha20Poly1305 {
     let key = Zeroizing::new(blake3::derive_key(
-        "Reliquary sealed backup policy chunks v1",
+        "Reliquary sealed backup policy chunks v2",
         master,
     ));
     XChaCha20Poly1305::new((&*key).into())
 }
 
-fn binding(profile: ProfileId, index: u64) -> [u8; 24] {
-    let mut binding = [0; 24];
-    binding[..16].copy_from_slice(&profile.as_bytes());
-    binding[16..].copy_from_slice(&index.to_le_bytes());
+fn binding(profile: ProfileId, purpose: &[u8], index: u64, is_final: bool) -> Vec<u8> {
+    let mut binding = Vec::with_capacity(16 + 8 + 1 + 4 + purpose.len());
+    binding.extend_from_slice(&profile.as_bytes());
+    binding.extend_from_slice(&index.to_le_bytes());
+    binding.push(u8::from(is_final));
+    binding.extend_from_slice(&(purpose.len() as u32).to_le_bytes());
+    binding.extend_from_slice(purpose);
     binding
 }

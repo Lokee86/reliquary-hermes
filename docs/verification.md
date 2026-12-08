@@ -6,6 +6,10 @@ Record reproducible checks for the standalone provider, native host, and dashboa
 
 ## Overview
 
+### Core v0.3.0 pin
+
+The vendored Core v0.3.0 snapshot (`e9fefc5e3d525aba4de6cf1179351962bf6a440e`) matches 940 files from the tagged Core release, including fixed-pool Dream, Switchboard tool sessions and route authentication, and the v0.3.0 security and concurrency hardening pass. The detached host lock resolves against that snapshot. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)
+
 ### Fixed-pool Dream pin
 
 The vendored Core revision `1c638ed81fa255092cbac890157a6a917a16b604` supports the durable Dream journal in both owner types. The focused compatibility check attaches the native host to a disposable REL and PHY with an unfinished capture and an accepted graph publication. Two fresh Windows host processes opened the same pair with the journals still pending. Both owner files remained byte-for-byte identical. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)

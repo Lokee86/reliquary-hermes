@@ -40,9 +40,21 @@ impl fmt::Display for MasterKeyError {
 impl std::error::Error for MasterKeyError {}
 
 pub(super) fn account(path: &Path) -> String {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(text) = path.to_str() {
+        return hash_account_bytes(text.to_lowercase().as_bytes());
+    }
+    raw_account(path)
+}
+
+fn raw_account(path: &Path) -> String {
+    hash_account_bytes(path.as_os_str().as_encoded_bytes())
+}
+
+fn hash_account_bytes(bytes: &[u8]) -> String {
     let mut hash = Context::new(&SHA256);
     hash.update(b"reliquary/master-key/v1\0");
-    hash.update(path.as_os_str().as_encoded_bytes());
+    hash.update(bytes);
     hex::encode(hash.finish())
 }
 
@@ -55,12 +67,23 @@ pub(super) fn generate() -> Result<MasterKey, MasterKeyError> {
 }
 
 pub(super) fn load(path: &Path) -> Result<Option<MasterKey>, MasterKeyError> {
-    let account = account(path);
+    let canonical = account(path);
+    if let Some(key) = load_account(&canonical)? {
+        return Ok(Some(key));
+    }
+    let legacy = raw_account(path);
+    if legacy != canonical {
+        return load_account(&legacy);
+    }
+    Ok(None)
+}
+
+fn load_account(account: &str) -> Result<Option<MasterKey>, MasterKeyError> {
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(result) = mock::load(&account) {
+    if let Some(result) = mock::load(account) {
         return decode(result?);
     }
-    decode(os::load(CONFIG_SERVICE, &account)?)
+    decode(os::load(CONFIG_SERVICE, account)?)
 }
 
 fn decode(bytes: Option<Zeroizing<Vec<u8>>>) -> Result<Option<MasterKey>, MasterKeyError> {
@@ -76,12 +99,20 @@ fn decode(bytes: Option<Zeroizing<Vec<u8>>>) -> Result<Option<MasterKey>, Master
         .transpose()
 }
 
+pub(super) fn same(left: &MasterKey, right: &MasterKey) -> bool {
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// The caller holds the configuration's write lock and has checked for absence.
 pub(super) fn store_new(path: &Path, key: &MasterKey) -> Result<MasterKey, MasterKeyError> {
     let account = account(path);
     write(&account, key)?;
     match load(path)? {
-        Some(stored) if *stored == **key => Ok(stored),
+        Some(stored) if same(&stored, key) => Ok(stored),
         _ => Err(MasterKeyError::WriteRejected),
     }
 }
@@ -181,13 +212,13 @@ impl ProfileWrappingKeyStore {
         key: &MasterKey,
     ) -> Result<(), MasterKeyError> {
         match Self::load(profile, generation)? {
-            Some(stored) if *stored == **key => return Ok(()),
+            Some(stored) if same(&stored, key) => return Ok(()),
             Some(_) => return Err(MasterKeyError::Changed),
             None => {}
         }
         os::write(Self::SERVICE, &Self::account(profile, generation), key)?;
         match Self::load(profile, generation)? {
-            Some(stored) if *stored == **key => Ok(()),
+            Some(stored) if same(&stored, key) => Ok(()),
             _ => Err(MasterKeyError::WriteRejected),
         }
     }

@@ -158,11 +158,11 @@ struct Slot;
 
 impl Slot {
     fn acquire() -> Self {
-        let used = SLOTS.0.lock().expect("Dream call slots");
+        let used = SLOTS.0.lock().unwrap_or_else(|error| error.into_inner());
         let mut used = SLOTS
             .1
             .wait_while(used, |used| *used >= FIXED_DREAM_WORKERS)
-            .expect("Dream call slots");
+            .unwrap_or_else(|error| error.into_inner());
         *used += 1;
         Self
     }
@@ -170,7 +170,8 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        *SLOTS.0.lock().expect("Dream call slots") -= 1;
+        let mut used = SLOTS.0.lock().unwrap_or_else(|error| error.into_inner());
+        *used = used.saturating_sub(1);
         SLOTS.1.notify_one();
     }
 }

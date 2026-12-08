@@ -186,21 +186,23 @@ impl OwnerWorkerDriver for EgoWorker {
         }
         let index = self.ticket.fetch_add(1, Ordering::Relaxed) % self.owners.len();
         let owner = self.owners[index];
-        let mut retry = self
-            .retry
-            .lock()
-            .map_err(|_| "Ego retry state unavailable")?;
-        if retry
-            .get(&owner)
-            .is_some_and(|entry| entry.at > Instant::now())
-        {
-            return Ok(OwnerWorkerPoll::Idle);
-        }
+        let failures = {
+            let retry = self
+                .retry
+                .lock()
+                .map_err(|_| "Ego retry state unavailable")?;
+            if retry
+                .get(&owner)
+                .is_some_and(|entry| entry.at > Instant::now())
+            {
+                return Ok(OwnerWorkerPoll::Idle);
+            }
+            retry.get(&owner).map_or(0, |entry| entry.failures)
+        };
         let status = &self.status[&owner];
         let reference = OperationReference::new();
         with_operation_reference(reference, || {
             let started = Instant::now();
-            let failures = retry.get(&owner).map_or(0, |entry| entry.failures);
             status.begin(
                 LiveStage::Check,
                 reference,
@@ -208,7 +210,9 @@ impl OwnerWorkerDriver for EgoWorker {
             );
             match self.poll_owner(owner) {
                 Ok(changed) => {
-                    retry.remove(&owner);
+                    if let Ok(mut retry) = self.retry.lock() {
+                        retry.remove(&owner);
+                    }
                     if changed {
                         status.unobserved();
                         Ok(OwnerWorkerPoll::Progress)
@@ -223,13 +227,15 @@ impl OwnerWorkerDriver for EgoWorker {
                     const BACKOFF: [u64; 3] = [2, 10, 60];
                     let delay = Duration::from_secs(BACKOFF[failures.min(BACKOFF.len() - 1)]);
                     let at = Instant::now() + delay;
-                    retry.insert(
-                        owner,
-                        EgoRetry {
-                            failures: failures.saturating_add(1),
-                            at,
-                        },
-                    );
+                    if let Ok(mut retry) = self.retry.lock() {
+                        retry.insert(
+                            owner,
+                            EgoRetry {
+                                failures: failures.saturating_add(1),
+                                at,
+                            },
+                        );
+                    }
                     let stage = status.stage().unwrap_or(LiveStage::Check);
                     let phase = match stage {
                         LiveStage::Discovery => "discovery",

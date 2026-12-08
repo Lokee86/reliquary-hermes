@@ -68,7 +68,13 @@ impl DreamMaintenanceLifecycle {
                 .worker
                 .lock()
                 .map_err(|_| GatewayError::RegistryPoisoned)?;
-            if worker.is_none() {
+            if worker
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
+            {
+                if let Some(dead) = worker.take() {
+                    let _ = dead.join();
+                }
                 let control = self.control.clone();
                 *worker = Some(
                     thread::Builder::new()
@@ -121,8 +127,11 @@ impl DreamMaintenanceLifecycle {
 
 impl Drop for DreamMaintenanceLifecycle {
     fn drop(&mut self) {
-        self.control.stopped.store(true, Ordering::Release);
-        self.control.wake.notify_all();
+        {
+            let _guard = self.control.admissions.lock();
+            self.control.stopped.store(true, Ordering::Release);
+            self.control.wake.notify_all();
+        }
         if let Ok(mut worker) = self.worker.lock()
             && let Some(worker) = worker.take()
         {
@@ -266,6 +275,8 @@ fn run(control: Arc<Control>) {
         let Ok(lock) = control.admissions.lock() else {
             break;
         };
-        let _wait = control.wake.wait_timeout(lock, POLL);
+        if !control.stopped.load(Ordering::Acquire) {
+            let _wait = control.wake.wait_timeout(lock, POLL);
+        }
     }
 }

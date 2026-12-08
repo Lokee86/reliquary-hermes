@@ -952,3 +952,35 @@ fn public_host_commits_conversation_and_management_reads_bounded_transcript() {
         ProductErrorKind::Revoked
     );
 }
+
+#[test]
+fn quiesced_passphrase_rel_supports_verify_info_and_reopen() {
+    let dir = TestPaths::new("quiesced-passphrase");
+    let path = dir.path("portable.rel");
+    let created = Rel::create_with_passphrase(&path, "portable-test-passphrase").unwrap();
+    let expected = created.owner_id();
+    drop(created);
+
+    let gateway = Gateway::new();
+    let owner = gateway
+        .mount_rel_with_passphrase(&path, "portable-test-passphrase", true, None)
+        .unwrap();
+    assert_eq!(owner, expected);
+    let token = "token-quiesced-passphrase-rel-000000000000000000";
+    let (adapter, _control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+        "operator",
+        token,
+        [OwnerGrant::ManageRel(owner)],
+    )])
+    .install(&gateway)
+    .unwrap();
+    let instance = adapter.authenticate(token).unwrap();
+    let management = instance.workspace_management(owner).unwrap();
+    management.quiesce().unwrap();
+
+    let verified = management.verify_quiesced().unwrap();
+    assert_eq!(verified.owner_id, owner);
+    let info = instance.rel_info(owner).unwrap();
+    assert_eq!(info.owner_id, owner);
+    management.reopen().unwrap();
+}

@@ -6,6 +6,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 const MAX_HEADERS: usize = 8192;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -51,6 +52,10 @@ impl CompanionOAuthLoopback {
         while Instant::now() < deadline {
             match self.listener.accept() {
                 Ok((mut stream, peer)) if peer.ip().is_loopback() => {
+                    // Accepted sockets inherit non-blocking mode from the listener on Windows and macOS.
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     let callback = read_target(
                         &mut stream,
                         self.address,
@@ -82,12 +87,16 @@ impl CompanionOAuthLoopback {
 }
 
 fn read_target(stream: &mut TcpStream, address: SocketAddr, deadline: Instant) -> Option<String> {
-    let mut headers = Vec::new();
-    let mut chunk = [0; 1024];
+    let mut headers = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0u8; 1024]);
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         stream.set_read_timeout(Some(remaining)).ok()?;
-        let count = stream.read(&mut chunk).ok()?;
+        let count = match stream.read(&mut *chunk) {
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         if count == 0 || headers.len() + count > MAX_HEADERS {
             return None;
         }

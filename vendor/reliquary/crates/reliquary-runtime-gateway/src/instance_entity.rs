@@ -67,6 +67,10 @@ impl Instance {
         owner: OwnerId,
         operation: impl FnOnce(&mut PhyWriter) -> T,
     ) -> Result<T, GatewayError> {
+        let _publication = self
+            .credential_publication
+            .read()
+            .map_err(|_| GatewayError::RegistryPoisoned)?;
         self.ensure_credential_active()?;
         if !self.phy_grants.contains(&owner) {
             return Err(GatewayError::UnauthorizedPhy {

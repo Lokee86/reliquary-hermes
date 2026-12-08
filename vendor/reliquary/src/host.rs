@@ -474,6 +474,39 @@ impl Gateway {
             })?;
         Ok((record.path, record.kind, record.mounted))
     }
+
+    pub(crate) fn open_quiesced_rel(&self, owner: OwnerId) -> Result<Rel, ProductError> {
+        let record = self
+            .mounted
+            .lock()
+            .map_err(|_| {
+                ProductError::new(
+                    ProductErrorKind::Unavailable,
+                    "mounted owner registry is unavailable",
+                )
+            })?
+            .get(&owner)
+            .cloned()
+            .ok_or_else(|| {
+                ProductError::new(ProductErrorKind::Unavailable, "owner is not registered")
+            })?;
+        if record.mounted {
+            return Err(ProductError::new(
+                ProductErrorKind::Conflict,
+                "owner must be quiesced before independent verification",
+            ));
+        }
+        if record.kind != OwnerKind::Rel {
+            return Err(ProductError::new(
+                ProductErrorKind::WrongFormat,
+                "management owner is not REL",
+            ));
+        }
+        match record.passphrase {
+            Some(key) => Rel::open_protected(&record.path, key.0),
+            None => Rel::open(&record.path),
+        }
+    }
 }
 
 fn prepare_owner_mount(

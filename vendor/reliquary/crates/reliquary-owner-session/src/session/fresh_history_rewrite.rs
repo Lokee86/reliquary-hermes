@@ -3,7 +3,14 @@ use crate::staged_copy::StagedCopy;
 use reliquary_memory_core::{MemoryDraft, PayloadState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, io::ErrorKind, path::Path};
+use std::{collections::BTreeSet, fs, io, io::ErrorKind, path::Path};
+
+fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).map_err(|error| error.to_string())?;
+    Ok(hasher.finalize().into())
+}
 
 mod semantic;
 use semantic::SemanticClosure;
@@ -103,8 +110,7 @@ pub fn rewrite_memory_history_copy(
     if destination_path.exists() {
         return Err("rewrite destination already exists".into());
     }
-    let source_bytes = fs::read(source_path).map_err(|error| error.to_string())?;
-    if Sha256::digest(&source_bytes).as_slice() != request.source_digest {
+    if sha256_file(source_path)?.as_slice() != request.source_digest {
         return Err("rewrite source changed after planning".into());
     }
     let source = Container::open_read_only(source_path).map_err(|error| error.to_string())?;
@@ -295,9 +301,7 @@ pub fn rewrite_memory_history_copy(
     drop(target_memories);
     drop(target);
 
-    if Sha256::digest(fs::read(source_path).map_err(|error| error.to_string())?).as_slice()
-        != request.source_digest
-    {
+    if sha256_file(source_path)?.as_slice() != request.source_digest {
         return Err("rewrite source changed during execution".into());
     }
     let reopened_graph = match &semantic_closure {

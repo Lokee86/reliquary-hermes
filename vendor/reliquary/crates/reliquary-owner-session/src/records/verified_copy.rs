@@ -6,10 +6,12 @@ use super::ImportEpochStore;
 use crate::staged_copy::StagedCopy;
 use reliquary_container::{Container, ContainerIdentity, FileKind};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::path::PathBuf;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 const HASH_BUFFER_SIZE: usize = 64 * 1024;

@@ -738,11 +738,11 @@ impl RelWriter {
             .archive
             .branch(&branch.conversation_id, &branch.id)
         {
-            let ancestry = self
-                .session
-                .archive
-                .historical_turns(&branch.conversation_id, &current.leaf_node_id)?;
-            let found = ancestry.iter().any(|turn| turn.node_id == input.id);
+            let found = self.session.archive.branch_contains_node(
+                &branch.conversation_id,
+                &current.leaf_node_id,
+                &input.id,
+            )?;
             if found {
                 self.validate_existing_turn(&input)?;
             }
@@ -856,11 +856,11 @@ impl RelWriter {
         {
             self.validate_existing_turn(input)?;
         }
-        let current_ancestry = self
-            .session
-            .archive
-            .historical_turns(&branch.conversation_id, &current.leaf_node_id)?;
-        if current_ancestry.iter().any(|turn| turn.node_id == input.id) {
+        if self.session.archive.branch_contains_node(
+            &branch.conversation_id,
+            &current.leaf_node_id,
+            &input.id,
+        )? {
             return Ok(());
         }
         let Some(parent_id) = input.parent_id.as_deref() else {
@@ -868,14 +868,11 @@ impl RelWriter {
                 reliquary_archive::ArchiveError::InvalidBranchRevision,
             ));
         };
-        let ancestry = self
-            .session
-            .archive
-            .historical_turns(&input.conversation_id, parent_id)?;
-        if ancestry
-            .iter()
-            .any(|turn| turn.node_id == current.leaf_node_id)
-        {
+        if self.session.archive.branch_contains_node(
+            &input.conversation_id,
+            parent_id,
+            &current.leaf_node_id,
+        )? {
             Ok(())
         } else {
             Err(OwnerSessionError::Archive(

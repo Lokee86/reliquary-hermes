@@ -214,12 +214,17 @@ impl GovernedDaemon {
                     while let Some(mut connection) =
                         receiver.lock().ok().and_then(|queue| queue.recv().ok())
                     {
-                        let request = connection.receive().map_err(ipc_error);
-                        let reply = match request {
-                            Ok(request) => self.handle(request),
-                            Err(error) => Err(error.into()),
-                        };
-                        let _ = connection.reply(&reply);
+                        match connection.receive() {
+                            Ok(request) => {
+                                let reply = self.handle(request);
+                                let _ = connection.reply(&reply);
+                            }
+                            Err(GovernanceIpcError::Connection) => {}
+                            Err(error) => {
+                                let reply: Response = Err(ipc_error(error).into());
+                                let _ = connection.reply(&reply);
+                            }
+                        }
                     }
                 });
             }

@@ -79,7 +79,7 @@ impl Instance {
     }
     pub fn rel_info(&self, owner: OwnerId) -> Result<crate::OwnerInfo, ProductError> {
         self.require_rel_read(owner)?;
-        let (path, kind, mounted) = self.gateway.record(owner)?;
+        let (_, kind, mounted) = self.gateway.record(owner)?;
         if kind != OwnerKind::Rel {
             return Err(ProductError::new(
                 ProductErrorKind::WrongFormat,
@@ -89,7 +89,7 @@ impl Instance {
         if mounted {
             self.mounted_owner_info(owner, kind)
         } else {
-            Rel::open(path)?.info()
+            self.gateway.open_quiesced_rel(owner)?.info()
         }
     }
     pub fn phylactery_info(&self, owner: OwnerId) -> Result<crate::OwnerInfo, ProductError> {

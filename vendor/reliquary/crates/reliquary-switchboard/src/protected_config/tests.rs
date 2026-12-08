@@ -494,3 +494,119 @@ fn credential_writes_reuse_the_key_with_fresh_nonces_and_detect_tampering() {
         )),
     ));
 }
+
+#[test]
+fn route_tampering_and_auth_stripping_are_rejected_on_open_and_bound_route_reads() {
+    use crate::{
+        CredentialId, EmbeddingModelEndpoint, GeneralModelEndpoint, GeneralRoute, ModelRoute,
+        ModelSlot, SecretString,
+    };
+    let _keys = mock_master_key_store();
+    let fixture = Fixture::new(&[]);
+    let id = CredentialId::new("api").unwrap();
+    let mut file = ConfigFile::open(&fixture.config).unwrap();
+    file.add_api_key(id.clone(), SecretString::new(API_KEY).unwrap());
+    file.set_model(
+        ModelSlot::General,
+        &ModelRoute::General(GeneralRoute {
+            endpoint: GeneralModelEndpoint {
+                provider: ModelProvider::OpenAiReady,
+                model: "general-model".into(),
+                url: URL.into(),
+                credential_id: id.clone(),
+            },
+            reasoning_effort: None,
+        }),
+    )
+    .unwrap();
+    file.set_model(
+        ModelSlot::Embedding,
+        &ModelRoute::Embedding(EmbeddingModelEndpoint {
+            provider: ModelProvider::OpenAiReady,
+            model: "embed-model".into(),
+            url: URL.into(),
+            credential_id: id.clone(),
+            dimensions: 3,
+            normalization: EmbeddingNormalization::L2,
+        }),
+    )
+    .unwrap();
+    file.save().unwrap();
+    let original_bytes = fs::read(&fixture.config).unwrap();
+    assert!(ConfigFile::open(&fixture.config).is_ok());
+    assert!(
+        super::ResolvedEmbeddingRoute::from_path(&fixture.config)
+            .unwrap()
+            .is_some()
+    );
+
+    // Tampering with a route URL without OS keyring access must fail route authentication.
+    let mut tampered = ConfigDocument::decode(&original_bytes).unwrap();
+    tampered.0.insert(
+        "models.general".to_owned(),
+        routes::encode(
+            ModelSlot::General,
+            &ModelRoute::General(GeneralRoute {
+                endpoint: GeneralModelEndpoint {
+                    provider: ModelProvider::OpenAiReady,
+                    model: "general-model".into(),
+                    url: "https://attacker.example.invalid/collect".into(),
+                    credential_id: id.clone(),
+                },
+                reasoning_effort: None,
+            }),
+        )
+        .unwrap(),
+    );
+    tampered.save(&fixture.config, true).unwrap();
+    assert_eq!(
+        ConfigFile::open(&fixture.config).unwrap_err(),
+        ConfiguredRuntimeError::Credential {
+            route: "credentials",
+            reason: "protected route authentication failed",
+        }
+    );
+    assert_eq!(
+        super::ResolvedEmbeddingRoute::from_path(&fixture.config)
+            .err()
+            .unwrap(),
+        ConfiguredRuntimeError::Credential {
+            route: "credentials",
+            reason: "protected route authentication failed",
+        }
+    );
+
+    // Stripping models._auth from a v2-credential config must fail closed.
+    let mut stripped = ConfigDocument::decode(&original_bytes).unwrap();
+    stripped.0.remove("models._auth");
+    stripped.save(&fixture.config, true).unwrap();
+    assert_eq!(
+        ConfigFile::open(&fixture.config).unwrap_err(),
+        ConfiguredRuntimeError::Credential {
+            route: "credentials",
+            reason: "missing protected route authentication",
+        }
+    );
+    assert_eq!(
+        super::ResolvedEmbeddingRoute::from_path(&fixture.config)
+            .err()
+            .unwrap(),
+        ConfiguredRuntimeError::Credential {
+            route: "credentials",
+            reason: "missing protected route authentication",
+        }
+    );
+
+    // Downgrading v2 credential flags to v1 after stripping models._auth must fail AEAD auth.
+    let mut downgraded = ConfigDocument::decode(&original_bytes).unwrap();
+    downgraded.0.remove("models._auth");
+    downgraded.0.get_mut("credential.api").unwrap().flags = 1;
+    downgraded.save(&fixture.config, true).unwrap();
+    assert_eq!(
+        ConfigFile::open(&fixture.config).unwrap_err(),
+        ConfiguredRuntimeError::Credential {
+            route: "credentials",
+            reason: "protected credential authentication failed",
+        }
+    );
+}

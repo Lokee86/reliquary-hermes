@@ -46,7 +46,7 @@ impl RelRead<'_> {
         limit: usize,
     ) -> Result<app::ManagementPage<app::ConversationInspection>, ProductError> {
         app::management_conversations(self.session, offset, limit)
-            .map_err(|error| ProductError::new(ProductErrorKind::InvalidInput, error.to_string()))
+            .map_err(crate::error::management_error)
     }
 
     pub fn current_historical_proof(&self) -> Result<HistoricalProofSummary, ProductError> {

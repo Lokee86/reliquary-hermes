@@ -2,9 +2,11 @@
 //!
 //! A negotiated declaration is only a contract claim. Production integrations
 //! must independently verify the remote implementation's behavior.
+#[cfg(test)]
+use crate::{HandoffReceipt, HostCancelOutcome, HostOperationStatus, host_runtime::HostOperation};
 use crate::{
-    HandoffReceipt, HostCancelOutcome, HostOperationStatus, RuntimeCapability,
-    host_runtime::{HostOperation, HostQueueGuarantees, HostReconcileStatus, TrustedHostAdapter},
+    RuntimeCapability,
+    host_runtime::{HostQueueGuarantees, HostReconcileStatus, TrustedHostAdapter},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -235,13 +237,13 @@ struct State {
 /// and never restores authority while prior host work has unknown ownership.
 pub struct CapabilityRouter {
     adapter: Arc<dyn TrustedHostAdapter>,
-    gateway_binding: usize,
+    gateway_binding: u64,
     configured: BTreeSet<RuntimeCapability>,
     transition: Mutex<()>,
     state: Mutex<State>,
 }
 impl CapabilityRouter {
-    pub(crate) fn connect(adapter: Arc<dyn TrustedHostAdapter>, gateway_binding: usize) -> Self {
+    pub(crate) fn connect(adapter: Arc<dyn TrustedHostAdapter>, gateway_binding: u64) -> Self {
         let configured = adapter.configured_capabilities();
         let router = Self {
             adapter,
@@ -283,7 +285,7 @@ impl CapabilityRouter {
     pub(crate) fn adapter(&self) -> &dyn TrustedHostAdapter {
         self.adapter.as_ref()
     }
-    pub(crate) fn belongs_to(&self, gateway_binding: usize) -> bool {
+    pub(crate) fn belongs_to(&self, gateway_binding: u64) -> bool {
         self.gateway_binding == gateway_binding
     }
     /// Track an operation once durable host ownership is possible. Only a
@@ -410,6 +412,36 @@ impl CapabilityRouter {
             }
         }
         if let Ok(mut state) = self.state.lock() {
+            // Preserve ownership debt accrued concurrently while self.state was unlocked.
+            let new_debt: Vec<_> = state.ownership_debt.difference(&debt).copied().collect();
+            for capability in new_debt {
+                next_debt.insert(capability);
+                if matches!(
+                    states.get(&capability),
+                    Some(
+                        HostCapabilityState::Ready
+                            | HostCapabilityState::ExecutionOnlyReady
+                            | HostCapabilityState::NativeOnly
+                    )
+                ) {
+                    states.insert(capability, HostCapabilityState::UnknownStatusHeld);
+                }
+            }
+            for &(capability, _) in &state.owned_operation_ids {
+                next_debt.insert(capability);
+                if !debt.contains(&capability)
+                    && matches!(
+                        states.get(&capability),
+                        Some(
+                            HostCapabilityState::Ready
+                                | HostCapabilityState::ExecutionOnlyReady
+                                | HostCapabilityState::NativeOnly
+                        )
+                    )
+                {
+                    states.insert(capability, HostCapabilityState::UnknownStatusHeld);
+                }
+            }
             state.contracts = contracts;
             state.states = states;
             state.ownership_debt = next_debt;

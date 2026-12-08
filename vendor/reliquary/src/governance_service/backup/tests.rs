@@ -221,3 +221,44 @@ fn backup_is_encrypted_and_restore_requires_new_login_and_explicit_review() {
     assert!(restore(&backup, &refused, profile, &secret, open_keys).is_err());
     assert!(!refused.exists());
 }
+
+#[test]
+fn sealed_policy_rejects_domain_swap_and_chunk_truncation() {
+    fs::create_dir_all(".test-tmp").unwrap();
+    let temp = tempfile::tempdir_in(".test-tmp").unwrap();
+    let profile = ProfileId::new();
+    let key = [0x42u8; 32];
+    let source = temp.path().join("policy.bin");
+    // Multi-chunk input (> 64 KiB) to test chunk boundary truncation.
+    let payload: Vec<u8> = (0..(64 * 1024 + 512)).map(|i| (i % 251) as u8).collect();
+    fs::write(&source, &payload).unwrap();
+
+    let sealed = temp.path().join("policy.sealed");
+    sealed_policy::seal(&source, &sealed, profile, b"policy", &key).unwrap();
+
+    // Opening under the wrong domain purpose must fail.
+    let wrong_domain = temp.path().join("wrong-domain.bin");
+    assert!(sealed_policy::open(&sealed, &wrong_domain, profile, b"context-key", &key).is_err());
+
+    // Truncating cleanly after the first 64 KiB chunk (5-byte header + 24 nonce + 64 KiB + 16 tag) must fail.
+    let sealed_bytes = fs::read(&sealed).unwrap();
+    let first_chunk_len = 5 + 24 + 64 * 1024 + 16;
+    assert!(sealed_bytes.len() > first_chunk_len);
+    let truncated = temp.path().join("truncated.sealed");
+    fs::write(&truncated, &sealed_bytes[..first_chunk_len]).unwrap();
+    let truncated_out = temp.path().join("truncated.bin");
+    assert!(sealed_policy::open(&truncated, &truncated_out, profile, b"policy", &key).is_err());
+
+    // Appending trailing bytes after the authenticated final chunk must fail.
+    let mut extended_bytes = sealed_bytes.clone();
+    extended_bytes.push(0);
+    let extended = temp.path().join("extended.sealed");
+    fs::write(&extended, &extended_bytes).unwrap();
+    let extended_out = temp.path().join("extended.bin");
+    assert!(sealed_policy::open(&extended, &extended_out, profile, b"policy", &key).is_err());
+
+    // Authentic multi-chunk payload round-trips byte-for-byte.
+    let restored = temp.path().join("restored.bin");
+    sealed_policy::open(&sealed, &restored, profile, b"policy", &key).unwrap();
+    assert_eq!(fs::read(&restored).unwrap(), payload);
+}

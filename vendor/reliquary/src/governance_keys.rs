@@ -169,6 +169,7 @@ impl RecoveryBundle {
 }
 
 pub(crate) struct RotationOutcome {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) recovery_bundle: RecoveryBundle,
     pub(crate) retirement_pending: bool,
 }
@@ -469,7 +470,9 @@ impl ProfileKeys {
         }
         let connection = Connection::open_with_flags(&self.path, flags)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL;")?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL;",
+        )?;
         Ok(connection)
     }
 
@@ -601,7 +604,10 @@ impl ProfileKeys {
     ) -> Result<SecretKey, KeyCustodyError> {
         let recovered = self.recover(active, secret)?;
         let stored = self.wrapping_key(active)?;
-        if *stored != *recovered {
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(
+            stored.as_slice(),
+            recovered.as_slice(),
+        )) {
             return Err(KeyCustodyError::Authentication);
         }
         Ok(stored)
@@ -612,7 +618,11 @@ impl ProfileKeys {
         active: ActiveKey,
         wrapping: &SecretKey,
     ) -> Result<(), KeyCustodyError> {
-        if self.verifier(active.bundle.wrapping_id, wrapping) != active.verifier {
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(
+            self.verifier(active.bundle.wrapping_id, wrapping)
+                .as_slice(),
+            active.verifier.as_slice(),
+        )) {
             return Err(KeyCustodyError::Authentication);
         }
         Ok(())

@@ -3,6 +3,13 @@
 use crate::ContainerError;
 use sha2::{Digest, Sha256};
 
+// Maximum prefix bytes needed to read RELINSC7 (84) and RELINSC8 (85) clock fields.
+pub(crate) const MAX_INSOMNIA_CLOCK_BYTES: usize = 85;
+// Matches reliquary-owner-session's grouped Insomnia completion item ceiling.
+pub(crate) const MAX_INSOMNIA_RANGE_COUNT: u32 = 100_000;
+const MAX_EXTERNAL_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_EXTERNAL_FRAME_BYTES: usize = MAX_EXTERNAL_BODY_BYTES + 68;
+
 pub(crate) fn insomnia_range(
     bytes: &[u8],
 ) -> Result<Option<(u64, u32, Option<i64>)>, ContainerError> {
@@ -26,7 +33,7 @@ pub(crate) fn insomnia_range(
     }
     let start = u64::from_le_bytes(bytes[start_at..start_at + 8].try_into().unwrap());
     let count = u32::from_le_bytes(bytes[count_at..count_at + 4].try_into().unwrap());
-    if count > 0 && start == 0 {
+    if count > MAX_INSOMNIA_RANGE_COUNT || (count > 0 && start == 0) {
         return Err(ContainerError::InvalidVersionRecord);
     }
     Ok(Some((
@@ -40,8 +47,7 @@ pub(crate) fn external_range(bytes: &[u8]) -> Result<Option<(u64, u32, i64)>, Co
     if !bytes.starts_with(b"RELXMEM2") {
         return Ok(None);
     }
-    const MAX_BODY: usize = 8 * 1024 * 1024;
-    if bytes.len() < 68 || bytes.len() > MAX_BODY + 68 {
+    if bytes.len() < 68 || bytes.len() > MAX_EXTERNAL_FRAME_BYTES {
         return Err(ContainerError::InvalidVersionRecord);
     }
     let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap());

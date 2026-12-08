@@ -238,6 +238,10 @@ impl ContextLookup {
     }
 }
 
+const MAX_INVESTIGATION_STEPS: usize = 64;
+const MAX_INVESTIGATION_LOOKUPS_PER_STEP: usize = 32;
+const MAX_INVESTIGATION_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn investigate_memory_context(
     endpoint: &dyn GeneralEndpoint,
     question: &str,
@@ -263,7 +267,7 @@ pub fn investigate_memory_context(
         &continuation
     };
     let mut declared: Option<ContextDeclaration> = None;
-    loop {
+    for _step_index in 0..MAX_INVESTIGATION_STEPS {
         if !continue_work() {
             return Err(ContextInvestigationError::Interrupted);
         }
@@ -289,8 +293,16 @@ pub fn investigate_memory_context(
                     .collect::<BTreeMap<_, _>>()
             );
         }
+        let payload_text = payload.to_string();
+        if payload_text.len() > MAX_INVESTIGATION_PAYLOAD_BYTES {
+            return Err(ContextInvestigationError::Inference(
+                GeneralEndpointError::InvalidResponse(
+                    "memory context investigation payload exceeded the byte limit",
+                ),
+            ));
+        }
         let result = endpoint
-            .complete_json(instructions, &payload.to_string(), name, &schema)
+            .complete_json(instructions, &payload_text, name, &schema)
             .map_err(ContextInvestigationError::Inference)?;
         if !continue_work() {
             return Err(ContextInvestigationError::Interrupted);
@@ -340,7 +352,7 @@ pub fn investigate_memory_context(
             }
             continue;
         }
-        if step.lookups.is_empty() {
+        if step.lookups.is_empty() || step.lookups.len() > MAX_INVESTIGATION_LOOKUPS_PER_STEP {
             history.push(json!({"status": "invalid_arguments"}));
             continue;
         }
@@ -381,6 +393,11 @@ pub fn investigate_memory_context(
             history.last_mut().expect("recorded lookup")["lookup"] = description;
         }
     }
+    Err(ContextInvestigationError::Inference(
+        GeneralEndpointError::InvalidResponse(
+            "memory context investigation exceeded the step limit",
+        ),
+    ))
 }
 
 fn search_required_feedback(history: &mut Vec<Value>) {
@@ -708,5 +725,53 @@ mod tests {
         assert_eq!(history.last().unwrap()["status"], "ok");
         remember(source_reference(), &mut evidence, &mut history);
         assert!(valid_answer(&answer, &[], &evidence));
+    }
+
+    #[test]
+    fn investigation_fails_closed_when_step_limit_is_exceeded() {
+        struct LoopingEndpoint(std::sync::atomic::AtomicUsize);
+        impl GeneralEndpoint for LoopingEndpoint {
+            fn model(&self) -> &str {
+                "looping-fixture"
+            }
+
+            fn complete_json(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<Value, GeneralEndpointError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(json!({
+                    "action": "look_up",
+                    "lookups": [],
+                    "memories": [],
+                    "gaps": [],
+                    "check_current": false
+                }))
+            }
+        }
+
+        let endpoint = LoopingEndpoint(std::sync::atomic::AtomicUsize::new(0));
+        let error = investigate_memory_context(
+            &endpoint,
+            "What happened?",
+            ContextLookupResult::default(),
+            &[],
+            |_| Ok(ContextLookupResult::default()),
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            endpoint.0.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_INVESTIGATION_STEPS
+        );
+        assert!(matches!(
+            error,
+            ContextInvestigationError::Inference(GeneralEndpointError::InvalidResponse(
+                "memory context investigation exceeded the step limit"
+            ))
+        ));
     }
 }

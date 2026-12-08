@@ -162,6 +162,39 @@ impl From<OwnerSessionError> for ProductError {
     }
 }
 
+pub(crate) fn management_error(error: reliquary_application::ManagementError) -> ProductError {
+    use reliquary_application::ManagementError::*;
+    let kind = match &error {
+        InvalidPage | PageBytesExceeded | InvalidInput(_) => ProductErrorKind::InvalidInput,
+        NotFound | Terminal | Unavailable(_) => ProductErrorKind::Unavailable,
+        Stale => ProductErrorKind::Stale,
+        Unsupported => ProductErrorKind::Unsupported,
+        Conflict => ProductErrorKind::Conflict,
+        Owner(_) => ProductErrorKind::Verification,
+    };
+    ProductError::new(kind, error.to_string()).with_diagnostic(kind.diagnostic())
+}
+
+fn queue_kind(error: &reliquary_runtime_gateway::QueueError) -> ProductErrorKind {
+    use reliquary_runtime_gateway::QueueError::*;
+    match error {
+        Io(_) => ProductErrorKind::Io,
+        InvalidIdentifier(_) | InvalidReplayCursor | InvalidReplayBound => {
+            ProductErrorKind::InvalidInput
+        }
+        StaleRevision { .. } => ProductErrorKind::Stale,
+        DuplicatePayloadConflict
+        | InvalidState
+        | ArchiveIdentityConflict
+        | HostOperationConflict => ProductErrorKind::Conflict,
+        MissingSubmission | JournalFull => ProductErrorKind::Unavailable,
+        UnsupportedDurability => ProductErrorKind::Unsupported,
+        OwnerMismatch | Corrupt(_) | SequenceOverflow | RecoveryRequired | Serialization(_) => {
+            ProductErrorKind::Verification
+        }
+    }
+}
+
 impl From<GatewayError> for ProductError {
     fn from(error: GatewayError) -> Self {
         let kind = match &error {
@@ -179,15 +212,16 @@ impl From<GatewayError> for ProductError {
                 }
             }
             GatewayError::OwnerSession(inner) => owner_kind(inner),
+            GatewayError::ConversationQueue(inner) => queue_kind(inner),
             GatewayError::UnauthorizedRel { .. }
             | GatewayError::UnauthorizedPhy { .. }
             | GatewayError::UnauthorizedQueueSubmission { .. } => ProductErrorKind::Unauthorized,
             GatewayError::CredentialRevoked => ProductErrorKind::Revoked,
             GatewayError::WrongOwnerKind(_) => ProductErrorKind::WrongFormat,
             GatewayError::AdmissionOwnerMismatch { .. } => ProductErrorKind::Admission,
-            GatewayError::DuplicateOwner(_) | GatewayError::NativeImportConflict => {
-                ProductErrorKind::Conflict
-            }
+            GatewayError::DuplicateOwner(_)
+            | GatewayError::NativeImportConflict
+            | GatewayError::HostStatusUnknown => ProductErrorKind::Conflict,
             GatewayError::WriterUnavailable => ProductErrorKind::WriterUnavailable,
             GatewayError::StaleRetrieval | GatewayError::StaleRelContext => ProductErrorKind::Stale,
             GatewayError::ContextDependencyBounds(_) => ProductErrorKind::InvalidInput,
@@ -211,7 +245,11 @@ impl From<GatewayError> for ProductError {
                     ProductErrorKind::Unavailable
                 }
             },
-            GatewayError::UnknownOwner(_) => ProductErrorKind::Unavailable,
+            GatewayError::UnknownOwner(_)
+            | GatewayError::RetrievalUnavailable(_)
+            | GatewayError::PerceptionInference { .. }
+            | GatewayError::RegistryPoisoned
+            | GatewayError::HostAdapter(_) => ProductErrorKind::Unavailable,
             GatewayError::UnsupportedHostCapability(_)
             | GatewayError::IncompleteHostContract(_) => ProductErrorKind::Unsupported,
             GatewayError::InvalidPrincipal
@@ -220,7 +258,9 @@ impl From<GatewayError> for ProductError {
             | GatewayError::InvalidGenerationSubscription
             | GatewayError::InvalidHandoffReceipt
             | GatewayError::InvalidPreparedRetrieval => ProductErrorKind::InvalidInput,
-            _ => ProductErrorKind::Verification,
+            GatewayError::Retrieval(_)
+            | GatewayError::RoutedMemory(_)
+            | GatewayError::ProjectSource(_) => ProductErrorKind::Verification,
         };
         let diagnostic = match &error {
             GatewayError::PerceptionInference { failure, .. } => {

@@ -29,10 +29,11 @@ where
                     .collect::<Result<Vec<_>, _>>()
             }));
         }
+        // Always join every scoped worker before propagating an error or panic.
+        let joined: Vec<_> = handles.into_iter().map(|handle| handle.join()).collect();
         let mut output = Vec::with_capacity(count);
-        for handle in handles {
-            let mut values = handle
-                .join()
+        for result in joined {
+            let mut values = result
                 .map_err(|_| GraphError::Leiden("community scan worker panicked".to_owned()))??;
             output.append(&mut values);
         }

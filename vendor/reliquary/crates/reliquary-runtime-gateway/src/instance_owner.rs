@@ -45,8 +45,8 @@ impl PartialEq for RelMount {
 impl Eq for RelMount {}
 
 impl Instance {
-    pub(crate) fn gateway_binding(&self) -> usize {
-        Arc::as_ptr(&self.owners) as usize
+    pub(crate) fn gateway_binding(&self) -> u64 {
+        self.gateway_id
     }
 
     pub fn principal(&self) -> &str {
@@ -195,6 +195,10 @@ impl Instance {
         owner: OwnerId,
         operation: impl FnOnce(&mut RelWriter) -> T,
     ) -> Result<T, GatewayError> {
+        let _publication = self
+            .credential_publication
+            .read()
+            .map_err(|_| GatewayError::RegistryPoisoned)?;
         self.ensure_credential_active()?;
         if !self.rel_grants.contains(&owner) {
             return Err(GatewayError::UnauthorizedRel {
@@ -257,39 +261,15 @@ impl Instance {
         lease_duration_ns: i64,
         max_admissions: usize,
     ) -> Result<Option<RelInsomniaClaimInput>, GatewayError> {
-        self.ensure_credential_active()?;
-        if !self.rel_grants.contains(&owner) {
-            return Err(GatewayError::UnauthorizedRel {
-                principal: self.principal.to_string(),
-                owner,
-            });
-        }
-        let mounted = {
-            let owners = self
-                .owners
-                .read()
-                .map_err(|_| GatewayError::RegistryPoisoned)?;
-            match owners.get(&owner) {
-                None => return Err(GatewayError::UnknownOwner(owner)),
-                Some(MountedOwner::RelWriter(writer)) => Arc::clone(writer),
-                Some(MountedOwner::Rel(_)) => return Err(GatewayError::WriterUnavailable),
-                Some(_) => return Err(GatewayError::WrongOwnerKind(owner)),
-            }
-        };
-        let result = {
-            let mut writer = mounted
-                .writer
-                .lock()
-                .map_err(|_| GatewayError::RegistryPoisoned)?;
-            self.ensure_credential_active()?;
+        self.with_rel_writer(owner, |writer| {
             writer.claim_next_insomnia_input(
                 worker,
                 started_at_ns,
                 lease_duration_ns,
                 max_admissions,
-            )?
-        };
-        Ok(result)
+            )
+        })?
+        .map_err(Into::into)
     }
 
     /// Persist an explicit Held state for a claimed Episode that this worker
@@ -312,37 +292,15 @@ impl Instance {
         reason: String,
         held_payload: Option<Vec<u8>>,
     ) -> Result<(), GatewayError> {
-        self.ensure_credential_active()?;
-        if !self.rel_grants.contains(&owner) {
-            return Err(GatewayError::UnauthorizedRel {
-                principal: self.principal.to_string(),
-                owner,
-            });
-        }
-        if claim.owner_id != owner.as_bytes() {
-            return Err(GatewayError::OwnerSession(OwnerSessionError::Record(
-                "Insomnia claim owner mismatch".into(),
-            )));
-        }
-        let mounted = {
-            let owners = self
-                .owners
-                .read()
-                .map_err(|_| GatewayError::RegistryPoisoned)?;
-            match owners.get(&owner) {
-                None => return Err(GatewayError::UnknownOwner(owner)),
-                Some(MountedOwner::RelWriter(writer)) => Arc::clone(writer),
-                Some(MountedOwner::Rel(_)) => return Err(GatewayError::WriterUnavailable),
-                Some(_) => return Err(GatewayError::WrongOwnerKind(owner)),
+        self.with_rel_writer(owner, |writer| {
+            if claim.owner_id != owner.as_bytes() {
+                return Err(GatewayError::OwnerSession(OwnerSessionError::Record(
+                    "Insomnia claim owner mismatch".into(),
+                )));
             }
-        };
-        let mut writer = mounted
-            .writer
-            .lock()
-            .map_err(|_| GatewayError::RegistryPoisoned)?;
-        self.ensure_credential_active()?;
-        writer.hold_insomnia_claim_with_payload(claim, held_at_ns, reason, held_payload)?;
-        Ok(())
+            writer.hold_insomnia_claim_with_payload(claim, held_at_ns, reason, held_payload)?;
+            Ok(())
+        })?
     }
 
     pub(crate) fn checkpoint_insomnia_claim(
@@ -352,36 +310,14 @@ impl Instance {
         checkpointed_at_ns: i64,
         payload: Vec<u8>,
     ) -> Result<reliquary_owner_session::model::InsomniaWork, GatewayError> {
-        self.ensure_credential_active()?;
-        if !self.rel_grants.contains(&owner) {
-            return Err(GatewayError::UnauthorizedRel {
-                principal: self.principal.to_string(),
-                owner,
-            });
-        }
-        if claim.owner_id != owner.as_bytes() {
-            return Err(GatewayError::OwnerSession(OwnerSessionError::Record(
-                "Insomnia claim owner mismatch".into(),
-            )));
-        }
-        let mounted = {
-            let owners = self
-                .owners
-                .read()
-                .map_err(|_| GatewayError::RegistryPoisoned)?;
-            match owners.get(&owner) {
-                None => return Err(GatewayError::UnknownOwner(owner)),
-                Some(MountedOwner::RelWriter(writer)) => Arc::clone(writer),
-                Some(MountedOwner::Rel(_)) => return Err(GatewayError::WriterUnavailable),
-                Some(_) => return Err(GatewayError::WrongOwnerKind(owner)),
+        self.with_rel_writer(owner, |writer| {
+            if claim.owner_id != owner.as_bytes() {
+                return Err(GatewayError::OwnerSession(OwnerSessionError::Record(
+                    "Insomnia claim owner mismatch".into(),
+                )));
             }
-        };
-        let mut writer = mounted
-            .writer
-            .lock()
-            .map_err(|_| GatewayError::RegistryPoisoned)?;
-        self.ensure_credential_active()?;
-        Ok(writer.checkpoint_insomnia_claim(claim, checkpointed_at_ns, payload)?)
+            Ok(writer.checkpoint_insomnia_claim(claim, checkpointed_at_ns, payload)?)
+        })?
     }
 
     /// Commit only a prepared, same-owner Insomnia batch under its original
@@ -395,48 +331,28 @@ impl Instance {
         extractor_version: &str,
         completed_at_ns: i64,
     ) -> Result<CompletionCheck, GatewayError> {
-        self.ensure_credential_active()?;
-        if !self.rel_grants.contains(&owner) {
-            return Err(GatewayError::UnauthorizedRel {
-                principal: self.principal.to_string(),
-                owner,
-            });
-        }
-        if claim.owner_id != owner.as_bytes()
-            || prepared.owner_id() != owner.as_bytes()
-            || claim.episode.id.0 != prepared.episode_id().0
-            || claim.work.episode_id.0 != prepared.episode_id().0
-        {
-            return Err(GatewayError::OwnerSession(OwnerSessionError::Record(
-                "Insomnia prepared batch does not match its owner claim".into(),
-            )));
-        }
-        let mounted = {
-            let owners = self
-                .owners
-                .read()
-                .map_err(|_| GatewayError::RegistryPoisoned)?;
-            match owners.get(&owner) {
-                None => return Err(GatewayError::UnknownOwner(owner)),
-                Some(MountedOwner::RelWriter(writer)) => Arc::clone(writer),
-                Some(MountedOwner::Rel(_)) => return Err(GatewayError::WriterUnavailable),
-                Some(_) => return Err(GatewayError::WrongOwnerKind(owner)),
+        self.with_rel_writer(owner, |writer| {
+            if claim.owner_id != owner.as_bytes()
+                || prepared.owner_id() != owner.as_bytes()
+                || claim.episode.id.0 != prepared.episode_id().0
+                || claim.work.episode_id.0 != prepared.episode_id().0
+            {
+                return Err(GatewayError::OwnerSession(OwnerSessionError::Record(
+                    "Insomnia prepared batch does not match its owner claim".into(),
+                )));
             }
-        };
-        let mut writer = mounted
-            .writer
-            .lock()
-            .map_err(|_| GatewayError::RegistryPoisoned)?;
-        self.ensure_credential_active()?;
-        commit_prepared_native_ingest(
-            &mut writer,
-            prepared,
-            &claim.work,
-            extractor_model,
-            extractor_version,
-            completed_at_ns,
-        )
-        .map_err(|error| GatewayError::OwnerSession(OwnerSessionError::Record(error.to_string())))
+            commit_prepared_native_ingest(
+                writer,
+                prepared,
+                &claim.work,
+                extractor_model,
+                extractor_version,
+                completed_at_ns,
+            )
+            .map_err(|error| {
+                GatewayError::OwnerSession(OwnerSessionError::Record(error.to_string()))
+            })
+        })?
     }
     pub fn phylactery(&self, owner: OwnerId) -> Result<Arc<PhySession>, GatewayError> {
         self.ensure_credential_active()?;

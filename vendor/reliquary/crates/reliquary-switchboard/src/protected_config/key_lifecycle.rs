@@ -27,12 +27,44 @@ pub(super) fn new_destination(path: &Path) -> Result<PathBuf, ConfiguredRuntimeE
 // migrations cannot install competing keys while replacing the config itself.
 pub(super) fn lock(path: &Path) -> io::Result<File> {
     let name = format!(".reliquary-config-{}.lock", master_key::account(path));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_file_name(name))?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        options.custom_flags(0x20000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        options.custom_flags(0x10000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path.with_file_name(name))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid configuration lock file",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid configuration lock file",
+            ));
+        }
+    }
     file.lock()?;
     Ok(file)
 }
@@ -42,7 +74,7 @@ pub(super) fn key_for_write(
     expected: Option<&MasterKey>,
 ) -> Result<MasterKey, ConfiguredRuntimeError> {
     if let Some(key) = master_key::load(path)? {
-        if expected.is_some_and(|expected| **expected != *key) {
+        if expected.is_some_and(|expected| !master_key::same(expected, &key)) {
             return Err(MasterKeyError::Changed.into());
         }
         return Ok(key);
@@ -65,11 +97,12 @@ pub(super) fn key_for_write(
 pub(super) fn open_credentials(
     path: &Path,
     document: &ConfigDocument,
+    only_credential: Option<&str>,
 ) -> Result<(MasterKey, CredentialsConfig), ConfiguredRuntimeError> {
     let sidecar = legacy_path(path);
     match master_key::load(path)? {
         Some(key) => {
-            let credentials = decode_credentials(document, &key)?;
+            let credentials = decode_credentials(document, &key, only_credential)?;
             if !legacy_matches(&sidecar, &key) {
                 return Ok((key, credentials));
             }
@@ -78,29 +111,39 @@ pub(super) fn open_credentials(
             // A concurrent migration may have removed the companion after
             // the initial OS lookup.
             let key = master_key::load(path)?.ok_or(MasterKeyError::Missing)?;
-            let credentials = decode_credentials(document, &key)?;
+            let credentials = decode_credentials(document, &key, only_credential)?;
             return Ok((key, credentials));
         }
         None => {}
     }
     let _lock =
         lock(path).map_err(|_| MasterKeyError::Migration("could not lock the configuration"))?;
-    migrate(path, &sidecar, document)
+    migrate(path, &sidecar, document, only_credential)
 }
 
 fn decode_credentials(
     document: &ConfigDocument,
     key: &MasterKey,
+    only_credential: Option<&str>,
 ) -> Result<CredentialsConfig, ConfiguredRuntimeError> {
     let mut config = CredentialsConfig::default();
+    let mut requires_route_auth = false;
     for (name, object) in &document.0 {
+        if let Some(target) = only_credential
+            && name != target
+        {
+            continue;
+        }
         if let Some(id) = name.strip_prefix(PREFIX) {
             let id = CredentialId::new(id)
                 .map_err(|_| credential_error("invalid credential object ID"))?;
-            let credential = credentials::decode(name, object, key).map_err(credential_error)?;
+            let (credential, route_auth) =
+                credentials::decode(name, object, key).map_err(credential_error)?;
+            requires_route_auth |= route_auth;
             config.entries.insert(id, credential);
         }
     }
+    credentials::verify_routes(document, key, requires_route_auth).map_err(credential_error)?;
     Ok(config)
 }
 
@@ -136,7 +179,8 @@ struct KeyFile<'a> {
 
 fn legacy_matches(path: &Path, key: &MasterKey) -> bool {
     // A companion with this stem may belong to another configuration.
-    has_legacy(path).unwrap_or(false) && read_legacy(path).is_ok_and(|legacy| *legacy == **key)
+    has_legacy(path).unwrap_or(false)
+        && read_legacy(path).is_ok_and(|legacy| master_key::same(&legacy, key))
 }
 
 fn read_legacy(path: &Path) -> Result<MasterKey, MasterKeyError> {
@@ -161,9 +205,10 @@ fn migrate(
     path: &Path,
     sidecar: &Path,
     document: &ConfigDocument,
+    only_credential: Option<&str>,
 ) -> Result<(MasterKey, CredentialsConfig), ConfiguredRuntimeError> {
     if let Some(key) = master_key::load(path)? {
-        let credentials = decode_credentials(document, &key)?;
+        let credentials = decode_credentials(document, &key, only_credential)?;
         if legacy_matches(sidecar, &key) {
             remove_legacy(sidecar)?;
         }
@@ -175,7 +220,7 @@ fn migrate(
 
     let legacy = read_legacy(sidecar)?;
     let authenticate = |key| {
-        decode_credentials(document, key).map_err(|_| {
+        decode_credentials(document, key, only_credential).map_err(|_| {
             MasterKeyError::Migration("could not authenticate the existing credentials")
         })
     };

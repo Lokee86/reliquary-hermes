@@ -66,7 +66,9 @@ impl DeviceAuth {
 
     fn with_issuer(issuer: &str, login_timeout: Duration) -> Result<Self, DeviceAuthError> {
         let client = Client::builder()
+            .connect_timeout(REQUEST_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| DeviceAuthError::RequestFailed)?;

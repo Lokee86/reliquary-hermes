@@ -47,6 +47,7 @@ impl ConfiguredEmbeddingEndpoint {
                 "embedding credential is missing or has the wrong provider type",
             ))?;
         let client = reqwest::blocking::Client::builder()
+            .connect_timeout(REQUEST_TIMEOUT)
             .timeout(completion_limited.then_some(REQUEST_TIMEOUT))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -267,6 +268,7 @@ fn decode_embedding_response(
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_UNLIMITED_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn validated_http_url(value: &str) -> Result<reqwest::Url, &'static str> {
     let url = reqwest::Url::parse(value).map_err(|_| "route URL is invalid")?;
@@ -300,9 +302,13 @@ fn read_response_bytes(
     response: reqwest::blocking::Response,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
+    let take = u64::try_from(limit)
+        .ok()
+        .and_then(|limit| limit.checked_add(1))
+        .ok_or_else(|| "provider response read limit overflowed".to_owned())?;
     let mut bytes = Vec::new();
     response
-        .take((limit + 1) as u64)
+        .take(take)
         .read_to_end(&mut bytes)
         .map_err(|_| "provider response read failed".to_owned())?;
     Ok(bytes)
@@ -320,61 +326,94 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 }
 
 fn parse_codex_stream(stream: &str) -> Result<Value, GeneralEndpointError> {
-    let (text, _) = parse_codex_turn(stream)?;
-    parse_terminal(&text)
+    parse_terminal(&parse_codex_text(stream)?)
+}
+
+fn extract_codex_text(items: &[Value], delta_text: String) -> String {
+    let mut saw_message = false;
+    for item in items.iter().rev() {
+        if item["type"] != "message" {
+            continue;
+        }
+        saw_message = true;
+        if item["phase"] == "commentary" {
+            continue;
+        }
+        let final_text: String = item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|content| content["type"] == "output_text")
+            .filter_map(|content| content["text"].as_str())
+            .collect();
+        if !final_text.is_empty() {
+            return final_text;
+        }
+    }
+    if saw_message {
+        String::new()
+    } else {
+        delta_text
+    }
+}
+
+fn parse_codex_text(stream: &str) -> Result<String, GeneralEndpointError> {
+    let (text, items) = parse_codex_turn(stream)?;
+    Ok(extract_codex_text(&items, text))
+}
+
+fn codex_event_data(stream: &str) -> impl Iterator<Item = String> + '_ {
+    let mut event_data = String::new();
+    stream
+        .lines()
+        .chain(std::iter::once(""))
+        .filter_map(move |line| {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                let data = std::mem::take(&mut event_data);
+                return (!data.is_empty() && data != "[DONE]").then_some(data);
+            }
+            if let Some(value) = line.strip_prefix("data:") {
+                if !event_data.is_empty() {
+                    event_data.push('\n');
+                }
+                event_data.push_str(value.trim_start());
+            }
+            None
+        })
 }
 
 fn parse_codex_turn(stream: &str) -> Result<(String, Vec<Value>), GeneralEndpointError> {
-    let mut event_data = String::new();
     let mut output = String::new();
     let mut completed = false;
     let mut items = Vec::new();
-    for line in stream.lines().chain(std::iter::once("")) {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            if event_data == "[DONE]" {
-                event_data.clear();
-                continue;
-            }
-            if !event_data.is_empty() {
-                let event: Value = serde_json::from_str(&event_data).map_err(|_| {
-                    GeneralEndpointError::InvalidResponse("provider stream event is invalid")
-                })?;
-                match event.get("type").and_then(Value::as_str) {
-                    Some("response.output_text.delta") => {
-                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                            output.push_str(delta);
-                        }
-                    }
-                    Some("response.output_item.done") => {
-                        if let Some(item) = event.get("item") {
-                            items.push(item.clone());
-                        }
-                    }
-                    Some("response.completed") => {
-                        completed = true;
-                        if let Some(output) =
-                            event.pointer("/response/output").and_then(Value::as_array)
-                        {
-                            items.clone_from(output);
-                        }
-                    }
-                    Some("response.failed" | "response.incomplete") => {
-                        return Err(GeneralEndpointError::Failure(
-                            "provider stream did not complete successfully".into(),
-                        ));
-                    }
-                    _ => {}
+    for data in codex_event_data(stream) {
+        let event: Value = serde_json::from_str(&data).map_err(|_| {
+            GeneralEndpointError::InvalidResponse("provider stream event is invalid")
+        })?;
+        match event.get("type").and_then(Value::as_str) {
+            Some("response.output_text.delta") => {
+                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                    output.push_str(delta);
                 }
-                event_data.clear();
             }
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("data:") {
-            if !event_data.is_empty() {
-                event_data.push('\n');
+            Some("response.output_item.done") => {
+                if let Some(item) = event.get("item") {
+                    items.push(item.clone());
+                }
             }
-            event_data.push_str(value.trim_start());
+            Some("response.completed") => {
+                completed = true;
+                if let Some(output) = event.pointer("/response/output").and_then(Value::as_array) {
+                    items.clone_from(output);
+                }
+            }
+            Some("response.failed" | "response.incomplete") => {
+                return Err(GeneralEndpointError::Failure(
+                    "provider stream did not complete successfully".into(),
+                ));
+            }
+            _ => {}
         }
     }
     if !completed {
@@ -383,6 +422,36 @@ fn parse_codex_turn(stream: &str) -> Result<(String, Vec<Value>), GeneralEndpoin
         ));
     }
     Ok((output, items))
+}
+
+fn response_token_counts(bytes: &[u8], codex: bool) -> Option<(u64, u64)> {
+    if codex {
+        let stream = String::from_utf8_lossy(bytes);
+        codex_event_data(&stream)
+            .filter(|data| {
+                data.contains("response.completed")
+                    || data.contains("response.incomplete")
+                    || data.contains("response.failed")
+            })
+            .filter_map(|data| serde_json::from_str::<Value>(&data).ok())
+            .find_map(|event| match event["type"].as_str() {
+                Some("response.completed" | "response.incomplete" | "response.failed") => {
+                    let usage = event.pointer("/response/usage")?;
+                    Some((
+                        usage["input_tokens"].as_u64()?,
+                        usage["output_tokens"].as_u64()?,
+                    ))
+                }
+                _ => None,
+            })
+    } else {
+        let response: Value = serde_json::from_slice(bytes).ok()?;
+        let usage = response.get("usage")?;
+        Some((
+            usage["prompt_tokens"].as_u64()?,
+            usage["completion_tokens"].as_u64()?,
+        ))
+    }
 }
 
 fn parse_terminal(text: &str) -> Result<Value, GeneralEndpointError> {
@@ -440,6 +509,7 @@ impl ConfiguredGeneralEndpoint {
         let api_key = secret.clone();
         let account_id = account_id.map(str::to_owned);
         let client = reqwest::blocking::Client::builder()
+            .connect_timeout(REQUEST_TIMEOUT)
             .timeout(completion_limited.then_some(REQUEST_TIMEOUT))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -459,12 +529,16 @@ impl ConfiguredGeneralEndpoint {
 }
 
 impl ConfiguredGeneralEndpoint {
-    fn structured_body(
+    fn uses_responses_lite(&self) -> bool {
+        self.model.starts_with("gpt-5.6-")
+            || self.model.starts_with("gpt-6-")
+            || self.model.starts_with("gpt-6.")
+    }
+
+    fn completion_body(
         &self,
         system_prompt: &str,
         user_payload: &str,
-        schema_name: &str,
-        schema: &Value,
     ) -> Result<(Value, bool), GeneralEndpointError> {
         let (mut body, codex) = match self.provider {
             ModelProvider::OpenAiReady => (
@@ -474,15 +548,7 @@ impl ConfiguredGeneralEndpoint {
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_payload}
-                    ],
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": schema_name,
-                            "strict": true,
-                            "schema": schema
-                        }
-                    }
+                    ]
                 }),
                 false,
             ),
@@ -502,9 +568,7 @@ impl ConfiguredGeneralEndpoint {
                         "store": false,
                         "stream": true,
                         "include": [],
-                        "text": {"verbosity": "low", "format": {
-                            "type": "json_schema", "name": schema_name, "strict": true, "schema": schema
-                        }}
+                        "text": {"verbosity": "low"}
                     }),
                     true,
                 )
@@ -513,8 +577,7 @@ impl ConfiguredGeneralEndpoint {
         if !codex && let Some(effort) = self.reasoning_effort {
             body["reasoning_effort"] = json!(effort);
         }
-        let responses_lite =
-            codex && (self.model.starts_with("gpt-5.6-") || self.model.starts_with("gpt-6-"));
+        let responses_lite = codex && self.uses_responses_lite();
         if responses_lite {
             body["service_tier"] = json!("priority");
             body["reasoning"]["context"] = json!("all_turns");
@@ -522,15 +585,50 @@ impl ConfiguredGeneralEndpoint {
         Ok((body, codex))
     }
 
+    fn structured_body(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        schema_name: &str,
+        schema: &Value,
+    ) -> Result<(Value, bool), GeneralEndpointError> {
+        let (mut body, codex) = self.completion_body(system_prompt, user_payload)?;
+        if codex {
+            body["text"]["format"] = json!({"type": "json_schema", "name": schema_name,
+                                             "strict": true, "schema": schema});
+        } else {
+            body["response_format"] = json!({"type": "json_schema", "json_schema": {
+                "name": schema_name, "strict": true, "schema": schema
+            }});
+        }
+        Ok((body, codex))
+    }
+
     fn request_body(&self, body: &Value, codex: bool) -> Result<Vec<u8>, GeneralEndpointError> {
-        let responses_lite =
-            codex && (self.model.starts_with("gpt-5.6-") || self.model.starts_with("gpt-6-"));
+        let payload = serde_json::to_vec(body).map_err(|_| {
+            GeneralEndpointError::InvalidConfiguration("provider request serialization failed")
+        })?;
+        self.request_json_bytes(payload, codex)
+    }
+
+    fn request_json_bytes(
+        &self,
+        payload: Vec<u8>,
+        codex: bool,
+    ) -> Result<Vec<u8>, GeneralEndpointError> {
+        let responses_lite = codex && self.uses_responses_lite();
+        let compatibility_version = if self.model.starts_with("gpt-6.") {
+            "0.173.0-alpha.4.1"
+        } else {
+            CODEX_COMPAT_VERSION
+        };
         let auth = SecretString::new(format!("Bearer {}", self.api_key.0))
             .expect("API key was validated as non-empty");
         let response = self
             .client
             .post(self.url.clone())
             .header(reqwest::header::AUTHORIZATION, auth.0.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(
                 reqwest::header::ACCEPT,
                 if codex {
@@ -546,12 +644,11 @@ impl ConfiguredGeneralEndpoint {
                     self.account_id.as_deref().unwrap_or_default(),
                 )
                 .header("originator", "codex_cli_rs")
-                .header("version", CODEX_COMPAT_VERSION)
+                .header("version", compatibility_version)
                 .header(
                     reqwest::header::USER_AGENT,
-                    format!("codex_cli_rs/{CODEX_COMPAT_VERSION}"),
+                    format!("codex_cli_rs/{compatibility_version}"),
                 )
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
         } else {
             response
         };
@@ -559,7 +656,7 @@ impl ConfiguredGeneralEndpoint {
             request = request.header("x-openai-internal-codex-responses-lite", "true");
         }
         let response = request
-            .json(body)
+            .body(payload)
             .send()
             .map_err(|_error| GeneralEndpointError::Failure("provider request failed".into()))?;
         let status = response.status();
@@ -576,11 +673,13 @@ impl ConfiguredGeneralEndpoint {
         if self.completion_limited {
             response_bytes(response).map_err(GeneralEndpointError::Failure)
         } else {
-            let mut response = response;
-            let mut bytes = Vec::new();
-            response.read_to_end(&mut bytes).map_err(|_| {
-                GeneralEndpointError::Failure("provider response read failed".into())
-            })?;
+            let bytes = read_response_bytes(response, MAX_UNLIMITED_RESPONSE_BYTES)
+                .map_err(GeneralEndpointError::Failure)?;
+            if bytes.len() > MAX_UNLIMITED_RESPONSE_BYTES {
+                return Err(GeneralEndpointError::Failure(
+                    "provider response exceeded the 64 MiB safety ceiling".into(),
+                ));
+            }
             Ok(bytes)
         }
     }
@@ -589,6 +688,23 @@ impl ConfiguredGeneralEndpoint {
 impl GeneralEndpoint for ConfiguredGeneralEndpoint {
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn complete_text(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+    ) -> Result<String, GeneralEndpointError> {
+        self.complete_plain_text(system_prompt, user_payload, None)
+    }
+
+    fn complete_text_with_usage(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        observe: &mut CompletionUsageObserver<'_>,
+    ) -> Result<String, GeneralEndpointError> {
+        self.complete_plain_text(system_prompt, user_payload, Some(observe))
     }
 
     fn complete_json(
@@ -622,58 +738,283 @@ impl GeneralEndpoint for ConfiguredGeneralEndpoint {
         tool: GeneralTool<'_>,
         run: &mut dyn FnMut(Value) -> Result<Value, GeneralEndpointError>,
     ) -> Result<Value, GeneralEndpointError> {
-        if tool.name.is_empty() || tool.max_results == 0 || tool.max_input_bytes == 0 {
+        self.complete_tool_turns(
+            system_prompt,
+            user_payload,
+            schema_name,
+            schema,
+            tool,
+            None,
+            run,
+            None,
+        )
+    }
+
+    fn complete_json_with_required_tool(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        schema_name: &str,
+        schema: &Value,
+        tool: GeneralTool<'_>,
+        description: &str,
+        run: &mut dyn FnMut(Value) -> Result<Value, GeneralEndpointError>,
+    ) -> Result<Value, GeneralEndpointError> {
+        self.complete_tool_turns(
+            system_prompt,
+            user_payload,
+            schema_name,
+            schema,
+            tool,
+            Some(description),
+            run,
+            None,
+        )
+    }
+
+    fn complete_json_with_required_tool_and_usage(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        schema_name: &str,
+        schema: &Value,
+        tool: GeneralTool<'_>,
+        description: &str,
+        run: &mut dyn FnMut(Value) -> Result<Value, GeneralEndpointError>,
+        observe: &mut CompletionUsageObserver<'_>,
+    ) -> Result<Value, GeneralEndpointError> {
+        self.complete_tool_turns(
+            system_prompt,
+            user_payload,
+            schema_name,
+            schema,
+            tool,
+            Some(description),
+            run,
+            Some(observe),
+        )
+    }
+
+    fn complete_json_with_tool_session(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        schema_name: &str,
+        schema: &Value,
+        session: &mut dyn GeneralToolSession,
+        observe: Option<&mut CompletionUsageObserver<'_>>,
+    ) -> Result<Value, GeneralEndpointError> {
+        let bounds = (session.max_results(), session.max_input_bytes());
+        self.complete_tool_session(
+            system_prompt,
+            user_payload,
+            schema_name,
+            schema,
+            session,
+            bounds,
+            observe,
+        )
+    }
+}
+
+struct SingleToolSession<'a, 'b> {
+    tool: [GeneralToolDefinition<'a>; 1],
+    required: bool,
+    run: &'b mut dyn FnMut(Value) -> Result<Value, GeneralEndpointError>,
+}
+
+impl GeneralToolSession for SingleToolSession<'_, '_> {
+    fn tools(&self) -> &[GeneralToolDefinition<'_>] {
+        &self.tool
+    }
+
+    fn requires_tool(&self) -> bool {
+        self.required
+    }
+
+    fn invoke(&mut self, _: &str, arguments: Value) -> Result<Value, GeneralEndpointError> {
+        let result = (self.run)(arguments)?;
+        self.required = false;
+        Ok(result)
+    }
+}
+
+impl ConfiguredGeneralEndpoint {
+    fn request_with_usage(
+        &self,
+        body: &Value,
+        codex: bool,
+        observe: &mut Option<&mut CompletionUsageObserver<'_>>,
+    ) -> Result<Vec<u8>, GeneralEndpointError> {
+        let payload = serde_json::to_vec(body).map_err(|_| {
+            GeneralEndpointError::InvalidConfiguration("provider request serialization failed")
+        })?;
+        self.request_json_with_usage(payload, codex, observe)
+    }
+
+    fn request_json_with_usage(
+        &self,
+        payload: Vec<u8>,
+        codex: bool,
+        observe: &mut Option<&mut CompletionUsageObserver<'_>>,
+    ) -> Result<Vec<u8>, GeneralEndpointError> {
+        let response = self.request_json_bytes(payload, codex);
+        if let Some(observe) = observe {
+            let counts = response
+                .as_ref()
+                .ok()
+                .and_then(|bytes| response_token_counts(bytes, codex));
+            let http_error_status = match &response {
+                Err(GeneralEndpointError::HttpStatus(status)) => Some(*status),
+                Err(GeneralEndpointError::Backpressure { .. }) => Some(429),
+                _ => None,
+            };
+            observe(CompletionUsage {
+                input_tokens: counts.map(|(input, _)| input),
+                output_tokens: counts.map(|(_, output)| output),
+                response_received: response.is_ok(),
+                http_error_status,
+            })?;
+        }
+        response
+    }
+
+    fn complete_plain_text(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        mut observe: Option<&mut CompletionUsageObserver<'_>>,
+    ) -> Result<String, GeneralEndpointError> {
+        let (body, codex) = self.completion_body(system_prompt, user_payload)?;
+        let bytes = self.request_with_usage(&body, codex, &mut observe)?;
+        let text = if codex {
+            parse_codex_text(&String::from_utf8_lossy(&bytes))?
+        } else {
+            chat_message(&bytes)?["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if text.trim().is_empty() {
+            return Err(GeneralEndpointError::InvalidResponse(
+                "provider returned no completion text",
+            ));
+        }
+        Ok(text)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_tool_turns(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        schema_name: &str,
+        schema: &Value,
+        tool: GeneralTool<'_>,
+        required_tool_description: Option<&str>,
+        run: &mut dyn FnMut(Value) -> Result<Value, GeneralEndpointError>,
+        observe: Option<&mut CompletionUsageObserver<'_>>,
+    ) -> Result<Value, GeneralEndpointError> {
+        let mut session = SingleToolSession {
+            tool: [GeneralToolDefinition {
+                name: tool.name,
+                description: required_tool_description.unwrap_or(
+                    "Measure the supplied candidate text with the fixed local tokenizer.",
+                ),
+                schema: tool.schema,
+            }],
+            required: required_tool_description.is_some(),
+            run,
+        };
+        self.complete_tool_session(
+            system_prompt,
+            user_payload,
+            schema_name,
+            schema,
+            &mut session,
+            (tool.max_results, tool.max_input_bytes),
+            observe,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_tool_session(
+        &self,
+        system_prompt: &str,
+        user_payload: &str,
+        schema_name: &str,
+        schema: &Value,
+        session: &mut dyn GeneralToolSession,
+        (max_results, max_input_bytes): (usize, usize),
+        mut observe: Option<&mut CompletionUsageObserver<'_>>,
+    ) -> Result<Value, GeneralEndpointError> {
+        if max_results == 0 || max_input_bytes == 0 {
             return Err(GeneralEndpointError::InvalidConfiguration(
                 "invalid structured tool bounds",
             ));
         }
         let (mut body, codex) =
             self.structured_body(system_prompt, user_payload, schema_name, schema)?;
-        let function = json!({
-            "name": tool.name,
-            "description": "Measure the supplied candidate text with the fixed local tokenizer.",
-            "strict": true,
-            "parameters": tool.schema
-        });
         body["parallel_tool_calls"] = json!(false);
         if codex {
-            let mut function = function;
-            function["type"] = json!("function");
-            body["tools"] = json!([function]);
             body["include"] = json!(["reasoning.encrypted_content"]);
-        } else {
-            body["tools"] = json!([{"type": "function", "function": function}]);
         }
         let mut seen = std::collections::BTreeSet::new();
-        for completed in 0..=tool.max_results {
-            if body.to_string().len() > tool.max_input_bytes {
+        for completed in 0..=max_results {
+            let required = session.requires_tool();
+            let tools = session.tools();
+            if tools.is_empty() || tools.iter().any(|tool| tool.name.is_empty()) {
+                return Err(GeneralEndpointError::InvalidConfiguration(
+                    "invalid structured tool list",
+                ));
+            }
+            body["tools"] = Value::Array(
+                tools
+                    .iter()
+                    .map(|tool| {
+                        let mut function = json!({
+                            "name": tool.name,
+                            "description": tool.description,
+                            "strict": true,
+                            "parameters": tool.schema
+                        });
+                        if codex {
+                            function["type"] = json!("function");
+                            function
+                        } else {
+                            json!({"type": "function", "function": function})
+                        }
+                    })
+                    .collect(),
+            );
+            if required {
+                body["tool_choice"] = json!("required");
+            } else if body.get("tool_choice").is_some() {
+                body["tool_choice"] = json!("auto");
+            }
+            let payload = serde_json::to_vec(&body).map_err(|_| {
+                GeneralEndpointError::InvalidConfiguration(
+                    "structured tool request serialization failed",
+                )
+            })?;
+            if payload.len() > max_input_bytes {
                 return Err(GeneralEndpointError::InvalidConfiguration(
                     "structured tool input exceeded the byte limit",
                 ));
             }
-            let bytes = self.request_body(&body, codex)?;
+            let bytes = self.request_json_with_usage(payload, codex, &mut observe)?;
             let (text, turn, call) = if codex {
                 let (text, items) = parse_codex_turn(&String::from_utf8_lossy(&bytes))?;
                 let call = one_call(items.iter().filter(|item| item["type"] == "function_call"))?
-                    .map(|item| parse_tool_call(&item["call_id"], item, tool.name))
+                    .map(|item| parse_tool_call(&item["call_id"], item, tools))
                     .transpose()?;
-                let text = if text.is_empty() {
-                    items
-                        .iter()
-                        .filter_map(|item| item["content"].as_array())
-                        .flatten()
-                        .filter(|item| item["type"] == "output_text")
-                        .filter_map(|item| item["text"].as_str())
-                        .collect()
-                } else {
-                    text
-                };
+                let text = extract_codex_text(&items, text);
                 (text, items, call)
             } else {
                 let message = chat_message(&bytes)?;
                 let calls = message.get("tool_calls").and_then(Value::as_array);
                 let call = one_call(calls.into_iter().flatten())?
-                    .map(|item| parse_tool_call(&item["id"], &item["function"], tool.name))
+                    .map(|item| parse_tool_call(&item["id"], &item["function"], tools))
                     .transpose()?;
                 let text = message
                     .get("content")
@@ -685,16 +1026,23 @@ impl GeneralEndpoint for ConfiguredGeneralEndpoint {
                 });
                 (text, vec![assistant], call)
             };
-            let Some((id, arguments)) = call else {
-                return parse_terminal(&text);
+            let Some((id, name, arguments)) = call else {
+                if required {
+                    return Err(GeneralEndpointError::InvalidResponse(
+                        "provider answered before the required tool call",
+                    ));
+                }
+                let answer = parse_terminal(&text)?;
+                session.accept_response()?;
+                return Ok(answer);
             };
-            if completed == tool.max_results || !seen.insert(id.clone()) || !text.trim().is_empty()
-            {
+            if completed == max_results || !seen.insert(id.clone()) || !text.trim().is_empty() {
                 return Err(GeneralEndpointError::InvalidResponse(
                     "invalid structured tool continuation",
                 ));
             }
-            let result = run(arguments)?.to_string();
+            session.accept_response()?;
+            let result = session.invoke(&name, arguments)?.to_string();
             if codex {
                 let input = body["input"]
                     .as_array_mut()
@@ -741,15 +1089,16 @@ fn one_call<'a>(
 fn parse_tool_call(
     id: &Value,
     function: &Value,
-    tool_name: &str,
-) -> Result<(String, Value), GeneralEndpointError> {
+    tools: &[GeneralToolDefinition<'_>],
+) -> Result<(String, String, Value), GeneralEndpointError> {
     let id = id.as_str().filter(|id| !id.is_empty());
+    let name = function["name"].as_str();
     let arguments = function["arguments"]
         .as_str()
         .and_then(|input| serde_json::from_str(input).ok());
-    match (id, arguments) {
-        (Some(id), Some(arguments)) if function["name"] == tool_name => {
-            Ok((id.to_owned(), arguments))
+    match (id, name, arguments) {
+        (Some(id), Some(name), Some(arguments)) if tools.iter().any(|tool| tool.name == name) => {
+            Ok((id.to_owned(), name.to_owned(), arguments))
         }
         _ => Err(GeneralEndpointError::InvalidResponse(
             "unexpected structured tool call",
@@ -816,6 +1165,7 @@ impl ConfiguredDecisionEndpoint {
         completion_limited: bool,
     ) -> Result<Self, DecisionEndpointError> {
         let client = reqwest::blocking::Client::builder()
+            .connect_timeout(REQUEST_TIMEOUT)
             .timeout(completion_limited.then_some(REQUEST_TIMEOUT))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

@@ -477,6 +477,7 @@ impl PreparedDreamOrganization {
 
 /// Recheck the owner and source revisions immediately before an eventual
 /// commit. This does not commit the plan or authorize host access.
+#[cfg(test)]
 pub fn recheck_dream_draft(
     owner: &EntityOwnerSession<'_>,
     authorized_owner_id: [u8; 16],

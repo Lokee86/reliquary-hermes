@@ -5,12 +5,23 @@ const V1: &[u8; 8] = b"RELVERS1";
 const V2: &[u8; 8] = b"RELVERS2";
 
 // Reservation records fit in the scan prefix, and publication clocks depend
-// only on their envelope header and inner marker. Grouped clocks consult
-// later fields or authenticate the entire record.
-pub(super) fn needs_full_payload(prefix: &[u8]) -> bool {
-    prefix.starts_with(b"RELINSC7")
-        || prefix.starts_with(b"RELINSC8")
-        || prefix.starts_with(b"RELXMEM2")
+// only on their envelope header and inner marker. Grouped Insomnia clocks need
+// at most 85 prefix bytes, while RELXMEM2 authenticates the full bounded frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ClockRead {
+    PrefixOnly,
+    ExtendedPrefix(usize),
+    FullBounded(usize),
+}
+
+pub(super) fn clock_read(prefix: &[u8]) -> ClockRead {
+    if prefix.starts_with(b"RELINSC7") || prefix.starts_with(b"RELINSC8") {
+        ClockRead::ExtendedPrefix(grouped_clock::MAX_INSOMNIA_CLOCK_BYTES)
+    } else if prefix.starts_with(b"RELXMEM2") {
+        ClockRead::FullBounded(grouped_clock::MAX_EXTERNAL_FRAME_BYTES)
+    } else {
+        ClockRead::PrefixOnly
+    }
 }
 
 /// A forward replay of the current Container clock in physical frame order.

@@ -304,6 +304,7 @@ impl Gateway {
         credential_active: Option<Arc<AtomicBool>>,
     ) -> Result<Instance, GatewayError> {
         Ok(Instance {
+            gateway_id: self.id,
             credential_publication: Arc::clone(&self.credential_publication),
             owners: Arc::clone(&self.owners),
             live_status: Arc::clone(&self.live_status),

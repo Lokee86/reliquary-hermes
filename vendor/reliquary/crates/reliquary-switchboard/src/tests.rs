@@ -437,6 +437,51 @@ fn configured_general_chat_continues_local_tokenizer_job_with_bound_call_id() {
 }
 
 #[test]
+fn configured_general_rejects_an_answer_before_the_required_tool() {
+    let (url, server) = mock_server(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        r#"{"choices":[{"message":{"content":"{\"answer\":\"guess\"}"}}]}"#,
+    );
+    let route = GeneralModelEndpoint {
+        provider: ModelProvider::OpenAiReady,
+        model: "mock-model".into(),
+        url,
+        credential_id: CredentialId::new("general").unwrap(),
+    };
+    let endpoint =
+        ConfiguredGeneralEndpoint::from_route(&route, &credential_store("general", "scripted"))
+            .unwrap();
+    let schema = json!({"type":"object"});
+    let result = endpoint.complete_json_with_required_tool(
+        "system",
+        "payload",
+        "answer",
+        &schema,
+        GeneralTool {
+            name: "memory_context_retrieval",
+            schema: &schema,
+            max_results: 1,
+            max_input_bytes: 4096,
+        },
+        "Retrieve conversation evidence",
+        &mut |_| panic!("the provider did not request a tool call"),
+    );
+    assert!(matches!(
+        result,
+        Err(GeneralEndpointError::InvalidResponse(_))
+    ));
+    let request = String::from_utf8(server.join().unwrap()).unwrap();
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(
+        body["tools"][0]["function"]["description"],
+        "Retrieve conversation evidence"
+    );
+}
+
+#[test]
 fn configured_decision_http_redacts_backpressure_body_and_keeps_retry_after() {
     let (url, server) = mock_server(
         "429 Too Many Requests",
@@ -689,6 +734,75 @@ fn codex_stream_rejects_failed_incomplete_and_truncated_responses() {
 }
 
 #[test]
+fn codex_structured_completion_uses_the_final_response_item() {
+    let terminal = json!({"type":"response.completed","response":{"output":[
+        {"type":"message","phase":"final_answer","content":[
+            {"type":"output_text","text":"{\"ok\":true}"}
+        ]}
+    ]}});
+    let stream = format!("data: {terminal}\n\n");
+    let (url, server) = mock_server("200 OK", "Content-Type: text/event-stream\r\n", &stream);
+    let id = CredentialId::new("codex-completed-item").unwrap();
+    let mut credentials = CredentialsConfig::default();
+    credentials
+        .insert_codex_oauth(id.clone(), "scripted", "account-42")
+        .unwrap();
+    let route = GeneralModelEndpoint {
+        provider: ModelProvider::OpenAiCodex,
+        model: "gpt-6.2-sol".into(),
+        url,
+        credential_id: id,
+    };
+    let endpoint = ConfiguredGeneralEndpoint::from_route(&route, &credentials).unwrap();
+    assert_eq!(
+        endpoint
+            .complete_json("system", "payload", "answer", &json!({"type":"object"}))
+            .unwrap(),
+        json!({"ok": true})
+    );
+    let request = String::from_utf8(server.join().unwrap()).unwrap();
+    let request = request.to_ascii_lowercase();
+    assert!(request.contains("x-openai-internal-codex-responses-lite: true"));
+    assert!(request.contains("version: 0.173.0-alpha.4.1"));
+}
+
+#[test]
+fn codex_text_completion_preserves_the_judges_messages() {
+    let response = json!({"type":"response.completed","response":{"output":[
+        {"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"YES"}]}
+    ]}});
+    let stream = format!("data: {response}\n\n");
+    let (url, server) = mock_server("200 OK", "Content-Type: text/event-stream\r\n", &stream);
+    let id = CredentialId::new("codex-plain-text").unwrap();
+    let mut credentials = CredentialsConfig::default();
+    credentials
+        .insert_codex_oauth(id.clone(), "scripted", "account-42")
+        .unwrap();
+    let endpoint = ConfiguredGeneralEndpoint::from_route(
+        &GeneralModelEndpoint {
+            provider: ModelProvider::OpenAiCodex,
+            model: "gpt-5.6-luna".into(),
+            url,
+            credential_id: id,
+        },
+        &credentials,
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint
+            .complete_text("Binary judge", "Compare two events")
+            .unwrap(),
+        "YES"
+    );
+    let request = String::from_utf8(server.join().unwrap()).unwrap();
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["instructions"], "Binary judge");
+    assert_eq!(body["input"][0]["content"][0]["text"], "Compare two events");
+    assert!(body["text"].get("format").is_none());
+}
+
+#[test]
 fn configured_general_codex_continues_tool_job_with_response_items() {
     let response = |items: Value| {
         let event = json!({"type":"response.completed","response":{"output":items}});
@@ -743,4 +857,447 @@ fn configured_general_codex_continues_tool_job_with_response_items() {
         body["input"][2],
         json!({"type":"function_call_output","call_id":"call_1","output":"{\"tokens\":1}"})
     );
+}
+
+#[test]
+fn codex_usage_records_tool_continuations_and_excludes_nested_completion() {
+    let reply = |items: Value, input_tokens: u64, output_tokens: u64| {
+        let event = json!({"type":"response.completed","response":{
+            "output":items, "usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}
+        }});
+        (
+            "200 OK".into(),
+            "Content-Type: text/event-stream\r\n".into(),
+            format!("data: {event}\n\n"),
+        )
+    };
+    let answer =
+        |text: &str| json!([{"type":"message","content":[{"type":"output_text","text":text}]}]);
+    let (url, server) = mock_steps(vec![
+        reply(
+            json!([{"type":"function_call","name":"recall","arguments":"{}","call_id":"recall_1"}]),
+            20,
+            5,
+        ),
+        reply(answer("tool's nested completion"), 100, 50),
+        reply(answer("{\"answer\":\"done\"}"), 40, 10),
+        reply(answer("YES"), 60, 2),
+        (
+            "429 Too Many Requests".into(),
+            "Retry-After: 1\r\n".into(),
+            "".into(),
+        ),
+    ]);
+    let id = CredentialId::new("codex-usage").unwrap();
+    let mut credentials = CredentialsConfig::default();
+    credentials
+        .insert_codex_oauth(id.clone(), "scripted", "account-42")
+        .unwrap();
+    let endpoint = ConfiguredGeneralEndpoint::from_route(
+        &GeneralModelEndpoint {
+            provider: ModelProvider::OpenAiCodex,
+            model: "gpt-5.6-luna".into(),
+            url,
+            credential_id: id,
+        },
+        &credentials,
+    )
+    .unwrap();
+    let mut receipts = Vec::new();
+    let mut observe = |usage| {
+        receipts.push(usage);
+        Ok(())
+    };
+    let schema = json!({"type":"object"});
+    let result = endpoint
+        .complete_json_with_required_tool_and_usage(
+            "system",
+            "question",
+            "answer",
+            &schema,
+            GeneralTool {
+                name: "recall",
+                schema: &schema,
+                max_results: 2,
+                max_input_bytes: 4096,
+            },
+            "Find memory",
+            &mut |_| {
+                let nested = endpoint.complete_text("separate", "tool work")?;
+                Ok(json!({"tool_result":nested}))
+            },
+            &mut observe,
+        )
+        .unwrap();
+    assert_eq!(result, json!({"answer":"done"}));
+    assert_eq!(
+        endpoint
+            .complete_text_with_usage("judge", "rubric", &mut observe)
+            .unwrap(),
+        "YES"
+    );
+    assert!(
+        endpoint
+            .complete_text_with_usage("judge", "retry", &mut observe)
+            .unwrap_err()
+            .is_backpressure()
+    );
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|r| (r.input_tokens, r.output_tokens))
+            .collect::<Vec<_>>(),
+        [
+            (Some(20), Some(5)),
+            (Some(40), Some(10)),
+            (Some(60), Some(2)),
+            (None, None)
+        ]
+    );
+    assert_eq!(receipts[3].http_error_status, Some(429));
+    assert!(!receipts[3].response_received);
+    assert_eq!(server.join().unwrap().len(), 5);
+}
+
+#[test]
+fn codex_session_dispatches_exact_reads_from_each_delivered_package() {
+    struct Session<'a> {
+        tools: [GeneralToolDefinition<'a>; 2],
+        pending: Option<String>,
+        confirmed: std::collections::BTreeSet<String>,
+        reads: Vec<String>,
+    }
+
+    impl GeneralToolSession for Session<'_> {
+        fn tools(&self) -> &[GeneralToolDefinition<'_>] {
+            if self.requires_tool() {
+                &self.tools[..1]
+            } else {
+                &self.tools
+            }
+        }
+
+        fn requires_tool(&self) -> bool {
+            self.pending.is_none() && self.confirmed.is_empty()
+        }
+
+        fn accept_response(&mut self) -> Result<(), GeneralEndpointError> {
+            if let Some(reference) = self.pending.take() {
+                assert!(self.confirmed.insert(reference));
+            }
+            Ok(())
+        }
+
+        fn invoke(&mut self, name: &str, arguments: Value) -> Result<Value, GeneralEndpointError> {
+            match name {
+                "memory_context_retrieval" => {
+                    assert!(self.pending.is_none());
+                    let reference = arguments["question"].as_str().unwrap().to_owned();
+                    self.pending = Some(reference.clone());
+                    Ok(json!({"evidence":[{"reference":reference}]}))
+                }
+                "archive_read" => {
+                    let reference = arguments["reference"].as_str().unwrap();
+                    assert!(self.confirmed.contains(reference));
+                    self.reads.push(reference.to_owned());
+                    Ok(json!({"source":reference}))
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let reply = |items: Value| {
+        let event = json!({"type":"response.completed","response":{"output":items}});
+        (
+            "200 OK".into(),
+            "Content-Type: text/event-stream\r\n".into(),
+            format!("data: {event}\n\n"),
+        )
+    };
+    let call = |name: &str, id: &str, arguments: Value| {
+        reply(
+            json!([{"type":"function_call","name":name,"call_id":id,"arguments":arguments.to_string()}]),
+        )
+    };
+    let (url, server) = mock_steps(vec![
+        call(
+            "memory_context_retrieval",
+            "package-one",
+            json!({"question":"first"}),
+        ),
+        call(
+            "memory_context_retrieval",
+            "package-two",
+            json!({"question":"second"}),
+        ),
+        call("archive_read", "read-two", json!({"reference":"second"})),
+        call("archive_read", "read-one", json!({"reference":"first"})),
+        reply(
+            json!([{"type":"message","content":[{"type":"output_text","text":"{\"answer\":\"done\"}"}]}]),
+        ),
+    ]);
+    let id = CredentialId::new("scripted-context-followups").unwrap();
+    let mut credentials = CredentialsConfig::default();
+    credentials
+        .insert_codex_oauth(id.clone(), "scripted", "account-42")
+        .unwrap();
+    let endpoint = ConfiguredGeneralEndpoint::from_route(
+        &GeneralModelEndpoint {
+            provider: ModelProvider::OpenAiCodex,
+            model: "scripted".into(),
+            url,
+            credential_id: id,
+        },
+        &credentials,
+    )
+    .unwrap();
+    let schema = json!({"type":"object"});
+    let mut session = Session {
+        tools: [
+            GeneralToolDefinition {
+                name: "memory_context_retrieval",
+                description: "Recall",
+                schema: &schema,
+            },
+            GeneralToolDefinition {
+                name: "archive_read",
+                description: "Exact source",
+                schema: &schema,
+            },
+        ],
+        pending: None,
+        confirmed: Default::default(),
+        reads: Vec::new(),
+    };
+    let answer = endpoint
+        .complete_json_with_tool_session(
+            "system",
+            "question",
+            "answer",
+            &schema,
+            &mut session,
+            None,
+        )
+        .unwrap();
+    assert_eq!(answer, json!({"answer":"done"}));
+    assert_eq!(session.reads, ["second", "first"]);
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    for (i, request) in requests.into_iter().enumerate() {
+        let request = String::from_utf8(request).unwrap();
+        let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let tools: Vec<_> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        if i == 0 {
+            assert_eq!(body["tool_choice"], "required");
+            assert_eq!(tools, ["memory_context_retrieval"]);
+        } else {
+            assert_eq!(body["tool_choice"], "auto");
+            assert_eq!(tools, ["memory_context_retrieval", "archive_read"]);
+        }
+    }
+}
+
+#[test]
+fn codex_session_ignores_commentary_on_tool_and_final_turns() {
+    struct Session<'a> {
+        tools: [GeneralToolDefinition<'a>; 1],
+        called: bool,
+    }
+
+    impl GeneralToolSession for Session<'_> {
+        fn tools(&self) -> &[GeneralToolDefinition<'_>] {
+            &self.tools
+        }
+
+        fn requires_tool(&self) -> bool {
+            !self.called
+        }
+
+        fn invoke(&mut self, name: &str, arguments: Value) -> Result<Value, GeneralEndpointError> {
+            assert_eq!(name, "recall");
+            assert_eq!(arguments, json!({"q":"topic"}));
+            self.called = true;
+            Ok(json!({"hit":"fact"}))
+        }
+    }
+
+    let tool_stream = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"Searching history..."}),
+        json!({"type":"response.completed","response":{"output":[
+            {"type":"message","phase":"commentary","content":[{"type":"output_text","text":"Searching history..."}]},
+            {"type":"function_call","name":"recall","call_id":"call_1","arguments":"{\"q\":\"topic\"}"}
+        ]}})
+    );
+    let final_stream = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"Wrapping up."}),
+        json!({"type":"response.output_text.delta","delta":"{\"answer\":\"done\"}"}),
+        json!({"type":"response.completed","response":{"output":[
+            {"type":"message","phase":"commentary","content":[{"type":"output_text","text":"Wrapping up."}]},
+            {"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"{\"answer\":\"done\"}"}]}
+        ]}})
+    );
+    let (url, server) = mock_steps(vec![
+        (
+            "200 OK".into(),
+            "Content-Type: text/event-stream\r\n".into(),
+            tool_stream,
+        ),
+        (
+            "200 OK".into(),
+            "Content-Type: text/event-stream\r\n".into(),
+            final_stream,
+        ),
+    ]);
+    let id = CredentialId::new("codex-commentary-session").unwrap();
+    let mut credentials = CredentialsConfig::default();
+    credentials
+        .insert_codex_oauth(id.clone(), "scripted", "account-42")
+        .unwrap();
+    let endpoint = ConfiguredGeneralEndpoint::from_route(
+        &GeneralModelEndpoint {
+            provider: ModelProvider::OpenAiCodex,
+            model: "gpt-5.6-luna".into(),
+            url,
+            credential_id: id,
+        },
+        &credentials,
+    )
+    .unwrap();
+    let schema = json!({"type":"object"});
+    let mut session = Session {
+        tools: [GeneralToolDefinition {
+            name: "recall",
+            description: "Find fact",
+            schema: &schema,
+        }],
+        called: false,
+    };
+    let answer = endpoint
+        .complete_json_with_tool_session(
+            "system",
+            "question",
+            "answer",
+            &schema,
+            &mut session,
+            None,
+        )
+        .unwrap();
+    assert!(session.called);
+    assert_eq!(answer, json!({"answer":"done"}));
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn codex_session_enforces_turn_and_input_byte_bounds() {
+    struct BoundedSession<'a> {
+        tools: [GeneralToolDefinition<'a>; 1],
+        max_results: usize,
+        max_input_bytes: usize,
+    }
+
+    impl GeneralToolSession for BoundedSession<'_> {
+        fn tools(&self) -> &[GeneralToolDefinition<'_>] {
+            &self.tools
+        }
+
+        fn requires_tool(&self) -> bool {
+            false
+        }
+
+        fn max_results(&self) -> usize {
+            self.max_results
+        }
+
+        fn max_input_bytes(&self) -> usize {
+            self.max_input_bytes
+        }
+
+        fn invoke(&mut self, _: &str, _: Value) -> Result<Value, GeneralEndpointError> {
+            Ok(json!({"ok":true}))
+        }
+    }
+
+    let call = |id: &str| {
+        let event = json!({"type":"response.completed","response":{"output":[
+            {"type":"function_call","name":"recall","call_id":id,"arguments":"{}"}
+        ]}});
+        (
+            "200 OK".into(),
+            "Content-Type: text/event-stream\r\n".into(),
+            format!("data: {event}\n\n"),
+        )
+    };
+    let (url, server) = mock_steps(vec![call("call_1"), call("call_2")]);
+    let id = CredentialId::new("codex-bounded-session").unwrap();
+    let mut credentials = CredentialsConfig::default();
+    credentials
+        .insert_codex_oauth(id.clone(), "scripted", "account-42")
+        .unwrap();
+    let endpoint = ConfiguredGeneralEndpoint::from_route(
+        &GeneralModelEndpoint {
+            provider: ModelProvider::OpenAiCodex,
+            model: "scripted".into(),
+            url,
+            credential_id: id,
+        },
+        &credentials,
+    )
+    .unwrap();
+    let schema = json!({"type":"object"});
+    let mut turn_bounded = BoundedSession {
+        tools: [GeneralToolDefinition {
+            name: "recall",
+            description: "Find fact",
+            schema: &schema,
+        }],
+        max_results: 1,
+        max_input_bytes: 16 * 1024,
+    };
+    let error = endpoint
+        .complete_json_with_tool_session(
+            "system",
+            "question",
+            "answer",
+            &schema,
+            &mut turn_bounded,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        GeneralEndpointError::InvalidResponse("invalid structured tool continuation")
+    ));
+    assert_eq!(server.join().unwrap().len(), 2);
+
+    let mut byte_bounded = BoundedSession {
+        tools: [GeneralToolDefinition {
+            name: "recall",
+            description: "Find fact",
+            schema: &schema,
+        }],
+        max_results: 2,
+        max_input_bytes: 16,
+    };
+    let error = endpoint
+        .complete_json_with_tool_session(
+            "system",
+            "question",
+            "answer",
+            &schema,
+            &mut byte_bounded,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        GeneralEndpointError::InvalidConfiguration("structured tool input exceeded the byte limit")
+    ));
 }

@@ -1594,6 +1594,18 @@ impl Archive {
         Ok(true)
     }
 
+    /// Return whether `ancestor_id` appears on the lineage of `leaf_node_id`
+    /// without hydrating turn content (works even when ancestor content is pruned).
+    pub fn branch_contains_node(
+        &self,
+        conversation_id: &str,
+        leaf_node_id: &str,
+        ancestor_id: &str,
+    ) -> Result<bool, ArchiveError> {
+        let node = self.require_node(conversation_id, leaf_node_id)?;
+        self.has_ancestor(node, ancestor_id)
+    }
+
     fn branch_path(
         &self,
         conversation_id: &str,

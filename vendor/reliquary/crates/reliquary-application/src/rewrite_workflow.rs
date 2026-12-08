@@ -432,9 +432,17 @@ fn plan_rewrite(
 
     let mut closure_expansions = BTreeSet::new();
     let graph_relations = owner.graph_relations();
+    let mut graph_adj: std::collections::HashMap<[u8; 32], Vec<[u8; 32]>> =
+        std::collections::HashMap::new();
+    for relation in &graph_relations {
+        if let (NodeRef::Memory(src), NodeRef::Memory(dst)) = (relation.source, relation.target) {
+            graph_adj.entry(src).or_default().push(dst);
+            graph_adj.entry(dst).or_default().push(src);
+        }
+    }
+    let mut queue: std::collections::VecDeque<[u8; 32]> = retained.iter().copied().collect();
     loop {
-        let mut changed = false;
-        for &id in retained.clone().iter() {
+        while let Some(id) = queue.pop_front() {
             let history = owner
                 .memory_history(MemoryId(id))
                 .map_err(RewriteError::OwnerRead)?
@@ -454,27 +462,18 @@ fn plan_rewrite(
                 if retained.insert(dependency.0) {
                     dropped.remove(&dependency.0);
                     closure_expansions.insert(dependency.0);
-                    changed = true;
+                    queue.push_back(dependency.0);
                 }
             }
-        }
-        for relation in &graph_relations {
-            let endpoints = [relation.source, relation.target];
-            if !endpoints
-                .iter()
-                .any(|node| matches!(node, NodeRef::Memory(id) if retained.contains(id)))
-            {
-                continue;
-            }
-            for node in endpoints {
-                if let NodeRef::Memory(id) = node {
-                    if !known.contains(&id) {
-                        return Err(RewriteError::UnknownMemory(id));
+            if let Some(neighbors) = graph_adj.get(&id) {
+                for &neighbor in neighbors {
+                    if !known.contains(&neighbor) {
+                        return Err(RewriteError::UnknownMemory(neighbor));
                     }
-                    if retained.insert(id) {
-                        dropped.remove(&id);
-                        closure_expansions.insert(id);
-                        changed = true;
+                    if retained.insert(neighbor) {
+                        dropped.remove(&neighbor);
+                        closure_expansions.insert(neighbor);
+                        queue.push_back(neighbor);
                     }
                 }
             }
@@ -487,11 +486,11 @@ fn plan_rewrite(
                 if retained.insert(id.0) {
                     dropped.remove(&id.0);
                     closure_expansions.insert(id.0);
-                    changed = true;
+                    queue.push_back(id.0);
                 }
             }
         }
-        if !changed {
+        if queue.is_empty() {
             break;
         }
     }

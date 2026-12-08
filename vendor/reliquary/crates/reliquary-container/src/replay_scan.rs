@@ -1,5 +1,7 @@
 //! Physical-order scans selected by payload prefix on the current lease.
 
+use std::io::Read;
+
 use super::{Container, ContainerError, FrameScan, ObjectRef, PhysicalClock, PhysicalCursor};
 
 // Covers the physical publication header and a nested owner's record marker.
@@ -22,6 +24,15 @@ pub(super) struct ReplayDirectory {
     max_length: u64,
     min_length: u64,
     entries: Vec<ReplayEntry>,
+}
+
+impl Drop for ReplayDirectory {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for entry in &mut self.entries {
+            entry.prefix.zeroize();
+        }
+    }
 }
 
 impl ReplayDirectory {
@@ -79,18 +90,41 @@ pub struct ClockedFrameScan<'a> {
 
 impl ClockedFrameScan<'_> {
     pub fn next_frame(&mut self) -> Result<Option<ClockedScannedFrame<'_>>, ContainerError> {
-        while let Some(object) = self
-            .cursor
-            .read_selected_frame_into(&mut self.payload, Some(&mut self.clock))?
-        {
-            let global_version = self.clock.observe_frame(&self.payload)?;
-            let prefix_len = self.payload.len().min(REPLAY_PREFIX_BYTES);
-            if (self.select)(&self.payload[..prefix_len]) {
+        while let Some(mut reader) = self.cursor.next_matching_frame(Some(&mut self.clock))? {
+            let object = reader.object();
+            let prefix_len = object.length.min(REPLAY_PREFIX_BYTES as u64) as usize;
+            self.payload.clear();
+            self.payload.resize(prefix_len, 0);
+            reader.read_exact(&mut self.payload)?;
+            if (self.select)(&self.payload) {
+                reader.read_to_end(&mut self.payload)?;
+                let global_version = self.clock.observe_frame(&self.payload)?;
                 return Ok(Some(ClockedScannedFrame {
                     object,
                     payload: &self.payload,
                     global_version,
                 }));
+            }
+            match super::version_clock::clock_read(&self.payload) {
+                super::version_clock::ClockRead::PrefixOnly => {
+                    self.clock.observe_frame(&self.payload)?;
+                }
+                super::version_clock::ClockRead::ExtendedPrefix(limit) => {
+                    let target = object.length.min(limit as u64) as usize;
+                    if target > self.payload.len() {
+                        let start = self.payload.len();
+                        self.payload.resize(target, 0);
+                        reader.read_exact(&mut self.payload[start..])?;
+                    }
+                    self.clock.observe_frame(&self.payload)?;
+                }
+                super::version_clock::ClockRead::FullBounded(limit) => {
+                    if object.length > limit as u64 {
+                        return Err(ContainerError::InvalidVersionRecord);
+                    }
+                    reader.read_to_end(&mut self.payload)?;
+                    self.clock.observe_frame(&self.payload)?;
+                }
             }
         }
         Ok(None)
@@ -106,7 +140,10 @@ pub(super) fn needs_payload(
         return Ok(true);
     }
     if let Some(clock) = clock {
-        if super::version_clock::needs_full_payload(prefix) {
+        if !matches!(
+            super::version_clock::clock_read(prefix),
+            super::version_clock::ClockRead::PrefixOnly
+        ) {
             return Ok(true);
         }
         clock.observe_frame(prefix)?;

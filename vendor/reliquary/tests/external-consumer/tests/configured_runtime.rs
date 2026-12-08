@@ -8,8 +8,8 @@ use reliquary_memory::{
     SwitchboardEmbeddingMode,
 };
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct PublicGeneral {
     calls: AtomicUsize,

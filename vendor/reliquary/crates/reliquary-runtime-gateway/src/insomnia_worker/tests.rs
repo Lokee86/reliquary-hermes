@@ -819,3 +819,74 @@ fn explicit_memory_copy_without_grounded_evidence_stays_unresolved() {
     drop(gateway);
     std::fs::remove_file(rel_path).unwrap();
 }
+
+#[test]
+fn insomnia_workers_acquire_owner_lease_and_block_quiescence_until_stopped() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".test-tmp")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let rel_path = root.join("lease.rel");
+    let owner_bytes = [55; 16];
+    drop(RelWriter::create_current_path(&rel_path, owner_bytes).unwrap());
+    let gateway = Gateway::new();
+    let owner = gateway
+        .mount_writable_reliquary(
+            &rel_path,
+            &GraphAdmission::for_replay(owner_bytes, [], [], [], [], []),
+            [],
+            [],
+        )
+        .unwrap();
+    let actor = Arc::new(gateway.instance("operator", [owner], []).unwrap());
+
+    struct IdleEndpoint;
+    impl GeneralEndpoint for IdleEndpoint {
+        fn model(&self) -> &str {
+            "idle-fixture"
+        }
+        fn complete_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<Value, GeneralEndpointError> {
+            Ok(json!({}))
+        }
+    }
+
+    let config = InsomniaWorkerConfig {
+        workers: 1,
+        idle_poll: Duration::from_secs(30),
+        ..InsomniaWorkerConfig::default()
+    };
+    let mut handle = gateway
+        .start_insomnia_workers(
+            Arc::clone(&actor),
+            owner,
+            Arc::new(IdleEndpoint),
+            config.clone(),
+        )
+        .unwrap();
+    // Duplicate worker pool and owner quiescence must both be rejected while running.
+    assert!(
+        gateway
+            .start_insomnia_workers(Arc::clone(&actor), owner, Arc::new(IdleEndpoint), config)
+            .is_err()
+    );
+    assert!(gateway.quiesce_owner(owner).is_err());
+
+    // Stop must wake the idle condvar promptly (well below the 30s idle_poll) and release the lease.
+    let started = std::time::Instant::now();
+    handle.stop().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stop stalled for {:?}",
+        started.elapsed()
+    );
+    assert!(gateway.quiesce_owner(owner).is_ok());
+    drop(actor);
+    drop(gateway);
+    let _ = std::fs::remove_dir_all(&root);
+}
