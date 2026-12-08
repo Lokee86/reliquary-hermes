@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This source-only snapshot pins Reliquary Core v0.3.0 at `421953348dc879e7a4cdf9b46f31caaf69bf18f9`.
+This source-only snapshot pins Reliquary Core v0.3.0 at `e9fefc5e3d525aba4de6cf1179351962bf6a440e`.
 The Hermes host uses the public `reliquary-memory` API for leased owner mounts.
 Core restores verified REL checkpoints, replays recent writes, and reads older history on demand. This revision reads the fixed-pool Dream journal in REL and PHY files.
 This revision includes same-REL Perception, hosted native decision binding, and typed Observation recall through shared hybrid retrieval, durable source deletion and rewind, Ego package and controls, and paged initial auditing. The active PHY supports native verified claims, retained history and joint ordinary recall with REL owners. Automatic copied-source staging seals the original PHY, preserves trusted per-turn attribution through routed Insomnia publication, and settles the personal Memories for ordinary recall.

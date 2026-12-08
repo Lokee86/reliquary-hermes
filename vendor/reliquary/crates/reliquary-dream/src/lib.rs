@@ -4,6 +4,8 @@
 //! responsible for admission, revalidation, and durable writes.
 
 use reliquary_graph::{NodeRef, Relation, RelationChange, RelationKind, RelationOrigin};
+#[cfg(test)]
+use reliquary_memory_core::MemoryBodyId;
 use reliquary_memory_core::MemoryId;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

@@ -2,6 +2,8 @@
 //!
 //! A negotiated declaration is only a contract claim. Production integrations
 //! must independently verify the remote implementation's behavior.
+#[cfg(test)]
+use crate::{HandoffReceipt, HostCancelOutcome, HostOperationStatus, host_runtime::HostOperation};
 use crate::{
     RuntimeCapability,
     host_runtime::{HostQueueGuarantees, HostReconcileStatus, TrustedHostAdapter},

@@ -8,7 +8,7 @@ Record reproducible checks for the standalone provider, native host, and dashboa
 
 ### Core v0.3.0 pin
 
-The vendored Core v0.3.0 snapshot (`421953348dc879e7a4cdf9b46f31caaf69bf18f9`) matches 940 files from the tagged Core release, including fixed-pool Dream, Switchboard tool sessions and route authentication, and the v0.3.0 security and concurrency hardening pass. The detached host lock resolves against that snapshot. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)
+The vendored Core v0.3.0 snapshot (`e9fefc5e3d525aba4de6cf1179351962bf6a440e`) matches 940 files from the tagged Core release, including fixed-pool Dream, Switchboard tool sessions and route authentication, and the v0.3.0 security and concurrency hardening pass. The detached host lock resolves against that snapshot. [Core source provenance](../vendor/reliquary/SOURCE-PROVENANCE.md)
 
 ### Fixed-pool Dream pin
 
