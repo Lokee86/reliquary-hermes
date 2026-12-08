@@ -9,11 +9,13 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 const REVIEW_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const MAX_REVIEWS: usize = 128;
+const MAX_PENDING_REVIEWS_PER_SESSION: usize = 8;
 
 /// The recording REL is the enclosing operation's target. The peer carries its own scope.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -247,6 +249,7 @@ struct IdentityReview {
     instance: Instance,
     authority: EntityReviewAuthority,
     expires: Instant,
+    committed: AtomicBool,
 }
 
 impl GovernedService {
@@ -293,11 +296,31 @@ impl GovernedService {
                     instance,
                     authority,
                     expires: Instant::now() + REVIEW_LIFETIME,
+                    committed: AtomicBool::new(false),
                 });
                 let mut reviews = self.identity_reviews.0.lock().map_err(|_| unavailable())?;
                 reviews.retain(|_, review| review.live());
-                if reviews.len() >= MAX_REVIEWS {
+                let pending_for_session = reviews
+                    .values()
+                    .filter(|entry| {
+                        !entry.committed.load(Ordering::Acquire)
+                            && session.same_admission(&entry.session)
+                    })
+                    .count();
+                if pending_for_session >= MAX_PENDING_REVIEWS_PER_SESSION {
                     return Err(unavailable());
+                }
+                if reviews.len() >= MAX_REVIEWS {
+                    if let Some(evict) = reviews
+                        .iter()
+                        .filter(|(_, entry)| entry.committed.load(Ordering::Acquire))
+                        .min_by_key(|(_, entry)| entry.expires)
+                        .map(|(id, _)| *id)
+                    {
+                        reviews.remove(&evict);
+                    } else {
+                        return Err(unavailable());
+                    }
                 }
                 self.publish(session, &requests, || {
                     reviews.insert(review_id, review);
@@ -354,6 +377,7 @@ impl GovernedService {
         Arc::make_mut(&mut instance.inner)
             .bind_processing_publication(self.scoped_publication_fence(session, &review.requests));
         let result = review.authority.bind(&instance)?.commit(&review.prepared)?;
+        review.committed.store(true, Ordering::Release);
         let response = encode(result)?;
         self.publish(session, &review.requests, || publish(response))
     }

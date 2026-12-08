@@ -309,3 +309,37 @@ fn redirect_is_literal_loopback_and_expired_challenges_cannot_be_redeemed() {
         Some(CompanionOAuthError::Challenge)
     );
 }
+
+#[test]
+fn loopback_accepts_delayed_chunked_callback_on_accepted_socket() {
+    let provider_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let provider = fixture_provider(&provider_listener);
+    let browser = CompanionOAuthLoopback::bind().unwrap();
+    let redirect = browser.redirect_uri();
+    let start = provider.start(&redirect).unwrap();
+    let authorize = Url::parse(&start.authorization_url).unwrap();
+    let state = loopback::query_field(&authorize, "state").unwrap();
+    let address = Url::parse(&redirect)
+        .unwrap()
+        .socket_addrs(|| None)
+        .unwrap()[0];
+    let callback_thread = thread::spawn(move || browser.receive(&start).unwrap());
+
+    let mut client = std::net::TcpStream::connect(address).unwrap();
+    // Pause after TCP connect so a non-blocking accepted socket would immediately hit WouldBlock.
+    thread::sleep(Duration::from_millis(60));
+    let part1 = format!("GET /callback?state={state}&");
+    let part2 = format!("code={CODE} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+    client.write_all(part1.as_bytes()).unwrap();
+    client.flush().unwrap();
+    thread::sleep(Duration::from_millis(30));
+    client.write_all(part2.as_bytes()).unwrap();
+    client.flush().unwrap();
+
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    let callback = callback_thread.join().unwrap();
+    assert_eq!(callback.state, state);
+    assert_eq!(callback.code, CODE);
+}

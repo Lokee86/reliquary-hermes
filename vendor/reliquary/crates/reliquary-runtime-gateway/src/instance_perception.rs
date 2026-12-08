@@ -179,7 +179,13 @@ impl PerceptionLifecycle {
             .admissions
             .lock()
             .map_err(|_| GatewayError::RegistryPoisoned)?;
-        if worker.is_none() {
+        if worker
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            if let Some(dead) = worker.take() {
+                let _ = dead.join();
+            }
             let control = self.control.clone();
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
             *worker = Some(
@@ -202,8 +208,11 @@ impl PerceptionLifecycle {
 
 impl Drop for PerceptionLifecycle {
     fn drop(&mut self) {
-        self.control.stopping.store(true, Ordering::Release);
-        self.control.wake.notify_all();
+        {
+            let _guard = self.control.admissions.lock();
+            self.control.stopping.store(true, Ordering::Release);
+            self.control.wake.notify_all();
+        }
         if let Ok(worker) = self.worker.get_mut()
             && let Some(worker) = worker.take()
         {
@@ -349,7 +358,10 @@ fn run(control: &Arc<Control>) {
                 });
             }
         }
-        if !progress && let Ok(admissions) = control.admissions.lock() {
+        if !progress
+            && let Ok(admissions) = control.admissions.lock()
+            && !control.stopping.load(Ordering::Acquire)
+        {
             let _guard = control.wake.wait_timeout(admissions, POLL_INTERVAL);
         }
     }

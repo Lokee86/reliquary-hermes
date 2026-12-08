@@ -46,9 +46,11 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+static NEXT_GATEWAY_ID: AtomicU64 = AtomicU64::new(1);
 
 const MIN_CREDENTIAL_BYTES: usize = 32;
 const MAX_CREDENTIAL_BYTES: usize = 4096;
@@ -242,14 +244,29 @@ impl MountedOwner {
 }
 
 /// One canonical registry of mounted owner snapshots.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Gateway {
+    id: u64,
     owners: Arc<RwLock<HashMap<OwnerId, MountedOwner>>>,
     live_status: Arc<live_status::LiveRegistry>,
     owner_worker_leases: Arc<Mutex<BTreeSet<(OwnerId, u8)>>>,
     pub(crate) ego_audit_registry: Arc<ego_audit_handoff::EgoAuditRegistry>,
     credential_publication: Arc<RwLock<()>>,
     rel_topology: Arc<RwLock<()>>,
+}
+
+impl Default for Gateway {
+    fn default() -> Self {
+        Self {
+            id: NEXT_GATEWAY_ID.fetch_add(1, Ordering::Relaxed),
+            owners: Arc::default(),
+            live_status: Arc::default(),
+            owner_worker_leases: Arc::default(),
+            ego_audit_registry: Arc::default(),
+            credential_publication: Arc::default(),
+            rel_topology: Arc::default(),
+        }
+    }
 }
 fn validate_principal(principal: &str) -> Result<(), GatewayError> {
     if principal.trim().is_empty() || principal.chars().any(char::is_control) {
@@ -397,7 +414,7 @@ impl HostAdmissionAdapter {
     /// corresponding method, so adapters cannot self-register during a call.
     /// Negotiated guarantees remain declarations requiring host-side conformance.
     pub fn connect_runtime_host(&self, adapter: Arc<dyn TrustedHostAdapter>) -> CapabilityRouter {
-        CapabilityRouter::connect(adapter, Arc::as_ptr(&self.gateway.owners) as usize)
+        CapabilityRouter::connect(adapter, self.gateway.id)
     }
 
     /// Authenticate a bearer token and create an Instance with its configured grants.
@@ -428,6 +445,7 @@ impl HostAdmissionAdapter {
 /// A principal-scoped view. Owner authorization is checked on every access.
 #[derive(Clone)]
 pub struct Instance {
+    gateway_id: u64,
     credential_publication: Arc<RwLock<()>>,
     owners: Arc<RwLock<HashMap<OwnerId, MountedOwner>>>,
     live_status: Arc<live_status::LiveRegistry>,

@@ -63,6 +63,7 @@ impl GovernedService {
             &policy_path,
             &stage.join(SEALED_POLICY),
             self.profile(),
+            b"policy",
             &key,
         )?;
         policy_stage.close().map_err(io_error)?;
@@ -77,7 +78,7 @@ impl GovernedService {
         let context_key = if context_path.try_exists()? {
             storage::read_context_key(&context_path)?;
             let sealed = stage.join(SEALED_CONTEXT_KEY);
-            sealed_policy::seal(&context_path, &sealed, self.profile(), &key)?;
+            sealed_policy::seal(&context_path, &sealed, self.profile(), b"context-key", &key)?;
             extra_files.push(SEALED_CONTEXT_KEY);
             Some(hash_file(&sealed)?)
         } else {
@@ -177,7 +178,7 @@ fn restore(
         return Err(verification());
     }
     let policy_path = stage.join(POLICY);
-    sealed_policy::open(&encrypted, &policy_path, profile, &key)?;
+    sealed_policy::open(&encrypted, &policy_path, profile, b"policy", &key)?;
     let policy = open_policy(&policy_path, profile, manifest.revision)?;
     let (owners, owner_digest) =
         copy_and_verify_owners(backup, stage, &recovered, |owner, target, _| {
@@ -194,7 +195,7 @@ fn restore(
             return Err(verification());
         }
         let context_path = stage.join(storage::CONTEXT_KEY_FILE);
-        sealed_policy::open(&sealed, &context_path, profile, &key)?;
+        sealed_policy::open(&sealed, &context_path, profile, b"context-key", &key)?;
         storage::read_context_key(&context_path)?;
         extra_files.push(storage::CONTEXT_KEY_FILE);
     }
@@ -320,18 +321,44 @@ fn hash_file(path: &Path) -> Result<[u8; 32], ProductError> {
 }
 
 fn open_regular(path: &Path) -> Result<File, ProductError> {
-    if !path.symlink_metadata().map_err(io_error)?.is_file() {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() {
         return Err(verification());
     }
-    File::open(path).map_err(io_error)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(verification());
+        }
+    }
+    Ok(file)
 }
 
 fn new_file(path: &Path) -> Result<File, ProductError> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(io_error)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(io_error)
 }
 
 pub(super) fn copy_file(from: &Path, to: &Path) -> Result<(), ProductError> {
@@ -367,10 +394,13 @@ fn staging_directory(parent: &Path) -> Result<tempfile::TempDir, ProductError> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    builder
+    let dir = builder
         .prefix(".reliquary-backup-")
         .tempdir_in(parent)
-        .map_err(io_error)
+        .map_err(io_error)?;
+    #[cfg(windows)]
+    apply_windows_owner_dacl(dir.path()).map_err(io_error)?;
+    Ok(dir)
 }
 
 fn create_private_directory(path: &Path) -> Result<(), ProductError> {
@@ -382,7 +412,112 @@ fn create_private_directory(path: &Path) -> Result<(), ProductError> {
         builder.mode(0o700);
         builder
     };
-    builder.create(path).map_err(io_error)
+    builder.create(path).map_err(io_error)?;
+    #[cfg(windows)]
+    apply_windows_owner_dacl(path).map_err(io_error)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_windows_owner_dacl(path: &Path) -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn utf16_nul(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut length = 0u32;
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut length);
+        if length < std::mem::size_of::<TOKEN_USER>() as u32 {
+            let err = io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(err);
+        }
+        let mut buffer = vec![0usize; (length as usize).div_ceil(std::mem::size_of::<usize>())];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &mut length,
+        ) == 0
+        {
+            let err = io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(err);
+        }
+        CloseHandle(token);
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut sid_ptr = ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut units = 0;
+        while *sid_ptr.add(units) != 0 {
+            units += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, units));
+        LocalFree(sid_ptr.cast());
+
+        let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)");
+        let sddl_w = utf16_nul(OsStr::new(&sddl));
+        let mut descriptor = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            1,
+            &mut descriptor,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut dacl_present = 0;
+        let mut dacl = ptr::null_mut();
+        let mut dacl_defaulted = 0;
+        let ok = GetSecurityDescriptorDacl(
+            descriptor,
+            &mut dacl_present,
+            &mut dacl,
+            &mut dacl_defaulted,
+        );
+        if ok == 0 || dacl_present == 0 || dacl.is_null() {
+            let err = io::Error::last_os_error();
+            LocalFree(descriptor);
+            return Err(err);
+        }
+        let mut target = utf16_nul(path.as_os_str());
+        let status = SetNamedSecurityInfoW(
+            target.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        );
+        LocalFree(descriptor);
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
 }
 
 fn sync_directory(path: &Path) -> Result<(), ProductError> {

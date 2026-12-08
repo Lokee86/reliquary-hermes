@@ -158,6 +158,7 @@ pub fn prepare_memory_embeddings<E: EmbeddingEndpoint>(
 
 /// Check an embedding proposal against a freshly opened owner snapshot before
 /// publication. It does not write vectors or profile records.
+#[cfg(test)]
 pub fn recheck_memory_embedding_batch(
     owner: &EntityOwnerSession<'_>,
     authorized_owner_id: [u8; 16],

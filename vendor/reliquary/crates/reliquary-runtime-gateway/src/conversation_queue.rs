@@ -82,6 +82,118 @@ impl Projection {
             .copied()
             .unwrap_or(0)
     }
+    fn validate(&self, frame: &Frame) -> Result<(), QueueError> {
+        if frame.sequence
+            != self
+                .sequence
+                .checked_add(1)
+                .ok_or(QueueError::SequenceOverflow)?
+        {
+            return Err(QueueError::Corrupt("sequence gap"));
+        }
+        match &frame.event {
+            Event::Enqueued { submission } => {
+                validate_id(&submission.id.conversation_id, "conversation id")?;
+                validate_id(submission.id.submission_id.as_str(), "submission id")?;
+                validate_id(&submission.principal_id, "principal id")?;
+                let payload_hash: [u8; 32] = Sha256::digest(submission.content.as_bytes()).into();
+                if payload_hash != submission.payload_hash {
+                    return Err(QueueError::Corrupt("submission payload hash mismatch"));
+                }
+                if self.entries.contains_key(&submission.id) {
+                    return Err(QueueError::Corrupt("duplicate enqueue"));
+                }
+            }
+            Event::Cancelled {
+                id,
+                expected_revision,
+            } => {
+                if self.revision(&id.conversation_id) != *expected_revision {
+                    return Err(QueueError::Corrupt("stale cancel revision"));
+                }
+                let entry = self
+                    .entries
+                    .get(id)
+                    .ok_or(QueueError::Corrupt("missing cancel target"))?;
+                if entry.state != QueueState::Pending {
+                    return Err(QueueError::Corrupt("cancel lost state"));
+                }
+                if !entry
+                    .host_operations
+                    .values()
+                    .all(|op| op.phase == DurableHostOperationPhase::Cancelled)
+                    || entry.generation.as_ref().is_some_and(|generation| {
+                        generation.phase != DurableGenerationPhase::Cancelled
+                    })
+                {
+                    return Err(QueueError::Corrupt("cancel before host cancellation"));
+                }
+            }
+            Event::FinalizeWon {
+                id,
+                expected_revision,
+                capture,
+            } => {
+                if self.revision(&id.conversation_id) != *expected_revision {
+                    return Err(QueueError::Corrupt("stale finalize revision"));
+                }
+                let entry = self
+                    .entries
+                    .get(id)
+                    .ok_or(QueueError::Corrupt("missing finalize target"))?;
+                if entry.state != QueueState::Pending
+                    || capture.verified_principal_id != entry.submission.principal_id
+                    || !entry
+                        .host_operations
+                        .values()
+                        .all(|op| op.phase == DurableHostOperationPhase::Completed)
+                    || entry.generation.as_ref().is_some_and(|generation| {
+                        generation.phase != DurableGenerationPhase::Completed
+                    })
+                {
+                    return Err(QueueError::Corrupt("invalid finalize claim"));
+                }
+            }
+            Event::ArchiveCommitted { id, receipt } => {
+                let entry = self
+                    .entries
+                    .get(id)
+                    .ok_or(QueueError::Corrupt("missing commit target"))?;
+                validate_receipt(entry, receipt)?;
+                if entry.state != QueueState::Finalizing {
+                    return Err(QueueError::Corrupt("commit before finalize"));
+                }
+            }
+            Event::HostOperationUpdated {
+                id,
+                capability,
+                operation,
+            } => {
+                let entry = self
+                    .entries
+                    .get(id)
+                    .ok_or(QueueError::Corrupt("missing host operation target"))?;
+                if entry.state != QueueState::Pending {
+                    return Err(QueueError::Corrupt(
+                        "host operation after native finalization",
+                    ));
+                }
+                validate_host_operation_transition(
+                    entry.host_operations.get(capability),
+                    operation,
+                )?;
+            }
+            Event::GenerationUpdated { id, generation } => {
+                let entry = self
+                    .entries
+                    .get(id)
+                    .ok_or(QueueError::Corrupt("missing generation target"))?;
+                validate_generation_update(entry.generation.as_ref(), generation)?;
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, frame: &Frame) -> Result<(), QueueError> {
         if frame.sequence
             != self

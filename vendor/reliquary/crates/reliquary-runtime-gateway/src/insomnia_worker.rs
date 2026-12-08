@@ -8,6 +8,7 @@ pub(crate) mod processing;
 use reliquary_switchboard::{GeneralEndpoint, GeneralEndpointError};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -73,6 +74,8 @@ impl GeneralEndpoint for SharedEndpoint {
     }
 }
 
+const INSOMNIA_LEASE: u8 = 7;
+
 impl Gateway {
     /// Start a trusted model endpoint against an authenticated writable REL mount.
     pub fn start_insomnia_workers(
@@ -87,11 +90,31 @@ impl Gateway {
                 "Insomnia Instance belongs to another Gateway".into(),
             ));
         }
+        config.validate()?;
         instance.with_writable_reliquary(owner, |_| ())?;
         if let Some(phy) = config.destination_phy_owner {
             instance.authorize_routed_owners(owner, phy)?;
         }
-        InsomniaWorkerHandle::start(instance, owner, endpoint, config)
+        let lease_key = (owner, INSOMNIA_LEASE);
+        {
+            let mut leases = self
+                .owner_worker_leases
+                .lock()
+                .map_err(|_| GatewayError::RegistryPoisoned)?;
+            if !leases.insert(lease_key) {
+                return Err(GatewayError::HostAdapter(
+                    "Insomnia worker pool is already active for this owner".into(),
+                ));
+            }
+        }
+        InsomniaWorkerHandle::start(
+            instance,
+            owner,
+            endpoint,
+            config,
+            Arc::clone(&self.owner_worker_leases),
+            lease_key,
+        )
     }
 }
 
@@ -100,11 +123,21 @@ struct WorkerControl {
     wait: (Mutex<()>, Condvar),
 }
 
+impl WorkerControl {
+    fn signal_stop(&self) {
+        let _guard = self.wait.0.lock();
+        self.stopped.store(true, Ordering::Release);
+        self.wait.1.notify_all();
+    }
+}
+
 /// Joinable owner-local background worker set. `stop` requests quiescence and
 /// waits for in-flight provider calls to return; those calls hold no owner lock.
 pub struct InsomniaWorkerHandle {
     control: Arc<WorkerControl>,
     workers: Vec<JoinHandle<()>>,
+    leases: Arc<Mutex<BTreeSet<(OwnerId, u8)>>>,
+    lease_key: Option<(OwnerId, u8)>,
 }
 impl InsomniaWorkerHandle {
     fn start(
@@ -112,8 +145,9 @@ impl InsomniaWorkerHandle {
         owner: OwnerId,
         endpoint: Arc<dyn GeneralEndpoint>,
         config: InsomniaWorkerConfig,
+        leases: Arc<Mutex<BTreeSet<(OwnerId, u8)>>>,
+        lease_key: (OwnerId, u8),
     ) -> Result<Self, GatewayError> {
-        config.validate()?;
         let control = Arc::new(WorkerControl {
             stopped: AtomicBool::new(false),
             wait: (Mutex::new(()), Condvar::new()),
@@ -123,19 +157,42 @@ impl InsomniaWorkerHandle {
             let instance = Arc::clone(&instance);
             let endpoint = SharedEndpoint(Arc::clone(&endpoint));
             let config = config.clone();
-            let control = Arc::clone(&control);
-            workers.push(thread::spawn(move || {
-                worker_loop(instance, owner, endpoint, config, index, control)
-            }));
+            let control_thread = Arc::clone(&control);
+            match thread::Builder::new()
+                .name(format!("reliquary-insomnia-{}", index + 1))
+                .spawn(move || {
+                    worker_loop(instance, owner, endpoint, config, index, control_thread)
+                }) {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    control.signal_stop();
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                    if let Ok(mut guard) = leases.lock() {
+                        guard.remove(&lease_key);
+                    }
+                    return Err(GatewayError::HostAdapter(error.to_string()));
+                }
+            }
         }
-        Ok(Self { control, workers })
+        Ok(Self {
+            control,
+            workers,
+            leases,
+            lease_key: Some(lease_key),
+        })
     }
     pub fn stop(&mut self) -> Result<(), GatewayError> {
-        self.control.stopped.store(true, Ordering::Release);
-        self.control.wait.1.notify_all();
+        self.control.signal_stop();
         let mut panicked = false;
         for worker in self.workers.drain(..) {
             panicked |= worker.join().is_err();
+        }
+        if let Some(lease_key) = self.lease_key.take()
+            && let Ok(mut guard) = self.leases.lock()
+        {
+            guard.remove(&lease_key);
         }
         if panicked {
             return Err(GatewayError::HostAdapter("Insomnia worker panicked".into()));
@@ -202,8 +259,7 @@ fn worker_loop(
             if let Ok(processing::ClaimOutcome::ProviderPaused(delay)) = result {
                 wait(&control, delay);
             } else if let Ok(processing::ClaimOutcome::ProviderBlocked) = result {
-                control.stopped.store(true, Ordering::Release);
-                control.wait.1.notify_all();
+                control.signal_stop();
             } else if result.is_err() {
                 diagnostics::report_failure(
                     operation,
@@ -216,7 +272,9 @@ fn worker_loop(
 }
 
 fn wait(control: &WorkerControl, duration: Duration) {
-    if let Ok(lock) = control.wait.0.lock() {
+    if let Ok(lock) = control.wait.0.lock()
+        && !control.stopped.load(Ordering::Acquire)
+    {
         let _ = control.wait.1.wait_timeout(lock, duration);
     }
 }

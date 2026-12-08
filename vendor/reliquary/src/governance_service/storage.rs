@@ -22,7 +22,15 @@ impl GovernedService {
 
         let mut key = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *key).map_err(|_| unavailable())?;
-        let mut stage = tempfile::NamedTempFile::new_in(&self.directory)?;
+        let builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        let mut builder = {
+            use std::os::unix::fs::PermissionsExt;
+            let mut builder = builder;
+            builder.permissions(std::fs::Permissions::from_mode(0o600));
+            builder
+        };
+        let mut stage = builder.tempfile_in(&self.directory)?;
         stage.write_all(&*key)?;
         stage.as_file().sync_all()?;
         match stage.persist_noclobber(&path) {
@@ -629,23 +637,65 @@ fn owner_verification(message: String) -> ProductError {
 }
 
 pub(super) fn read_context_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, ProductError> {
-    let metadata = path.symlink_metadata()?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() != 32 {
         return Err(owner_verification("invalid Context delivery key".into()));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(owner_verification("invalid Context delivery key".into()));
+        }
+    }
     let mut key = Zeroizing::new([0; 32]);
-    File::open(path)?.read_exact(&mut *key)?;
+    file.read_exact(&mut *key)?;
     Ok(key)
 }
 
 pub(super) fn lock_service_directory(directory: &Path) -> Result<File, ProductError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
         .open(directory.join(".governing-service.lock"))
         .map_err(io_error)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        let metadata = file.metadata().map_err(io_error)?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(owner_verification("invalid service lock file".into()));
+        }
+    }
     file.try_lock().map_err(|_| {
         ProductError::new(
             ProductErrorKind::Conflict,

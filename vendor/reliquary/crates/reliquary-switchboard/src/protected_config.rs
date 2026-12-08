@@ -89,17 +89,16 @@ fn read_bound_route(
     let path = path
         .canonicalize()
         .map_err(|error| ConfiguredRuntimeError::Io(error.kind()))?;
-    let mut document = ConfigDocument::read(&path)?;
+    let document = ConfigDocument::read(&path)?;
     let Some(route) = routes::get(&document, slot)? else {
         return Ok(None);
     };
     let (id, _) = route.binding();
     let credential = format!("{PREFIX}{id}");
-    document.0.retain(|name, _| name == &credential);
-    if document.0.is_empty() {
+    if !document.0.contains_key(&credential) {
         return Err(credential_error(missing_credential));
     }
-    let (_, credentials) = key_lifecycle::open_credentials(&path, &document)?;
+    let (_, credentials) = key_lifecycle::open_credentials(&path, &document, Some(&credential))?;
     Ok(Some((route, credentials)))
 }
 
@@ -180,7 +179,8 @@ impl ConfigFile {
             .keys()
             .any(|name| name.starts_with(PREFIX))
         {
-            let (key, credentials) = key_lifecycle::open_credentials(&resolved, &config.document)?;
+            let (key, credentials) =
+                key_lifecycle::open_credentials(&resolved, &config.document, None)?;
             config.master_key = Some(key);
             config.credentials = credentials;
         }
@@ -360,11 +360,6 @@ impl ConfigFile {
             Some(path) => path.clone(),
             None => key_lifecycle::new_destination(&self.path)?,
         };
-        if self.dirty_credentials.is_empty() {
-            self.document.save(&path, replace)?;
-            self.resolved_path = Some(path);
-            return Ok(());
-        }
         let _lock = key_lifecycle::lock(&path)
             .map_err(|error| ConfiguredRuntimeError::Write(error.kind()))?;
         if !replace
@@ -376,14 +371,27 @@ impl ConfigFile {
                 std::io::ErrorKind::AlreadyExists,
             ));
         }
-        let key = key_lifecycle::key_for_write(&path, self.master_key.as_ref())?;
         let mut document = self.document.clone();
+        let has_credentials = !self.credentials.entries.is_empty();
+        if !has_credentials {
+            document.0.remove(credentials::ROUTE_AUTH_OBJECT);
+            document.save(&path, replace)?;
+            self.document = document;
+            self.resolved_path = Some(path);
+            self.dirty_credentials.clear();
+            return Ok(());
+        }
+        let key = key_lifecycle::key_for_write(&path, self.master_key.as_ref())?;
         for id in &self.dirty_credentials {
             let name = format!("{PREFIX}{id}");
             let object = credentials::encode(&name, &self.credentials.entries[id], &key)
                 .map_err(credential_error)?;
             document.0.insert(name, object);
         }
+        let auth = credentials::authenticate_routes(&document, &key);
+        document
+            .0
+            .insert(credentials::ROUTE_AUTH_OBJECT.to_owned(), auth);
         document.save(&path, replace)?;
         self.document = document;
         self.resolved_path = Some(path);

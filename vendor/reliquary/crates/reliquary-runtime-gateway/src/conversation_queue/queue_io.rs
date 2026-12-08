@@ -18,13 +18,12 @@ impl ConversationQueue {
                 error.to_string(),
             ))
         })?;
-        let existed = path.exists();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .open(&path)?;
-        if !existed {
+        if file.metadata()?.len() == 0 {
             file.write_all(&owner_header(owner))?;
             file.sync_all()?;
             sync_dir(&dir)?;
@@ -94,8 +93,7 @@ impl ConversationQueue {
             .checked_add(1)
             .ok_or(QueueError::SequenceOverflow)?;
         let frame = Frame { sequence, event };
-        let mut next = self.projection.clone();
-        next.apply(&frame)?;
+        self.projection.validate(&frame)?;
         let bytes = serde_json::to_vec(&frame)?;
         if bytes.is_empty() || bytes.len() > FRAME_LIMIT {
             return Err(QueueError::JournalFull);
@@ -117,7 +115,7 @@ impl ConversationQueue {
             self.failed = true;
             return Err(QueueError::Io(error));
         }
-        self.projection = next;
+        self.projection.apply(&frame)?;
         Ok(())
     }
 }

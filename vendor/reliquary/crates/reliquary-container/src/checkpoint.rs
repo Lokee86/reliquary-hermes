@@ -257,7 +257,12 @@ impl Container {
         }
         let mut file = self.owner_stream_from(offset)?;
         let mut remaining = end - offset;
-        let mut bytes = vec![0; HASH_BUFFER_SIZE.min(remaining.try_into().unwrap_or(usize::MAX))];
+        let mut bytes = zeroize::Zeroizing::new(vec![
+            0;
+            HASH_BUFFER_SIZE.min(
+                remaining.try_into().unwrap_or(usize::MAX)
+            )
+        ]);
         while remaining > 0 {
             let len = remaining.min(bytes.len() as u64) as usize;
             file.read_exact(&mut bytes[..len]).map_err(|error| {

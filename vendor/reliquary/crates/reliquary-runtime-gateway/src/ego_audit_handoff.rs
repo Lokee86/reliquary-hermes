@@ -335,6 +335,7 @@ impl PhyEgoTarget {
         {
             return Ok(None);
         }
+        drop(owners);
         let unavailable =
             |_| GatewayError::RetrievalUnavailable("Ego pending-work database unavailable");
         let mut db = EgoPendingWork::open(&entry.path).map_err(unavailable)?;

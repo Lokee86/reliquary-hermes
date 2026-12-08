@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicUsize;
 fn live_processing_recovers_exact_rel_and_phy_work_after_reopen() {
     let fail_entity = Arc::new(AtomicBool::new(true));
     let entity_calls = Arc::new(AtomicUsize::new(0));
-    let fixture = Fixture::start_with({
+    let fixture = Fixture::start_with_status({
         let fail_entity = fail_entity.clone();
         let entity_calls = entity_calls.clone();
         move |request, changed_profile| {
@@ -39,18 +39,24 @@ fn live_processing_recovers_exact_rel_and_phy_work_after_reopen() {
                         )
                     })
                     .collect::<serde_json::Map<_, _>>();
-                return message(json!({"memories":rows}));
+                return ("200 OK", message(json!({"memories":rows})));
             }
             if schema == Some("entity_resolution") {
                 assert_eq!(request["model"], "entity-live");
                 entity_calls.fetch_add(1, Ordering::Relaxed);
                 if fail_entity.load(Ordering::Acquire) {
-                    return message(json!({"decision":"invalid"}));
+                    return (
+                        "429 Too Many Requests",
+                        json!({"error":"Synthetic Entity rate limit"}),
+                    );
                 }
-                return message(json!({
-                    "decision":"unresolved","reason":"ambiguous","target_candidate_index":0,
-                    "identity_relation":"uncertain","mention_kind":"unknown"
-                }));
+                return (
+                    "200 OK",
+                    message(json!({
+                        "decision":"unresolved","reason":"ambiguous","target_candidate_index":0,
+                        "identity_relation":"uncertain","mention_kind":"unknown"
+                    })),
+                );
             }
             let mut reply = fixture_reply(request, changed_profile);
             if schema == Some("insomnia_memory_wording") {
@@ -62,7 +68,7 @@ fn live_processing_recovers_exact_rel_and_phy_work_after_reopen() {
                 candidates[1]["title"] = json!("Meetup window");
                 reply = message(result);
             }
-            reply
+            ("200 OK", reply)
         }
     });
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -167,11 +173,21 @@ fn live_processing_recovers_exact_rel_and_phy_work_after_reopen() {
         assert_eq!(report.state, ProcessingState::Incomplete);
         assert_eq!(entity_calls.load(Ordering::Relaxed), 0);
     }
-    assert!(
-        instance
-            .process_and_drain(owner, &full, options.clone())
-            .is_err()
+    let deferred = instance
+        .process_and_drain(owner, &full, options.clone())
+        .unwrap();
+    assert_eq!(deferred.state, ProcessingState::Deferred, "{deferred:?}");
+    assert_eq!(
+        serde_json::to_value(deferred.retry).unwrap()["code"],
+        "inference_backpressure"
     );
+    let entity = deferred
+        .live_stages
+        .iter()
+        .find(|stage| stage.stage == ImportStage::Entity)
+        .unwrap();
+    assert_eq!(entity.state, StageState::Deferred);
+    assert_eq!(entity.pending, 1);
     assert_eq!(entity_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
         viewer

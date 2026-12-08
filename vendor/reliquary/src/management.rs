@@ -1,7 +1,7 @@
 use crate::{
     ConversationInspection, Instance, ManagementPage, MemoryId, MemoryProvenance, MemorySummary,
-    OwnerGrant, OwnerId, OwnerKind, ProductError, Rel, RelManagementHealth,
-    SemanticOwnerStatistics, TranscriptTurn,
+    OwnerGrant, OwnerId, OwnerKind, ProductError, RelManagementHealth, SemanticOwnerStatistics,
+    TranscriptTurn,
 };
 use std::sync::{Arc, Mutex};
 
@@ -664,20 +664,7 @@ impl WorkspaceManagement {
     }
     pub fn verify_quiesced(&self) -> Result<crate::OwnerInfo, ProductError> {
         self.instance.require(OwnerGrant::ManageRel(self.owner))?;
-        let (path, kind, mounted) = self.instance.gateway.record(self.owner)?;
-        if mounted {
-            return Err(ProductError::new(
-                crate::ProductErrorKind::Conflict,
-                "owner must be quiesced before independent verification",
-            ));
-        }
-        if kind != OwnerKind::Rel {
-            return Err(ProductError::new(
-                crate::ProductErrorKind::WrongFormat,
-                "management owner is not REL",
-            ));
-        }
-        Rel::verify(path)
+        self.instance.gateway.open_quiesced_rel(self.owner)?.info()
     }
     /// Reconcile the closed-and-drained owner by independently admitting its
     /// durable state before it is mounted again.

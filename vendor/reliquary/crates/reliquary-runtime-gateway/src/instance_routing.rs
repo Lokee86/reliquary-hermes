@@ -7,6 +7,7 @@ use reliquary_application::{
 impl Instance {
     /// Publish to the explicitly granted PHY before recording the REL receipt.
     /// Both mounted writers stay stable through authorization and publication.
+    #[cfg(test)]
     pub(crate) fn commit_routed_insomnia_claim(
         &self,
         owner: OwnerId,

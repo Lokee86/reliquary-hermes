@@ -116,15 +116,15 @@ pub struct OwnerInfo {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ProtectedRelInfo {
     pub owner_id: OwnerId,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub governing_profile_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub governing_profile_id: Option<String>,
     pub key_id: String,
 }
 
 impl ProtectedRelInfo {
     /// A portable REL can be unlocked directly with its owner passphrase.
     pub fn is_passphrase_protected(&self) -> bool {
-        self.governing_profile_id.is_empty()
+        self.governing_profile_id.is_none()
     }
 }
 
@@ -142,8 +142,8 @@ impl Rel {
         Ok(protected.map(|(owner, mode)| ProtectedRelInfo {
             owner_id: OwnerId::from_bytes(owner.owner_id),
             governing_profile_id: match mode {
-                ProtectionMode::Managed => Uuid::from_bytes(owner.profile_id).to_string(),
-                ProtectionMode::Passphrase => String::new(),
+                ProtectionMode::Managed => Some(Uuid::from_bytes(owner.profile_id).to_string()),
+                ProtectionMode::Passphrase => None,
             },
             key_id: Uuid::from_bytes(owner.key_id).to_string(),
         }))
@@ -219,11 +219,18 @@ impl Rel {
     }
 
     fn open_unlocked(path: &Path, protection: PassphraseProtection) -> Result<Self, ProductError> {
+        Self::open_protected(path, Arc::new(protection))
+    }
+
+    pub(crate) fn open_protected(
+        path: &Path,
+        protection: Arc<PassphraseProtection>,
+    ) -> Result<Self, ProductError> {
         let session = RelSession::open_protected_path(path, protection.owner(), protection.key())?;
         Ok(Self {
             path: Arc::new(path.to_path_buf()),
             session: Arc::new(session),
-            protection: Some(Arc::new(protection)),
+            protection: Some(protection),
         })
     }
 

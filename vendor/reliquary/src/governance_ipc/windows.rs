@@ -151,6 +151,7 @@ fn token_word(token: HANDLE, field: TOKEN_INFORMATION_CLASS) -> io::Result<u32> 
 
 pub(super) async fn connect(address: &Address) -> io::Result<NamedPipeClient> {
     let identity = LocalIdentity::process(std::process::id())?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match ClientOptions::new()
             .security_qos_flags(SECURITY_IDENTIFICATION)
@@ -161,6 +162,9 @@ pub(super) async fn connect(address: &Address) -> io::Result<NamedPipeClient> {
                 return Ok(client);
             }
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             Err(error) => return Err(error),

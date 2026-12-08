@@ -16,30 +16,30 @@ impl<C: GeneralEndpoint, V: GeneralEndpoint> DreamPairEvaluator<C, V> {
     where
         S::Context: Sync,
     {
-        let mut work = Vec::new();
-        let max_candidates = staged
+        let staged_candidates: Vec<Vec<&S::Context>> = staged
             .iter()
-            .map(|candidates| candidates.candidates().len())
-            .max()
-            .unwrap_or(0);
+            .map(|candidates| candidates.candidates())
+            .collect();
+        let mut work = Vec::new();
+        let max_candidates = staged_candidates.iter().map(Vec::len).max().unwrap_or(0);
         for candidate_index in 0..max_candidates {
-            for (memory_index, candidates) in staged.iter().enumerate() {
-                if let Some(candidate) = candidates.candidates().get(candidate_index).copied() {
+            for (memory_index, candidates) in staged_candidates.iter().enumerate() {
+                if let Some(&candidate) = candidates.get(candidate_index) {
                     work.push((
                         memory_index,
                         candidate_index,
-                        candidates.source(),
+                        staged[memory_index].source(),
                         candidate,
                     ));
                 }
             }
         }
 
-        let mut evaluated: Vec<Vec<Option<PairEvaluation>>> = staged
+        let mut evaluated: Vec<Vec<Option<PairEvaluation>>> = staged_candidates
             .iter()
             .map(|candidates| {
                 std::iter::repeat_with(|| None)
-                    .take(candidates.candidates().len())
+                    .take(candidates.len())
                     .collect()
             })
             .collect();
@@ -81,13 +81,23 @@ impl<C: GeneralEndpoint, V: GeneralEndpoint> DreamPairEvaluator<C, V> {
                         })
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|handle| match handle.join() {
-                        Ok(results) => results,
-                        Err(payload) => std::panic::resume_unwind(payload),
-                    })
-                    .collect::<Vec<_>>()
+                // Join every scoped worker before resuming any panic payload.
+                let mut collected = Vec::new();
+                let mut first_panic = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(results) => collected.extend(results),
+                        Err(payload) => {
+                            if first_panic.is_none() {
+                                first_panic = Some(payload);
+                            }
+                        }
+                    }
+                }
+                if let Some(payload) = first_panic {
+                    std::panic::resume_unwind(payload);
+                }
+                collected
             });
             for (memory_index, candidate_index, result) in results {
                 match result {

@@ -29,7 +29,7 @@ pub enum MemoryDeliveryStatus {
 
 pub(crate) fn require_delivery_contract(
     router: &crate::CapabilityRouter,
-    binding: usize,
+    binding: u64,
 ) -> Result<(), GatewayError> {
     if !router.belongs_to(binding) {
         return Err(GatewayError::HostAdapter(

@@ -74,43 +74,77 @@ pub(super) fn evaluate(
         prepared.push(PreparedAnchor { report, offered });
     }
 
-    // Each anchor owns an independent one-hop evaluation. Gather all workers
-    // in deterministic anchor order before constructing any state transition.
-    let results = std::thread::scope(|scope| {
+    // Each anchor owns an independent one-hop evaluation. Bound concurrent OS
+    // threads while preserving deterministic anchor order in the collected results.
+    const MAX_TRAVERSAL_WORKERS: usize = 8;
+    let total = prepared.len();
+    let worker_count = total.min(MAX_TRAVERSAL_WORKERS);
+    let results = if worker_count == 0 {
+        Vec::new()
+    } else {
+        let query = turn.query().unwrap();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let prepared = &prepared;
         let by_id = &by_id;
-        let workers = prepared
-            .into_iter()
-            .map(|mut anchor| {
-                let query = turn.query().unwrap();
-                scope.spawn(move || {
-                    let approved = if anchor.offered.is_empty() {
-                        Ok(BTreeSet::new())
-                    } else {
-                        super::decide(
-                            endpoint,
-                            owner,
-                            "traverse_graph",
-                            query,
-                            &anchor.offered,
-                            by_id,
-                            temporal,
-                            eligibility,
-                        )
-                    }?;
-                    anchor.report.approved = approved;
-                    Ok((anchor.report, anchor.offered))
+        let mut ordered: Vec<Option<Result<(RetrievalAnchorReport, Vec<MemoryId>), String>>> =
+            (0..total).map(|_| None).collect();
+        let worker_results = std::thread::scope(|scope| {
+            let handles = (0..worker_count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(anchor) = prepared.get(index) else {
+                                break;
+                            };
+                            let outcome = if anchor.offered.is_empty() {
+                                Ok(BTreeSet::new())
+                            } else {
+                                super::decide(
+                                    endpoint,
+                                    owner,
+                                    "traverse_graph",
+                                    query,
+                                    &anchor.offered,
+                                    by_id,
+                                    temporal,
+                                    eligibility,
+                                )
+                            }
+                            .map(|approved| {
+                                let mut report = anchor.report.clone();
+                                report.approved = approved;
+                                (report, anchor.offered.clone())
+                            });
+                            local.push((index, outcome));
+                        }
+                        local
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        workers
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        vec![(usize::MAX, Err("traversal anchor worker panicked".into()))]
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        for batch in worker_results {
+            for (index, outcome) in batch {
+                if index == usize::MAX {
+                    return Err(outcome.unwrap_err());
+                }
+                ordered[index] = Some(outcome);
+            }
+        }
+        ordered
             .into_iter()
-            .map(|worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|_| Err("traversal anchor worker panicked".into()))
-            })
-            .collect::<Vec<Result<_, String>>>()
-    });
+            .map(|entry| entry.unwrap_or_else(|| Err("traversal anchor result missing".into())))
+            .collect::<Vec<_>>()
+    };
     let mut completed = Vec::with_capacity(results.len());
     for result in results {
         completed.push(result?);

@@ -179,10 +179,6 @@ impl ConfiguredRuntime {
             .or_else(|| self.routes.insomnia_endpoint())
     }
 
-    pub(crate) fn decision_endpoint(&self) -> Option<Arc<dyn DecisionEndpoint>> {
-        self.routes.decision_endpoint(DecisionConsumer::Chronos)
-    }
-
     pub(crate) fn decision_endpoint_for(
         &self,
         consumer: DecisionConsumer,

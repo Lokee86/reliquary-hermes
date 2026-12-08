@@ -112,6 +112,10 @@ impl Instance {
         capability: RuntimeCapability,
         router: &CapabilityRouter,
     ) -> Result<HostDispatchOutcome, GatewayError> {
+        let _publication = self
+            .credential_publication
+            .read()
+            .map_err(|_| GatewayError::RegistryPoisoned)?;
         self.authorize_host_submission(queue, id)?;
         require_executable(capability)?;
 
@@ -120,7 +124,7 @@ impl Instance {
             // Rehydrate router ownership from the durable queue before querying
             // the host after process restart or router replacement.
             router.record_owned_operation(capability, existing.stable_id.clone());
-            return self.reconcile_host_operation(queue, id, capability, router);
+            return self.reconcile_host_operation_fenced(queue, id, capability, router);
         }
         require_host_contract(router, capability, self.gateway_binding())?;
         match router
@@ -153,7 +157,7 @@ impl Instance {
 
         // This append syncs before any externally visible host call.
         if !queue.begin_host_handoff(id, capability, stable_id.clone(), payload_digest)? {
-            return self.reconcile_host_operation(queue, id, capability, router);
+            return self.reconcile_host_operation_fenced(queue, id, capability, router);
         }
         router.record_owned_operation(capability, stable_id.clone());
         let operation = HostOperation {
@@ -182,6 +186,20 @@ impl Instance {
     /// Reconcile a previously dispatched operation. Unknown and adapter errors
     /// remain held; they never authorize redispatch.
     pub fn reconcile_host_operation(
+        &self,
+        queue: &mut ConversationQueue,
+        id: &ConversationSubmissionId,
+        capability: RuntimeCapability,
+        router: &CapabilityRouter,
+    ) -> Result<HostDispatchOutcome, GatewayError> {
+        let _publication = self
+            .credential_publication
+            .read()
+            .map_err(|_| GatewayError::RegistryPoisoned)?;
+        self.reconcile_host_operation_fenced(queue, id, capability, router)
+    }
+
+    fn reconcile_host_operation_fenced(
         &self,
         queue: &mut ConversationQueue,
         id: &ConversationSubmissionId,
@@ -236,6 +254,10 @@ impl Instance {
         capability: RuntimeCapability,
         router: &CapabilityRouter,
     ) -> Result<SubmissionStatus, GatewayError> {
+        let _publication = self
+            .credential_publication
+            .read()
+            .map_err(|_| GatewayError::RegistryPoisoned)?;
         self.authorize_host_submission(queue, id)?;
         require_executable(capability)?;
         ensure_host_router(router, self.gateway_binding())?;
@@ -290,7 +312,7 @@ fn require_executable(capability: RuntimeCapability) -> Result<(), GatewayError>
 fn require_host_contract(
     router: &CapabilityRouter,
     capability: RuntimeCapability,
-    gateway_binding: usize,
+    gateway_binding: u64,
 ) -> Result<(), GatewayError> {
     ensure_host_router(router, gateway_binding)?;
     let contract_ready = router
@@ -304,10 +326,7 @@ fn require_host_contract(
     }
 }
 
-fn ensure_host_router(
-    router: &CapabilityRouter,
-    gateway_binding: usize,
-) -> Result<(), GatewayError> {
+fn ensure_host_router(router: &CapabilityRouter, gateway_binding: u64) -> Result<(), GatewayError> {
     if router.belongs_to(gateway_binding) {
         Ok(())
     } else {
@@ -322,12 +341,18 @@ fn stable_host_operation_id(
     id: &ConversationSubmissionId,
     capability: RuntimeCapability,
 ) -> String {
-    format!(
-        "{}:{}:{}:{capability:?}",
-        hex(&owner.as_bytes()),
-        id.conversation_id,
-        id.submission_id.as_str()
-    )
+    let mut hasher = Sha256::new();
+    hasher.update(b"reliquary-host-operation-v1\0");
+    hasher.update(owner.as_bytes());
+    hasher.update((id.conversation_id.len() as u64).to_le_bytes());
+    hasher.update(id.conversation_id.as_bytes());
+    let submission = id.submission_id.as_str();
+    hasher.update((submission.len() as u64).to_le_bytes());
+    hasher.update(submission.as_bytes());
+    let capability_label = format!("{capability:?}");
+    hasher.update((capability_label.len() as u64).to_le_bytes());
+    hasher.update(capability_label.as_bytes());
+    format!("hop:{}", hex(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -630,5 +655,38 @@ mod tests {
             Err(GatewayError::HostAdapter(_))
         ));
         assert_eq!(*host.handoffs.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn stable_host_operation_id_avoids_colon_collisions_and_length_overflow() {
+        let owner = OwnerId::from_bytes([7; 16]);
+        let left = ConversationSubmissionId::new("a:b", SubmissionId::new("c").unwrap()).unwrap();
+        let right = ConversationSubmissionId::new("a", SubmissionId::new("b:c").unwrap()).unwrap();
+        let left_id =
+            stable_host_operation_id(owner, &left, RuntimeCapability::ConversationExecution);
+        let right_id =
+            stable_host_operation_id(owner, &right, RuntimeCapability::ConversationExecution);
+        assert_ne!(left_id, right_id);
+
+        let long_conv = "c".repeat(1024);
+        let long_sub = SubmissionId::new("s".repeat(1024)).unwrap();
+        let long = ConversationSubmissionId::new(long_conv, long_sub).unwrap();
+        let long_id =
+            stable_host_operation_id(owner, &long, RuntimeCapability::ConversationExecution);
+        assert!(long_id.len() < 128);
+    }
+
+    #[test]
+    fn conversation_queue_recovers_from_zero_byte_created_file() {
+        let dir = Temp::new();
+        let owner = OwnerId::from_bytes([19; 16]);
+        let queue_dir = dir.0.join("conversation-queues");
+        std::fs::create_dir_all(&queue_dir).unwrap();
+        // Simulate a crash after creating the journal file before writing its header.
+        let file_name = format!("{}.rqj", uuid::Uuid::from_bytes(owner.as_bytes()));
+        std::fs::write(queue_dir.join(file_name), []).unwrap();
+
+        let queue = ConversationQueue::open(&dir.0, owner).unwrap();
+        assert_eq!(queue.owner(), owner);
     }
 }

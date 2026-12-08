@@ -118,6 +118,14 @@ fn transform_terminal_memory_copy(
         fs::rename(&staged.path, source_path).map_err(|error| {
             format!("could not replace verified owner; original retained at backup: {error}")
         })?;
+        #[cfg(unix)]
+        {
+            for target in [destination_path, source_path] {
+                if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+                }
+            }
+        }
     } else {
         let publication = VerifiedOwnerCopyPlan::prepare(&staged.path)?
             .copy_to(&staged.path, destination_path)

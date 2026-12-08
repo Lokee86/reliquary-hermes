@@ -272,7 +272,9 @@ impl RelWriter {
         if matches!(result, Err(OwnerSessionError::Container(_))) {
             self.session.write_poisoned = true;
         }
-        self.session.writer_lease_proof = self.container.writer_lease_proof();
+        if result.is_ok() {
+            self.session.writer_lease_proof = self.container.writer_lease_proof();
+        }
         result
     }
 }

@@ -188,6 +188,14 @@ pub fn prune_terminal_archive_copy(
     drop(copy);
     plan.verify_source(&source, source_path)?;
     fs::hard_link(&staged.path, destination).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
     Ok(ArchivePruneReport {
         owner_id: source.owner_id(),
         pruned_conversations: selected.len(),

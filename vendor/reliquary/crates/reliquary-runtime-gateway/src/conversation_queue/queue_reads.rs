@@ -147,6 +147,7 @@ impl ConversationQueue {
             .filter(|e| e.state == QueueState::Pending || e.state == QueueState::Finalizing)
             .map(|e| &e.submission)
     }
+    #[cfg(test)]
     pub(crate) fn pending_in_order(
         &self,
         conversation_id: &str,

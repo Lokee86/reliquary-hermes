@@ -458,8 +458,71 @@ pub struct GeneralTool<'a> {
     pub max_input_bytes: usize,
 }
 
+/// A named local function advertised on one request of a structured tool session.
+pub struct GeneralToolDefinition<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub schema: &'a Value,
+}
+
+/// Default turn cap for a host-managed structured tool session.
+pub const DEFAULT_TOOL_SESSION_MAX_RESULTS: usize = 64;
+
+/// Default serialized request-body byte cap for a host-managed structured tool session.
+pub const DEFAULT_TOOL_SESSION_MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Host policy for a structured tool session. The transport advertises only the
+/// tools for the current request and acknowledges receipt before dispatch.
+pub trait GeneralToolSession {
+    fn tools(&self) -> &[GeneralToolDefinition<'_>];
+    fn requires_tool(&self) -> bool;
+    fn max_results(&self) -> usize {
+        DEFAULT_TOOL_SESSION_MAX_RESULTS
+    }
+    fn max_input_bytes(&self) -> usize {
+        DEFAULT_TOOL_SESSION_MAX_INPUT_BYTES
+    }
+    fn accept_response(&mut self) -> Result<(), GeneralEndpointError> {
+        Ok(())
+    }
+    fn invoke(&mut self, name: &str, arguments: Value) -> Result<Value, GeneralEndpointError>;
+}
+
+/// Provider token totals for one General completion request.
+#[derive(Clone, Copy, Debug, serde::Serialize, Eq, PartialEq)]
+pub struct CompletionUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub response_received: bool,
+    pub http_error_status: Option<u16>,
+}
+
+pub type CompletionUsageObserver<'a> =
+    dyn FnMut(CompletionUsage) -> Result<(), GeneralEndpointError> + 'a;
+
 pub trait GeneralEndpoint: Send + Sync {
     fn model(&self) -> &str;
+
+    fn complete_text(
+        &self,
+        _system_prompt: &str,
+        _user_payload: &str,
+    ) -> Result<String, GeneralEndpointError> {
+        Err(GeneralEndpointError::InvalidConfiguration(
+            "general endpoint has no plain text completion",
+        ))
+    }
+
+    fn complete_text_with_usage(
+        &self,
+        _system_prompt: &str,
+        _user_payload: &str,
+        _observe: &mut CompletionUsageObserver<'_>,
+    ) -> Result<String, GeneralEndpointError> {
+        Err(GeneralEndpointError::InvalidConfiguration(
+            "general endpoint has no completion usage observer",
+        ))
+    }
 
     fn complete_json(
         &self,
@@ -480,6 +543,58 @@ pub trait GeneralEndpoint: Send + Sync {
     ) -> Result<Value, GeneralEndpointError> {
         Err(GeneralEndpointError::InvalidConfiguration(
             "general endpoint has no bounded tool continuation",
+        ))
+    }
+
+    /// Require this tool on the first turn and allow further calls before the final response.
+    fn complete_json_with_required_tool(
+        &self,
+        _system_prompt: &str,
+        _user_payload: &str,
+        _schema_name: &str,
+        _schema: &Value,
+        _tool: GeneralTool<'_>,
+        _description: &str,
+        _run: &mut dyn FnMut(Value) -> Result<Value, GeneralEndpointError>,
+    ) -> Result<Value, GeneralEndpointError> {
+        Err(GeneralEndpointError::InvalidConfiguration(
+            "general endpoint has no required tool continuation",
+        ))
+    }
+
+    /// Observe each provider request, including continuations and failed replies.
+    /// Inference performed by the tool callback has its own transport scope.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_json_with_required_tool_and_usage(
+        &self,
+        _system_prompt: &str,
+        _user_payload: &str,
+        _schema_name: &str,
+        _schema: &Value,
+        _tool: GeneralTool<'_>,
+        _description: &str,
+        _run: &mut dyn FnMut(Value) -> Result<Value, GeneralEndpointError>,
+        _observe: &mut CompletionUsageObserver<'_>,
+    ) -> Result<Value, GeneralEndpointError> {
+        Err(GeneralEndpointError::InvalidConfiguration(
+            "general endpoint has no tool completion usage observer",
+        ))
+    }
+
+    /// Run a structured answer turn with a host-managed tool list. A host can
+    /// advertise follow-ups with a pending result, then confirm its delivery in
+    /// `accept_response` before the transport dispatches the requested tool.
+    fn complete_json_with_tool_session(
+        &self,
+        _system_prompt: &str,
+        _user_payload: &str,
+        _schema_name: &str,
+        _schema: &Value,
+        _session: &mut dyn GeneralToolSession,
+        _observe: Option<&mut CompletionUsageObserver<'_>>,
+    ) -> Result<Value, GeneralEndpointError> {
+        Err(GeneralEndpointError::InvalidConfiguration(
+            "general endpoint has no host-managed tool session",
         ))
     }
 }

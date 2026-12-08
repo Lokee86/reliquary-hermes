@@ -97,6 +97,10 @@ impl ProtectionKey {
         let key = Zeroizing::new(blake3::derive_key(context, &*self.0));
         XChaCha20Poly1305::new((&*key).into())
     }
+
+    fn verifier(&self) -> [u8; 32] {
+        blake3::derive_key("Reliquary protected key verifier v1", &*self.0)
+    }
 }
 
 pub const CHECKPOINT_SEAL_BYTES: usize = NONCE + TAG;
@@ -194,6 +198,7 @@ pub(super) struct ReadCache {
 pub(super) struct ProtectedStream {
     owner: ProtectedOwner,
     wrapped_key: Option<WrappedKey>,
+    key_verifier: [u8; 32],
     header_end: u64,
     header_digest: [u8; 32],
     metadata_cipher: XChaCha20Poly1305,
@@ -214,6 +219,7 @@ impl ProtectedStream {
         Self {
             owner,
             wrapped_key,
+            key_verifier: key.verifier(),
             header_end,
             header_digest,
             checkpoint: CheckpointProtection {
@@ -284,6 +290,15 @@ impl ProtectedStream {
 
     pub(super) fn wrapped_key(&self) -> Option<WrappedKey> {
         self.wrapped_key
+    }
+
+    pub(super) fn matches_key(&self, key: &ProtectionKey) -> bool {
+        let candidate = key.verifier();
+        let mut diff = 0u8;
+        for (&a, &b) in self.key_verifier.iter().zip(candidate.iter()) {
+            diff |= a ^ b;
+        }
+        std::hint::black_box(diff) == 0
     }
 
     pub(super) fn checkpoint_protection(&self) -> &CheckpointProtection {
@@ -444,6 +459,10 @@ impl ProtectedStream {
                 break;
             }
             read_exact_at(file, physical, &mut header)?;
+            if header == [0; BLOCK_HEADER] && is_zero_tail(file, physical, layout.raw_end)? {
+                layout.incomplete = true;
+                break;
+            }
             let chunk = Chunk {
                 physical,
                 logical,
@@ -485,6 +504,20 @@ impl ProtectedStream {
         aad[40..].copy_from_slice(&chunk.length.to_le_bytes());
         aad
     }
+}
+
+fn is_zero_tail(file: &File, start: u64, end: u64) -> io::Result<bool> {
+    let mut offset = start;
+    let mut buf = [0u8; 64 * 1024];
+    while offset < end {
+        let len = (end - offset).min(buf.len() as u64) as usize;
+        read_exact_at(file, offset, &mut buf[..len])?;
+        if buf[..len].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        offset += len as u64;
+    }
+    Ok(true)
 }
 
 struct ProtectionHeader {

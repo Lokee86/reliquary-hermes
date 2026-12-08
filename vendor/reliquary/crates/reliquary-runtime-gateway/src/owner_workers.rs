@@ -173,8 +173,11 @@ impl OwnerWorkerCoordinator {
             {
                 Ok(worker) => workers.push(worker),
                 Err(error) => {
-                    control.stopping.store(true, Ordering::Release);
-                    control.wait.1.notify_all();
+                    {
+                        let _guard = control.wait.0.lock();
+                        control.stopping.store(true, Ordering::Release);
+                        control.wait.1.notify_all();
+                    }
                     for worker in workers {
                         let _ = worker.join();
                     }
@@ -193,8 +196,11 @@ impl OwnerWorkerCoordinator {
 
     /// Fence new polls and join every in-flight specialty operation.
     pub fn stop(&mut self) -> Result<(), GatewayError> {
-        self.control.stopping.store(true, Ordering::Release);
-        self.control.wait.1.notify_all();
+        {
+            let _guard = self.control.wait.0.lock();
+            self.control.stopping.store(true, Ordering::Release);
+            self.control.wait.1.notify_all();
+        }
         let mut panicked = false;
         for worker in self.workers.drain(..) {
             panicked |= worker.join().is_err();
@@ -273,7 +279,9 @@ fn require_writable_owner(instance: &Instance, owner: OwnerId) -> Result<(), Gat
 }
 
 fn wait(control: &WorkerControl, duration: Duration) {
-    if let Ok(lock) = control.wait.0.lock() {
+    if let Ok(lock) = control.wait.0.lock()
+        && !control.stopping.load(Ordering::Acquire)
+    {
         let _ = control.wait.1.wait_timeout(lock, duration);
     }
 }

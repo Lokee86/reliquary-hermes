@@ -35,6 +35,12 @@ struct Fixture {
 }
 impl Fixture {
     fn start_with(reply: impl Fn(&Value, bool) -> Value + Send + 'static) -> Self {
+        Self::start_with_status(move |request, profile| ("200 OK", reply(request, profile)))
+    }
+
+    fn start_with_status(
+        reply: impl Fn(&Value, bool) -> (&'static str, Value) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -51,11 +57,11 @@ impl Fixture {
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
                 let request = read_request(&stream);
-                let reply = reply(&request, profile.load(Ordering::Acquire));
+                let (status, reply) = reply(&request, profile.load(Ordering::Acquire));
                 let body = reply.to_string();
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 ).unwrap();
             }
